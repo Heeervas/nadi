@@ -28,6 +28,7 @@ import {
 import { claude } from "./connectors/claude.ts";
 import { codex } from "./connectors/codex.ts";
 import { gemini } from "./connectors/gemini.ts";
+import { hermesJsonl } from "./connectors/hermes-jsonl.ts";
 import { queryHermes } from "./connectors/hermes-sqlite.ts";
 import { jsonlRoot, openJsonlDir } from "./jsonl/jsonl-files.ts";
 import { readJsonl, readJsonlMatch } from "./jsonl/jsonl-reader.ts";
@@ -67,6 +68,7 @@ type Claim = Pick<MatchRequest, "point" | "includeSubagents" | "resolvedMode">;
 const EXACT_ROW_BYTES = 1_640;
 
 const JSONL_CONNECTORS = {
+    "hermes-jsonl": hermesJsonl,
     "pi-jsonl": pi,
     "claude-jsonl": claude,
     "gemini-jsonl": gemini,

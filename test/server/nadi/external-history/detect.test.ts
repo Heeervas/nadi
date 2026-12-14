@@ -188,3 +188,43 @@ test("a symlinked home resolves cleanly while symlinks under home are still reje
         [{ harness: "claude-jsonl", path: claude, status: "ready" }],
     );
 });
+
+test("Windows detects Hermes JSONL session roots while ignoring SQLite DBs and secret profile names", (t) => {
+    const { home, detect } = fixture();
+    const rootSessions = directory(home, ".hermes/sessions");
+    const workSessions = directory(home, ".hermes/profiles/work/sessions");
+
+    writeFileSync(join(home, ".hermes", "state.db"), "");
+
+    for (const name of [".env", "auth.json"]) {
+        directory(home, ".hermes/profiles", name, "sessions");
+    }
+
+    t.mock.property(process, "platform", "win32");
+
+    const found = detect();
+
+    assert.deepEqual(
+        found.map((c) => ({
+            id: c.id,
+            harness: c.harness,
+            path: c.path,
+            status: c.status,
+        })),
+        [
+            {
+                id: "hermes-sessions",
+                harness: "hermes-jsonl",
+                path: rootSessions,
+                status: "ready",
+            },
+            {
+                id: found[1]?.id,
+                harness: "hermes-jsonl",
+                path: workSessions,
+                status: "ready",
+            },
+        ],
+    );
+    assert.match(found[1]!.id, /^hermes-sessions-[0-9a-f]{16}$/);
+});

@@ -11,6 +11,7 @@ import { requireHermesPlatform } from "./hermes-sqlite.ts";
 
 const HARNESSES = new Set<HistoryHarness>([
     "hermes-sqlite",
+    "hermes-jsonl",
     "pi-jsonl",
     "claude-jsonl",
     "gemini-jsonl",

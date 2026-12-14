@@ -113,6 +113,27 @@ function* hermes(home: string, data: string) {
     }
 }
 
+function* hermesJsonl(home: string, data: string) {
+    const names = profiles(probe(home, data, ".hermes/profiles"));
+
+    for (const name of ["", ...names]) {
+        const relative = name ? `profiles/${name}/sessions` : "sessions";
+        const path = probe(home, data, `.hermes/${relative}`);
+
+        if (path) {
+            const key = createHash("sha256").update(relative).digest("hex").slice(0, 16);
+
+            yield {
+                id: name ? `hermes-sessions-${key}` : "hermes-sessions",
+                harness: "hermes-jsonl",
+                label: (name ? `Hermes · ${relative}` : "Hermes sessions").slice(0, 80),
+                path,
+                status: "ready" as const,
+            };
+        }
+    }
+}
+
 export function detectHistory({ home, dataDir, config }: Host) {
     const resolvedHome = hostRealpath(home);
     const data = hostRealpath(dataDir);
@@ -126,7 +147,9 @@ export function detectHistory({ home, dataDir, config }: Host) {
         }
     }
 
-    if (process.platform !== "win32") {
+    if (process.platform === "win32") {
+        candidates.push(...hermesJsonl(resolvedHome, data));
+    } else {
         candidates.push(...hermes(resolvedHome, data));
     }
 

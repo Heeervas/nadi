@@ -1,5 +1,5 @@
 export type HistoryHarness =
-    "hermes-sqlite" | "pi-jsonl" | "claude-jsonl" | "gemini-jsonl" | "codex-jsonl";
+    "hermes-sqlite" | "hermes-jsonl" | "pi-jsonl" | "claude-jsonl" | "gemini-jsonl" | "codex-jsonl";
 
 export type HistorySource = {
     id: string;

@@ -13,6 +13,12 @@ const HARNESS_OPTIONS = [
         placeholder: "/path/to/hermes/profiles/work/state.db",
     },
     {
+        id: "hermes-jsonl",
+        label: "Hermes sessions (JSONL)",
+        chip: "Hermes JSONL",
+        placeholder: "/home/you/.hermes/sessions",
+    },
+    {
         id: "pi-jsonl",
         label: "Pi sessions (JSONL)",
         chip: "Pi JSONL",

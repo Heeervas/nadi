@@ -558,3 +558,189 @@ test("a JSONL source after the file cap is deferred to the next search page", as
     );
     assert.equal(next.truncated, false);
 });
+
+const hermesRecord = (role: string, content: unknown, extra = {}) => ({
+    role,
+    content,
+    timestamp: "2026-11-28T01:00:00.123456Z",
+    ...extra,
+});
+
+function hermesFixtures(path: string) {
+    jsonl(
+        path,
+        "20261128_010000_main.jsonl",
+        { role: "session_meta", model: "gpt-5.5", platform: "cli", cwd: CWD, timestamp: AT },
+        hermesRecord("system", "hidden system prompt"),
+        hermesRecord("developer", "hidden developer prompt"),
+        hermesRecord("user", [
+            { type: "text", text: "café hermes question" },
+            { type: "image_url", image_url: { url: "data:image/png;base64,AAA" } },
+        ]),
+        hermesRecord("assistant", null, {
+            reasoning: "private reasoning",
+            tool_calls: [{ id: "call_1", function: { name: "shell" } }],
+        }),
+        hermesRecord("tool", [{ type: "text", text: "hermes tool output" }], {
+            name: "shell",
+            tool_call_id: "call_1",
+        }),
+        hermesRecord("assistant", "hermes reply", {
+            reasoning: "private reasoning",
+            reasoning_content: "more private reasoning",
+        }),
+        hermesRecord("user", [
+            { type: "image_url", image_url: { url: "data:image/png;base64,B" } },
+        ]),
+        hermesRecord("assistant", "reply after image-only turn"),
+    );
+    jsonl(
+        path,
+        "20261128_010500_child.jsonl",
+        {
+            role: "session_meta",
+            platform: "cli",
+            cwd: CWD,
+            parent_session_id: "20261128_010000_main",
+            timestamp: AT,
+        },
+        hermesRecord("user", "hermes subagent needle"),
+    );
+    jsonl(
+        path,
+        "20261128_010600_telegram.jsonl",
+        { role: "session_meta", platform: "telegram", timestamp: "2026-11-28T01:06:00.654321" },
+        hermesRecord("user", "telegram message without cwd", {
+            timestamp: "2026-11-28T01:06:00.654321",
+        }),
+        hermesRecord("assistant", "telegram answer", {
+            timestamp: "2026-11-28T01:06:05.654321",
+        }),
+    );
+    jsonl(
+        path,
+        "nested/ignored.jsonl",
+        hermesRecord("user", "café hermes nested should be ignored"),
+    );
+}
+
+test("Hermes JSONL supports Windows, filters project/subagents, reads tool output on opt-in, and handles exact recall", async (t) => {
+    const f = fixture(t);
+    const source = f.add("hermes-jsonl");
+
+    hermesFixtures(source.path);
+    const probe = await f.probe(source);
+
+    assert.equal(probe.resolvedMode, "live");
+    assert.equal(probe.coverage, undefined);
+
+    const project = "/SYNTHETIC/PROJECT";
+    const found = await f.search({ harness: "hermes", query: "café hermes", project });
+
+    assert.equal(found.matches.length, 1);
+    const [{ sessionId, anchorId, text }] = found.matches as [Match];
+    const read = { source: source.id, sessionId };
+
+    assert.equal(text, "café hermes question");
+
+    const around = await f.read({ ...read, mode: "around", aroundId: anchorId });
+
+    assert.deepEqual(
+        around.messages.map(({ role, text }) => [role, text]),
+        [
+            ["user", "café hermes question"],
+            ["assistant", "hermes reply"],
+            ["assistant", "reply after image-only turn"],
+        ],
+    );
+
+    const withTools = await f.read({ ...read, includeToolOutput: true });
+
+    assert.deepEqual(
+        withTools.messages.map(({ role, text }) => [role, text]),
+        [
+            ["user", "café hermes question"],
+            ["toolResult", "hermes tool output"],
+            ["assistant", "hermes reply"],
+            ["assistant", "reply after image-only turn"],
+        ],
+    );
+
+    // Private reasoning and system/developer prompts must not leak into search results.
+    assert.deepEqual((await f.search({ query: "private reasoning" })).matches, []);
+    assert.deepEqual((await f.search({ query: "hidden system" })).matches, []);
+    assert.deepEqual((await f.search({ query: "hermes tool output" })).matches, []);
+    assert.equal(
+        (await f.search({ query: "hermes tool output", includeToolOutput: true })).matches.length,
+        1,
+    );
+
+    // Subagent sessions are excluded by default and included on opt-in.
+    assert.deepEqual((await f.search({ query: "subagent needle", project })).matches, []);
+    assert.equal(
+        (await f.search({ query: "subagent needle", project, includeSubagents: true })).matches
+            .length,
+        1,
+    );
+
+    // Sessions without cwd match unscoped searches (including Python microsecond ISO timestamps)
+    // and are skipped when filtering by project.
+    const telegram = await f.search({ harness: "hermes", query: "telegram message" });
+
+    assert.equal(telegram.matches.length, 1);
+    assert.equal(typeof telegram.matches[0]?.at, "number");
+    assert.deepEqual(
+        (await f.search({ harness: "hermes", query: "telegram message", project })).matches,
+        [],
+    );
+
+    // Exact recall quotes user turn verbatim and attributes the assistant reply across a pure tool-call turn.
+    const exact = await f.search({
+        harness: "hermes",
+        query: "cafe hermes",
+        project,
+        userTurnsOnly: true,
+    });
+
+    assert.equal(exact.matches.length, 1);
+    const hit = exact.matches[0] as Match & { matchId: string };
+    const quoted = (await f.read({
+        source: source.id,
+        sessionId: hit.sessionId,
+        mode: "match",
+        matchId: hit.matchId,
+    })) as unknown as {
+        chunk: { text: string };
+        project?: string;
+        replyStatus: string;
+        reply?: { text: string };
+    };
+
+    assert.equal(quoted.chunk.text, "café hermes question");
+    assert.equal(quoted.project, "project");
+    assert.equal(quoted.replyStatus, "found");
+    assert.equal(quoted.reply?.text, "hermes reply");
+});
+
+test("Hermes JSONL retains the project filter across a byte-limited cursor", async (t) => {
+    const f = fixture(t);
+    const source = f.add("hermes-jsonl");
+    const path = jsonl(source.path, "20261128_020000_large.jsonl", {
+        role: "session_meta",
+        cwd: CWD,
+        timestamp: AT,
+    });
+
+    truncateSync(path, MAX_BYTES + 1);
+    appendFileSync(path, `\n${JSON.stringify(hermesRecord("assistant", "needle"))}\n`);
+    const args = { harness: "hermes" as const, project: CWD, query: "needle" };
+    const first = await f.search(args);
+
+    assert.deepEqual(first.matches, []);
+    assert.equal(first.truncated, true);
+    assert.ok(first.nextCursor);
+    assert.equal(
+        (await f.search({ ...args, cursor: first.nextCursor })).matches[0]?.text,
+        "needle",
+    );
+});
