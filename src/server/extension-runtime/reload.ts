@@ -172,7 +172,6 @@ export const RESERVED_EXTENSIONS = /^(pocket-.*|noid-.*|coding-tools)$/;
 const MODULE_TOOLS = {
     "artifacts.ts": ["artifact"],
     "browser.ts": ["browser"],
-    "subagents.ts": ["subagent"],
     "agent-teams.ts": ["team"],
     "schedules.ts": ["schedule", "gate", "routine"],
     "triggers.ts": ["webhook", "watch_pr"],
@@ -229,11 +228,10 @@ export const BUILT_IN_TOOLS: ReadonlySet<string> = new Set([
     "edit",
     "bash",
     ...BUILT_IN_TOOL_MODULES.keys(),
-    // Nadi's bot mail, overseer, own settings, and desktop.
-    "bots",
-    "bot_intercom",
+    // Retired (`team` runs quick workers now): still reserved, since old grants of it upgrade to `team`.
+    "subagent",
+    // Nadi's bot mail and delegation, overseer, own settings, and desktop.
     "bot_delegate",
-    "bot_sessions",
     "bot_brief",
     "bot_create",
     "bot_update",

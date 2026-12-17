@@ -1,5 +1,5 @@
 // Unified `team` router (PR 2C): deterministic auto-selection, GPT optional-arg normalization,
-// durable operation ownership & `bot_delegate` wait parity (M6), replay & authorization parity (M7),
+// durable operation ownership & `bot_delegate` wait parity (M6), replay & one `team` grant for both engines (M7),
 // worktree `accept` + `linkedFrom.role` (PR 2D), and silent bidirectional Q&A (`ask`/`reply`).
 import {
     type App,
@@ -97,7 +97,7 @@ function gate() {
     return { promise, release };
 }
 
-test("normalizeTeamArgs strips empty optional values and selectTeamEngine resolves worktree deterministically", () => {
+test("normalizeTeamArgs strips empty optional values but keeps tools: [], and selectTeamEngine resolves worktree deterministically", () => {
     const normalized = normalizeTeamArgs({
         action: " start ",
         message: "Do work",
@@ -118,7 +118,9 @@ test("normalizeTeamArgs strips empty optional values and selectTeamEngine resolv
     assert.equal(normalized.agent, undefined);
     assert.equal(normalized.folder, undefined);
     assert.equal(normalized.memory, undefined);
-    assert.equal(normalized.tools, undefined);
+    // An explicit empty ceiling: no tools, never "inherit".
+    assert.deepEqual(normalized.tools, []);
+    assert.equal(normalizeTeamArgs({ action: "start", tools: null }).tools, undefined);
     assert.equal((normalized as Record<string, unknown>).extra, undefined);
 
     const both = { canQuick: true, canSession: true, sourceCwd: "/repo/a" };
@@ -404,7 +406,7 @@ test("M6: bot_delegate waits for owned team session & quick workers and ignores 
     });
 
     coordId = coord;
-    await app.toolPolicies.save(owner(app), coord, { tools: ["read", "team", "subagent"] });
+    await app.toolPolicies.save(owner(app), coord, { tools: ["read", "team"] });
     await app.commands.configure(om, owner(app), {
         model: { provider: "faux", modelId: "faux-1" },
     });
@@ -553,57 +555,45 @@ test("M6: cancellation with in-flight work produces no post-stop wake", async (t
     assert.equal((await modelTexts(slowApp, stopParent)).length, beforeCount);
 });
 
-test("M7: quick-only and session-only saved grants do not silently acquire the other engine", async (t) => {
+test("M7: team grants both engines, an old subagent grant reads as team, and no team grants neither", async (t) => {
     const app = await openApp(scriptedModel(), join(root, "m7-grant-isolation"));
 
     t.after(() => app.close());
     await app.setExtensionEnabled(owner(app), "agent-teams.ts", true);
-    const { id: sessionOnly } = await app.bots.create(owner(app), {
-        name: "SessionOnly",
+    const { id: legacy } = await app.bots.create(owner(app), {
+        name: "LegacyQuick",
         kind: "host",
         folder: work,
     });
-    const { id: quickOnly } = await app.bots.create(owner(app), {
-        name: "QuickOnly",
+    const { id: none } = await app.bots.create(owner(app), {
+        name: "NoTeam",
         kind: "host",
         folder: work,
     });
 
-    await app.toolPolicies.save(owner(app), sessionOnly, { tools: ["read", "team"] });
-    await app.toolPolicies.save(owner(app), quickOnly, { tools: ["read", "subagent"] });
-    await app.commands.configure(sessionOnly, owner(app), {
-        model: { provider: "faux", modelId: "faux-1" },
-    });
-    await app.commands.configure(quickOnly, owner(app), {
-        model: { provider: "faux", modelId: "faux-1" },
-    });
-    await say(app, sessionOnly, "hi");
-    await say(app, quickOnly, "hi");
+    await app.toolPolicies.save(owner(app), legacy, { tools: ["read", "subagent"] });
+    await app.toolPolicies.save(owner(app), none, { tools: ["read"] });
+    const allows = await app.toolPolicies.allows(legacy, context);
 
-    await assert.rejects(
-        app.teamRouter.execute(
-            { action: "start", mode: "quick", message: "try quick" },
-            makeToolApi(app, sessionOnly, 3001, "forbid-quick"),
-            context,
-        ),
-        /not authorized for quick workers/i,
-    );
-    await assert.rejects(
-        app.teamRouter.execute(
-            { action: "start", mode: "session", message: "try session" },
-            makeToolApi(app, quickOnly, 3002, "forbid-session"),
-            context,
-        ),
-        /not authorized for linked session workers/i,
-    );
-    await assert.rejects(
-        app.teamRouter.execute(
-            { action: "start", worktree: true, message: "try worktree" },
-            makeToolApi(app, quickOnly, 3003, "forbid-wt"),
-            context,
-        ),
-        /not authorized for linked session workers/i,
-    );
+    assert.equal(allows("team"), true, "the retired grant is saved as team");
+    assert.equal(allows("subagent"), false);
+
+    for (const [mode, call] of [
+        ["quick", 3001],
+        ["session", 3002],
+    ] as const) {
+        await assert.rejects(
+            app.teamRouter.execute(
+                { action: "start", mode, message: `try ${mode}` },
+                makeToolApi(app, none, call, `forbid-${mode}`),
+                context,
+            ),
+            new RegExp(
+                `not authorized for ${mode === "quick" ? "quick" : "linked session"} workers`,
+                "i",
+            ),
+        );
+    }
 });
 
 test("M7: replay of start/send/stop and legacy LinkedSessionCallsDoc never duplicates or aborts newer work", async (t) => {

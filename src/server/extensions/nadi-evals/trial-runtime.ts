@@ -55,7 +55,6 @@ export function captureTrialRuntime(app: NadiApp, primary: string, slots: TrialF
 
 export type TrialRuntimeSettings = Readonly<ReturnType<typeof captureTrialRuntime>>;
 export type TrialToolView = {
-    subagent?: Pick<ToolRegistration, "description" | "parameters">;
     deferredTools: readonly string[];
     toolDescriptions?: Readonly<Record<string, string>>;
 };
@@ -100,7 +99,7 @@ function capabilityMetadata(agent: Agent) {
     };
 }
 
-/** Leave direct declarations (including the subagent fixup) and executable wrappers in place. */
+/** Leave direct declarations and executable wrappers in place. */
 export function projectTrialTools(agent: Agent, view?: TrialToolView): Agent {
     if (!view) {
         return agent;
@@ -111,7 +110,6 @@ export function projectTrialTools(agent: Agent, view?: TrialToolView): Agent {
     const descriptions = view.toolDescriptions ?? {};
     const project = (tool: ToolRegistration): ToolRegistration => ({
         ...tool,
-        ...(tool.name === "subagent" ? view.subagent : undefined),
         deferred: waiting.has(tool.name) ? true : undefined,
         ...(Object.hasOwn(descriptions, tool.name)
             ? { description: descriptions[tool.name]! }

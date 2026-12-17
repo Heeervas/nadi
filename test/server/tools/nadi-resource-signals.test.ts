@@ -125,8 +125,9 @@ test("budgeted routines include their cap on wakes and subagent reports include 
 
                 return fauxAssistantMessage(
                     [
-                        fauxToolCall("subagent", {
-                            action: "spawn",
+                        fauxToolCall("team", {
+                            action: "start",
+                            mode: "quick",
                             name: "scout",
                             message: "reply ok",
                         }),

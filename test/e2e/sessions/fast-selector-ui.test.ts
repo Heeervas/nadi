@@ -40,8 +40,9 @@ function record(model: Model<"openai-responses">, input: Context, options?: Simp
     const message = spawn
         ? fauxAssistantMessage(
               [
-                  fauxToolCall("subagent", {
-                      action: "spawn",
+                  fauxToolCall("team", {
+                      action: "start",
+                      mode: "quick",
                       name: "fast-probe",
                       message: "Disposable worker script",
                       speed: "fast",

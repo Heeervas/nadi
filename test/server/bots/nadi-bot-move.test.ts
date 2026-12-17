@@ -104,27 +104,39 @@ const route: FauxResponseStep = async (request) => {
 
     if (text.startsWith("spawn ")) {
         const [name = "", agent] = text.slice(6).split(" ");
-        const args: Record<string, string> = { action: "spawn", name, message: "hello" };
+        const args: Record<string, string> = {
+            action: "start",
+            mode: "quick",
+            name,
+            message: "hello",
+        };
 
         if (agent !== undefined) {
             args.agent = agent;
         }
 
-        return fauxAssistantMessage([fauxToolCall("subagent", args)], { stopReason: "toolUse" });
+        return fauxAssistantMessage([fauxToolCall("team", args)], { stopReason: "toolUse" });
     }
 
     if (text.startsWith("send-sub ")) {
         const [name = "", ...rest] = text.slice(9).split(" ");
 
         return fauxAssistantMessage(
-            [fauxToolCall("subagent", { action: "send", name, message: rest.join(" ") })],
+            [
+                fauxToolCall("team", {
+                    action: "send",
+                    to: name,
+                    steer: false,
+                    message: rest.join(" "),
+                }),
+            ],
             { stopReason: "toolUse" },
         );
     }
 
     if (text.startsWith("status-sub ")) {
         return fauxAssistantMessage(
-            [fauxToolCall("subagent", { action: "status", name: text.slice(11).trim() })],
+            [fauxToolCall("team", { action: "status", to: text.slice(11).trim() })],
             { stopReason: "toolUse" },
         );
     }
@@ -474,7 +486,10 @@ test("ticked wake routes are held on Host and come back on return", async () => 
         }),
         /paused/,
     );
-    await app.toolPolicies.save(owner(app), sender, { system: { intercomDirect: true } });
+    await app.toolPolicies.save(owner(app), sender, {
+        system: { intercomDirect: true },
+        delegates: ["Pauser"],
+    });
     await assert.rejects(
         app.botMail.send(sender, "Pauser", "hi", "pause-1"),
         /paused after a move/,

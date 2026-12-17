@@ -50,6 +50,7 @@ import {
     Switch,
 } from "../shell/ui.js";
 import { cutWhole } from "../sessions/transcript/cut.js";
+import { pageTarget } from "../sessions/target.js";
 
 const EXTENSION_CONTROLS = {
     Icon,
@@ -121,6 +122,7 @@ const modules = new Map();
 /** The modules' names in the order the server lists them: what they add shows in that order. */
 let order = [];
 let restoredPage = false;
+let synced = false;
 
 const liveRecord = (record) =>
     record !== undefined && !record.gone && !record.dead && modules.get(record.module) === record;
@@ -445,6 +447,8 @@ const markdownOrder = (list) =>
         })
         .join("\n");
 
+const hasSyncedHello = () => Boolean(store.state.me && store.state.server);
+
 /** Load what the server lists, and unload what it no longer does or lists at a new address (a new version). */
 function sync(list) {
     const nextOrder = list.map((each) => each.module);
@@ -512,6 +516,7 @@ function sync(list) {
         );
     }
 
+    synced = hasSyncedHello();
     redraw();
 }
 
@@ -1565,6 +1570,44 @@ export function extensionMenuItems() {
     }));
 }
 
+function pageIconPath(record, id, spec) {
+    if (spec?.iconPath !== undefined || spec?.icon !== undefined) {
+        return pathOf(spec);
+    }
+
+    const rail = record ? [...record.adds.rail.values()].find((item) => item.page === id) : null;
+
+    return pathOf(rail ?? {});
+}
+
+/** Metadata and readiness for one extension page (`page:<module>:<id>`). */
+export function extensionPageInfo(module, id) {
+    const record = modules.get(module);
+    const spec = record?.adds.page.get(id);
+
+    return {
+        module,
+        id,
+        title: spec?.title ?? record?.title ?? id,
+        iconPath: pageIconPath(record, id, spec),
+        live: Boolean(liveRecord(record) && spec !== undefined),
+    };
+}
+
+/** Every registered extension page, in module order, for generic docking/pickers. */
+export function extensionPages() {
+    return added("page")
+        .map(({ record, spec }) => ({
+            key: pageTarget(record.module, spec.id),
+            module: record.module,
+            id: spec.id,
+            title: spec.title,
+            detail: record.title !== spec.title ? record.title : "Extension page",
+            iconPath: pageIconPath(record, spec.id, spec),
+        }))
+        .filter((entry) => entry.key !== null);
+}
+
 /** The launcher's actions that extensions added, as launcher items. */
 export function extensionLauncherItems() {
     return added("launcher").map(({ record, spec }) => ({
@@ -1850,21 +1893,40 @@ function componentId(component) {
     return componentIds.get(component);
 }
 
+function fallbackView(message, { error = false, action = null } = {}) {
+    const content = error
+        ? html`<div class="error-box" role="alert">${message}</div>`
+        : html`<p class="muted" role=${action ? "status" : undefined}>${message}</p>`;
+
+    return action
+        ? html`<div class="ext-page-fallback">
+              ${content}
+              <button type="button" class="button" onClick=${action.run}>${action.label}</button>
+          </div>`
+        : content;
+}
+
 /** What a page or sheet shows: its component once its module is ready, else why not. */
-function Body({ record, spec, title, props, close }) {
+function Body({ record, spec, title, props, close, fallbackAction = null }) {
     if (record === undefined) {
-        return html`<p class="muted">This extension is off.</p>`;
+        if (!synced && !safeMode()) {
+            return html`<${Loader} label=${`Loading ${title}`} />`;
+        }
+
+        const message = safeMode() ? "Extensions are off in safe mode." : "This extension is off.";
+
+        return fallbackView(message, { action: fallbackAction });
     }
 
     if (record.status === "failed") {
-        return html`<div class="error-box">
-            ${record.title} ${record.how ?? "failed to load"} in this browser: ${record.error}
-        </div>`;
+        const message = `${record.title} ${record.how ?? "failed to load"} in this browser: ${record.error}`;
+
+        return fallbackView(message, { error: true, action: fallbackAction });
     }
 
     if (spec === undefined) {
         return record.status === "ready"
-            ? html`<p class="muted">${record.title} no longer has this.</p>`
+            ? fallbackView(`${record.title} no longer has this.`, { action: fallbackAction })
             : html`<${Loader} label=${`Loading ${title}`} />`;
     }
 
@@ -2072,11 +2134,18 @@ export function ExtensionMemoryPanel({ panel, mode, conversationId, close }) {
     </div>`;
 }
 
-function usePageEscape(keepsEscape) {
-    // Esc closes it, as it does the subagents board, unless something over it takes Esc first, or the page keeps Esc.
-    // Heard before the others (capturing): a sheet over it closes on the same key, and would be gone by the time this
-    // heard it. Not while a character is being composed (an input method's Esc cancels that).
+function usePageEscape(enabled, keepsEscape, onClose) {
+    const closeRef = useRef(onClose);
+
+    closeRef.current = onClose;
+
+    // Esc closes a standalone page, as it does the subagents board, unless something over it takes Esc first,
+    // or the page keeps Esc. Docked panes (`enabled === false`) never hijack global Escape.
     useEffect(() => {
+        if (!enabled) {
+            return undefined;
+        }
+
         const onKey = (event) => {
             const { sheet, launcher } = store.state;
 
@@ -2090,59 +2159,113 @@ function usePageEscape(keepsEscape) {
                 !keepsEscape.current
             ) {
                 event.preventDefault();
-                closePage();
+                closeRef.current();
             }
         };
 
         addEventListener("keydown", onKey, true);
 
         return () => removeEventListener("keydown", onKey, true);
-    }, []);
+    }, [enabled]);
 }
 
-/** An extension's page in the conversation's place: its title, a close button, and what it draws. */
-export function ExtensionPage() {
-    const target = store.state.page ?? {};
+function ExtensionPageHead({ title, record, canDock, onDock, onClose }) {
+    return html`<header class="board-head">
+        <div class="board-title">
+            <h2>${title}</h2>
+            ${
+                record &&
+                record.title !== title &&
+                html`<div class="board-sub">${record.title}</div>`
+            }
+        </div>
+        ${
+            canDock &&
+            html`<button
+                type="button"
+                class="icon-button"
+                title="Open to the side"
+                aria-label="Open to the side"
+                onClick=${onDock}
+            >
+                <${Icon} name="sidebar" />
+            </button>`
+        }
+        <button
+            type="button"
+            class="icon-button"
+            title="Back to the conversation (Esc)"
+            aria-label="Close"
+            onClick=${onClose}
+        >
+            <${Icon} name="close" />
+        </button>
+    </header>`;
+}
+
+const paneFallbackAction = (inPane, onClose) =>
+    inPane && onClose ? { label: "Close pane", run: onClose } : null;
+
+function resolvePageProps(rawProps) {
+    const target = rawProps.target ?? rawProps.page ?? {};
     const record = modules.get(target.module);
     const spec = record?.adds.page.get(target.id);
-    const title = spec?.title ?? record?.title ?? "Extension";
+    const title = spec?.title ?? record?.title ?? target.id ?? "Extension";
+    const inPane = Boolean(rawProps.inPane);
+    const onClose = rawProps.onClose ?? null;
+    const dismiss = onClose ?? closePage;
+
+    return {
+        target,
+        record,
+        spec,
+        title,
+        inPane,
+        onClose,
+        onDock: rawProps.onDock ?? null,
+        dismiss,
+        useOverlayBack: !inPane && !rawProps.asRoute && !target.routed,
+        fallbackAction: paneFallbackAction(inPane, onClose),
+    };
+}
+
+/** An extension's page, standalone in the conversation's place or docked inside a split pane (`inPane`). */
+export function ExtensionPage(rawProps = {}) {
+    const {
+        target,
+        record,
+        spec,
+        title,
+        inPane,
+        onClose,
+        onDock,
+        dismiss,
+        useOverlayBack,
+        fallbackAction,
+    } = resolvePageProps(rawProps);
     const props = { params: target.params };
     // A page that keeps Esc for itself (`escape: false`): read as the key comes, as it may change.
     const keepsEscape = useRef(false);
-    const close = useMemo(() => pageCloser(record, target.id), [record, target.id]);
+    const close = useMemo(
+        () => (onClose ? () => onClose() : pageCloser(record, target.id)),
+        [onClose, record, target.id],
+    );
 
     keepsEscape.current = spec?.escape === false;
-    useBack(!target.routed, closePage);
-    usePageEscape(keepsEscape);
+    useBack(useOverlayBack, dismiss);
+    usePageEscape(!inPane, keepsEscape, dismiss);
 
     // A page that keeps sideways swipes (`swipe: false`) starts no swipe back anywhere on it (`gestures.js`).
     return html`<section
-        class="ext-page"
+        class=${inPane ? "ext-page ext-page-pane" : "ext-page"}
         data-part="extension-page"
         aria-label=${title}
         data-module=${target.module}
         data-no-swipe=${spec?.swipe === false ? "" : undefined}
     >
-        <header class="board-head">
-            <div class="board-title">
-                <h2>${title}</h2>
-                ${
-                    record &&
-                    record.title !== title &&
-                    html`<div class="board-sub">${record.title}</div>`
-                }
-            </div>
-            <button
-                class="icon-button"
-                title="Back to the conversation (Esc)"
-                aria-label="Close"
-                onClick=${closePage}
-            >
-                <${Icon} name="close" />
-            </button>
-        </header>
+        ${!inPane && html`<${ExtensionPageHead} ...${{ title, record, canDock: Boolean(onDock && spec), onDock, onClose: dismiss }} />`}
         <div class="ext-page-body">
-            <${Body} ...${{ record, spec, title, props, close }} />
+            <${Body} ...${{ record, spec, title, props, close, fallbackAction }} />
         </div>
     </section>`;
 }

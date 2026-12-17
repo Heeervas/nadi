@@ -54,8 +54,9 @@ const route: FauxResponseStep = (request) => {
     if (role === "user" && text.includes("start a browsing subagent")) {
         return fauxAssistantMessage(
             [
-                fauxToolCall("subagent", {
-                    action: "spawn",
+                fauxToolCall("team", {
+                    action: "start",
+                    mode: "quick",
                     name: "looker",
                     message: "Look.",
                     tools: ["read", "browser"],

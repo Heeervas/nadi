@@ -59,7 +59,6 @@ import {
     type WorkKey,
 } from "./origin-escalation.ts";
 import {
-    DELEGATION_TOOLS,
     SESSION_DISPATCH_TOOLS,
     MAIN_TOOLS,
     SYSTEM,
@@ -110,13 +109,15 @@ function jitToolRefusal(name: string, main: boolean): string | undefined {
     return !main && SESSION_DISPATCH_TOOLS.includes(name) ? SESSION_DISPATCH_REFUSAL : undefined;
 }
 
-/** A system capability's tools a request may bring: never delegation's, nor the main bot's own or session dispatch to another bot. */
+/**
+ * A system capability's tools a request may bring, never the main bot's own or session dispatch to another bot. Mail
+ * brings `bot_delegate`: whom it reaches stays its "Can delegate to" list (and the main bot for direct mail), checked
+ * each turn and call, so a grant never widens recipients.
+ */
 function jitSystemTools(key: keyof BotSystemCapabilities, main: boolean): string[] {
     const mainOnly = [...MAIN_TOOLS, ...SESSION_DISPATCH_TOOLS];
 
-    return SYSTEM[key].filter(
-        (name) => !DELEGATION_TOOLS.includes(name) && (main || !mainOnly.includes(name)),
-    );
+    return SYSTEM[key].filter((name) => main || !mainOnly.includes(name));
 }
 
 // Session history is set in the bot's Tools settings only: a turn grant would reopen session_read's old modes.
@@ -1513,7 +1514,7 @@ export class CapabilityRequest {
             };
         }
 
-        // For `mail`, only check/grant mail tools (never bypass delegation recipient policy for `bot_delegate`/`bot_sessions`).
+        // For `mail`, `bot_delegate` alone: its recipients stay the bot's own list, checked when called.
         const tools = jitSystemTools(systemKey, bot.main === true);
         const allow = await app.toolPolicies.allows(id, toolContext);
 

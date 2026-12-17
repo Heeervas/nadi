@@ -11,13 +11,20 @@
         "skipLibCheck": true,
         "noUncheckedIndexedAccess": true,
         "noUnusedLocals": true,
-        "types": ["node"]
+        "types": ["node"],
+        "jsx": "react",
+        "jsxFactory": "h",
+        "jsxFragmentFactory": "Fragment",
+        "rootDirs": ["web", "web-src"],
+        "paths": { "/*": ["./web-src/*", "./web/*"] }
     },
     "include": [
         "scripts/**/*.ts",
         "src/**/*.ts",
         "test/**/*.ts",
         "docs/examples/**/*.ts",
-        "spikes/**/*.ts"
+        "spikes/**/*.ts",
+        "web-src/**/*.tsx",
+        "src/server/extensions/**/*.tsx"
     ]
 }

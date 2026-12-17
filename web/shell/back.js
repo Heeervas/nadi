@@ -13,6 +13,7 @@
 // entry. Going back (the person's own) closes the layers above the entry it lands on.
 
 import { useEffect, useLayoutEffect, useRef } from "preact/hooks";
+import { queryPageTarget } from "../sessions/target.js";
 
 /** Open layers, oldest first: `{ close, gone, shown }`, optionally `canClose` to guard an in-route Back. */
 const layers = [];
@@ -372,13 +373,22 @@ export const goBack = () => history.back();
 /** The session list's route. */
 const HOME = "/";
 
-// Only the Group query names a route. Other queries are one-shot instructions.
+// Only Group and page pane queries name a route. Other queries are one-shot instructions.
 export function routePath() {
-    const group = new URLSearchParams(location.search).get("group");
+    if (location.pathname !== HOME) {
+        return location.pathname;
+    }
 
-    return location.pathname === HOME && group
-        ? `/?group=${encodeURIComponent(group)}`
-        : location.pathname;
+    const params = new URLSearchParams(location.search);
+    const group = params.get("group");
+
+    if (group) {
+        return `/?group=${encodeURIComponent(group)}`;
+    }
+
+    const page = queryPageTarget(params);
+
+    return page ? `/?page=${page.module}:${page.id}` : HOME;
 }
 
 /** The route the app shows, ahead of history while layers come off for a new one; how far back the list is from it. */

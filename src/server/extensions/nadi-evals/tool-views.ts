@@ -40,7 +40,7 @@ export const EVAL_GUIDE = [
     'Use `skills.include` to freeze host packages for on-demand reading; it does not preload them by itself. Pass `tools.agent: ["read"]` if read is not inherited, and `skills.preload: []` to clear inherited profile preloads.',
     "EV1b inline skills.add/replace don't bundle supports. Forced loads don't test discovery. Chat eval_report omits the frozen system prompt. If accessible, compare prompts and preloads in Eval Lab preview → Inspect frozen inputs. Support contents aren't proved; mark gaps unverified.",
     "One run per arm is smoke only. Compare repeated matched cases against a baseline within approved limits (at most 256 trials). Inspect per-case losses before declaring a gain.",
-    "Limits: only harness: 'bot' can simulate bots, bot_sessions and bot_delegate. Select them explicitly in tools.agent; they are never inherited. No live delegations, live session_* tools or real delegation reports; `judge` is reserved for EV2.",
+    "Limits: only harness: 'bot' can simulate bot_delegate (start, status, read, list). Select it explicitly in tools.agent; it is never inherited. No live delegations, live session_* tools or real delegation reports; `judge` is reserved for EV2.",
     "For authorized handoff return templateId + revision. A caller with eval_run can pin it with templateRevision when requesting owner approval.",
 ].join("\n");
 

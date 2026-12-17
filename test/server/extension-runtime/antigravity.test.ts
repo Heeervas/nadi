@@ -90,7 +90,7 @@ const skip = existsSync("/proc/self/stat") ? false : "no /proc on this machine";
 
 quickTimers({ "background.ts": [2_000], "subagents.ts": [2_000] }, 100);
 
-/** Pi calls antigravity (`ag <json>`), background (`bg <json>`), subagent (`sa <json>`), codemode (`cm <code>`), or tool_search (`ts <query>`). */
+/** Pi calls antigravity (`ag <json>`), background (`bg <json>`), team (`sa <json>`), codemode (`cm <code>`), or tool_search (`ts <query>`). */
 const route: FauxResponseStep = async (request) => {
     const { role, text } = lastText(request as never);
 
@@ -109,7 +109,7 @@ const route: FauxResponseStep = async (request) => {
     const sa = /^(?:\[from: [^\]]+\] )?sa (\{.*\})$/s.exec(text)?.[1];
 
     if (sa !== undefined) {
-        return fauxAssistantMessage([fauxToolCall("subagent", JSON.parse(sa))], {
+        return fauxAssistantMessage([fauxToolCall("team", JSON.parse(sa))], {
             stopReason: "toolUse",
         });
     }
@@ -1026,7 +1026,7 @@ test(
 
         // 4c. Real end-to-end provenance: owner-direct background & subagent wakes PASS;
         // delegated background & webhook-triggered subagent wakes FAIL.
-        await loadTools(app, id, "antigravity", "background", "subagent");
+        await loadTools(app, id, "antigravity", "background", "team");
 
         // Direct owner background task -> `owner-background-batch-` -> antigravity allowed.
         const beforeOwnerBg = (await modelTexts(app, id)).length;
@@ -1064,7 +1064,7 @@ test(
 
         await sayAs(
             id,
-            `sa ${JSON.stringify({ action: "spawn", name: "owner-worker", message: "AGY_AFTER_WAKE" })}`,
+            `sa ${JSON.stringify({ action: "start", mode: "quick", name: "owner-worker", message: "AGY_AFTER_WAKE" })}`,
         );
         await until(
             async () =>
@@ -1079,7 +1079,7 @@ test(
 
         await admitWithRequestId(
             id,
-            `sa ${JSON.stringify({ action: "spawn", name: "hook-worker", message: "AGY_AFTER_WAKE" })}`,
+            `sa ${JSON.stringify({ action: "start", mode: "quick", name: "hook-worker", message: "AGY_AFTER_WAKE" })}`,
             requestFor(owner(app).id, "hook-subagent-provenance"),
         );
         await until(

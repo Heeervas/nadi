@@ -19217,6 +19217,18 @@ textarea.notes {
     padding: 1rem 1rem calc(env(safe-area-inset-bottom) + 1rem);
 }
 
+.ext-page-pane {
+    border-radius: 0 0 calc(var(--r-card) - 1px) calc(var(--r-card) - 1px);
+    overflow: hidden;
+}
+
+.ext-page-fallback {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+}
+
 /*
  * Extensions' rail buttons, together: four buttons' height at most, past which they scroll rather than push the app's
  * own buttons away. Beside the session list it keeps that height, and a short window scrolls the whole rail, as it does

@@ -47,7 +47,6 @@ import {
     type Context,
     type Model,
     type SimpleStreamOptions,
-    type Tool,
 } from "@earendil-works/pi-ai";
 import { lazyStream } from "@earendil-works/pi-ai/api/lazy";
 import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
@@ -67,7 +66,11 @@ import { NadiApp } from "../../../src/server/app.ts";
 import { Browsers } from "../../../src/server/browser.ts";
 import { findBrowser } from "../../../src/server/browser/discovery.ts";
 import { createHandler } from "../../../src/server/http.ts";
-import type { NadiHost } from "../../../src/server/extension-runtime/host.ts";
+import type {
+    NadiHost,
+    QuickStartArgs,
+    QuickWorkerEngine,
+} from "../../../src/server/extension-runtime/host.ts";
 import {
     BotPoliciesDoc,
     McpCatalogDoc,
@@ -136,7 +139,8 @@ let isolatedCalls: { prompt: string; systemPrompt?: string }[] = [];
 const receipts: string[] = [];
 const offeredTools: string[][] = [];
 const offeredPrompts: string[] = [];
-let lastSubagentTool: Tool | undefined;
+/** Team's guide line naming the models the owner allows quick workers, in the last prompt offered. */
+let lastModelsGuide: string | undefined;
 const askTool = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
     fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
 
@@ -205,13 +209,21 @@ function delegatedEvalTool(message: string, offered: string[]) {
 }
 
 const liveReadTools: ReturnType<typeof getCurrentTools> = [];
+const EVAL_CHILD_START = {
+    action: "start",
+    mode: "quick",
+    name: "eval-child",
+    message: "child draft",
+};
 
-/** Records the tools offered to the model, the subagent declaration for the frozen-schema test and P1.2's live read tool. */
+/** Records the tools offered to the model, team's models guide for the frozen-models test and P1.2's live read tool. */
 function noteOfferedTools(messages: Parameters<typeof getCurrentTools>[0], message: string) {
     const tools = getCurrentTools(messages);
     const offered = tools.map(({ name }) => name);
 
-    lastSubagentTool = tools.find(({ name }) => name === "subagent");
+    lastModelsGuide =
+        /allows team workers on these models[^\n]*/.exec(getCurrentSystemPrompt(messages))?.[0] ??
+        "";
     offeredTools.push(offered);
 
     if (message.startsWith("P1.2 live control: ")) {
@@ -241,7 +253,7 @@ const chat = scriptedModel((request) => {
     }
 
     if (message === "spawn") {
-        return askTool("subagent", { action: "spawn", name: "eval-child", message: "child draft" });
+        return askTool("team", EVAL_CHILD_START);
     }
 
     if (message === "list") {
@@ -1776,15 +1788,19 @@ function runTrialSubagent(host: NadiHost, cid: ConversationId, args: object) {
         agent: async () => ({
             model: { provider: "faux", modelId: "faux-1" },
             thinkingLevel: "off" as const,
-            tools: [{ name: "read" }, { name: "bash" }, { name: "subagent" }],
+            tools: [{ name: "read" }, { name: "bash" }, { name: "team" }],
             callable: [],
             deferred: [],
         }),
     };
+    // The quick-worker engine `team` runs, built on this host.
+    let engine: QuickWorkerEngine | undefined;
 
-    const tool = createSubagents(host).tools![0]!;
+    createSubagents({ ...host, registerQuickEngine: (each) => ((engine = each), () => {}) });
+    const { action, ...rest } = args as { action: "start" | "send" } & QuickStartArgs;
+    const run = api as unknown as ToolExecutionApi;
 
-    return tool.execute(args as never, api as unknown as ToolExecutionApi, context);
+    return action === "send" ? engine!.send(rest, run, context) : engine!.start(rest, run, context);
 }
 
 async function makeTrial(t: TestContext, opts?: object) {
@@ -1803,8 +1819,13 @@ async function makeTrial(t: TestContext, opts?: object) {
             thinkingLevel: "off",
             maxTurns: 4,
             compaction: { enabled: false, backgroundTokens: 0 },
-            extensions: ["coding-tools", "pocket-subagents", "noid-evals-trial"],
-            tools: ["read", "bash", "subagent", "eval_mcp"],
+            extensions: [
+                "coding-tools",
+                "pocket-subagents",
+                "pocket-agent-teams",
+                "noid-evals-trial",
+            ],
+            tools: ["read", "bash", "team", "eval_mcp"],
         });
     }, context);
 
@@ -1851,11 +1872,11 @@ test("trial policy follows each exact AgentDoc, including named and unnamed chil
 
         await app.harness.commit(async (tx) => {
             Object.assign(await tx.doc(AgentDoc, id), {
-                extensions: [...minimal, "pocket-subagents", ...extra],
+                extensions: [...minimal, "pocket-subagents", "pocket-agent-teams", ...extra],
                 tools: [
                     "read",
                     "bash",
-                    "subagent",
+                    "team",
                     "eval_mcp",
                     "codemode",
                     "request_capability",
@@ -1875,7 +1896,11 @@ test("trial policy follows each exact AgentDoc, including named and unnamed chil
             const child = await app.harness.commit(async (tx) => {
                 const child = await tx.createConversation({ ownership: { kind: "ownerless" } });
 
-                await host.deriveTools(tx, id, child.id, named, ["pocket-subagents", "pocket-ask"]);
+                await host.deriveTools(tx, id, child.id, named, [
+                    "pocket-subagents",
+                    "pocket-agent-teams",
+                    "pocket-ask",
+                ]);
                 assert.ok(host.inheritConversationEnv!(id, child.id));
 
                 return child.id;
@@ -1968,7 +1993,7 @@ test("trial child provider failure reaches the parent without live routing or a 
     await deliver!({ id: 1, input } as never, runtime as never, context as never);
     assert.match(JSON.stringify(checkpoints), /worker failed/);
     assert.equal(notice.mock.callCount(), 0);
-    await runTrialSubagent(isolated, id, { action: "spawn", name: "fresh", message: "Hello" });
+    await runTrialSubagent(isolated, id, { action: "start", name: "fresh", message: "Hello" });
     await runTrialSubagent(isolated, id, { action: "send", name: "fresh", message: "Again" });
     await until(
         async () =>
@@ -2038,7 +2063,7 @@ async function setupTrialSubagent(t: TestContext) {
 test("trial subagents isolate unnamed and named children from live docs, AGENTS.md, env, extensions and models", async (t) => {
     const { host, id, env, release } = await setupTrialSubagent(t);
 
-    const gIn = { conversationId: id, agent: { tools: [{ name: "subagent" }], callable: [] } };
+    const gIn = { conversationId: id, agent: { tools: [{ name: "team" }], callable: [] } };
     const guide = await createSubagents(host).sections![0]!.render(gIn as never, context);
     const p0 = structuredClone(await app.harness.snapshot(BotPoliciesDoc, context));
     const s0 = structuredClone(await app.harness.snapshot(SessionsDoc, context));
@@ -2047,8 +2072,8 @@ test("trial subagents isolate unnamed and named children from live docs, AGENTS.
     const fail = (a: object, re: RegExp, h: NadiHost = host) => assert.rejects(() => run(a, h), re);
 
     const spawn = async (name: string, message: string, agent?: string) => {
-        const res = await run({ action: "spawn", name, message, ...(agent ? { agent } : {}) });
-        const cid = (res.details as { conversationId: ConversationId }).conversationId;
+        const res = await run({ action: "start", name, message, ...(agent ? { agent } : {}) });
+        const cid = res.conversationId;
 
         t.after(async () => (await app.conversation(cid))?.abort(context, { background: true }));
 
@@ -2059,8 +2084,8 @@ test("trial subagents isolate unnamed and named children from live docs, AGENTS.
     assert.deepEqual(host.subagentModels(id), []);
     assert.deepEqual(host.subagentModels(conversationId), ["faux/live-only"]);
     assert.doesNotMatch(String(guide), /faux\/live-only/);
-    await fail({ action: "spawn", name: "m", message: "H", model: "faux/live-only" }, /choose/);
-    await fail({ action: "spawn", name: "a", message: "H", agent: "EvalBot" }, /EvalBot/);
+    await fail({ action: "start", name: "m", message: "H", model: "faux/live-only" }, /choose/);
+    await fail({ action: "start", name: "a", message: "H", agent: "EvalBot" }, /EvalBot/);
 
     const uId = await spawn("u", "probe-e");
     const nId = await spawn("n", "Go", "FrozenReviewer");
@@ -2086,7 +2111,7 @@ test("trial subagents isolate unnamed and named children from live docs, AGENTS.
     assert.doesNotMatch(nDoc.instructions, /LIVE_AGENTS_SENTINEL/);
     assert.deepEqual(await app.harness.snapshot(BotPoliciesDoc, context), p0);
     assert.deepEqual(await app.harness.snapshot(SessionsDoc, context), s0);
-    await fail({ action: "spawn", name: "old", message: "H" }, /active trial/, oldHost);
+    await fail({ action: "start", name: "old", message: "H" }, /active trial/, oldHost);
     await fail({ action: "send", name: "n", message: "H" }, /active trial/, oldHost);
 
     release();
@@ -2097,21 +2122,43 @@ test("trial subagents isolate unnamed and named children from live docs, AGENTS.
     await fail({ action: "send", name: "n", message: "Again" }, /active trial/);
 });
 
-test("trial subagent lease race, reporter recheck, and frozen declaration ignore live models", async (t) => {
+test("a trial's team runs quick workers only: session, worktree and folder starts are refused", async (t) => {
+    const { id } = await makeTrial(t);
+    const sessions = Object.keys(app.sessionCatalogue()).length;
+    const starts = [
+        { mode: "session" },
+        { worktree: true },
+        { mode: "quick", worktree: true },
+        { folder: work },
+        { mode: "quick", folder: work },
+    ];
+
+    for (const [i, extra] of starts.entries()) {
+        await assert.rejects(
+            app.teamRouter.execute(
+                { action: "start", message: "H", ...extra },
+                { conversationId: id, taskId: 1, callId: `trial-only-quick-${i}` } as never,
+                context,
+            ),
+            /Eval trials run quick workers only/,
+            JSON.stringify(extra),
+        );
+    }
+
+    assert.equal(Object.keys(app.sessionCatalogue()).length, sessions, "no worker was made");
+});
+
+test("trial subagent lease race, reporter recheck, and a frozen models guide ignore live models", async (t) => {
     const saved = [...app.config.subagentModels];
     const { host, id: rId, release: rRel } = await makeTrial(t);
-    const hasM = (x: Tool) => "model" in (x.parameters as { properties: object }).properties;
     const liveId = await newSession(app);
     const race: NadiHost = {
         ...host,
         deriveTools: async (...a) => (await host.deriveTools(...a), rRel()),
     };
-    const tryRace = () => runTrialSubagent(race, rId, { action: "spawn", name: "r", message: "H" });
+    const tryRace = () => runTrialSubagent(race, rId, { action: "start", name: "r", message: "H" });
 
     t.after(() => app.setSubagentModels(owner(app), saved));
-    // A live session offers subagent only without team, whose quick mode takes its place.
-    await app.setExtensionEnabled(owner(app), "agent-teams.ts", false);
-    t.after(() => app.setExtensionEnabled(owner(app), "agent-teams.ts", true));
     await assert.rejects(tryRace, /inherit trial/);
     assert.deepEqual((await app.harness.snapshot(SubagentsDoc, rId, context))?.agents, {});
 
@@ -2138,12 +2185,12 @@ test("trial subagent lease race, reporter recheck, and frozen declaration ignore
     }
 
     const ask = async (cid: ConversationId) => {
-        lastSubagentTool = undefined;
+        lastModelsGuide = undefined;
         const req = { type: "input" as const, content: "ping", requestId: crypto.randomUUID() };
 
         await (await (await app.conversation(cid))!.submit(req, context)).wait(context);
 
-        return structuredClone(lastSubagentTool!);
+        return lastModelsGuide!;
     };
 
     await app.setSubagentModels(owner(app), []);
@@ -2153,9 +2200,9 @@ test("trial subagent lease race, reporter recheck, and frozen declaration ignore
     await app.setSubagentModels(owner(app), [LUNA]);
     const [live1, t1] = [await ask(liveId), await ask((await makeTrial(t)).id)];
 
-    assert.deepEqual([hasM(live0), hasM(t0), hasM(live1), hasM(tf)], [false, false, true, true]);
-    assert.notEqual(live1.description, live0.description);
-    assert.deepEqual(t1, t0);
+    // Team's guide names the allowed models: live ones in a live chat, only the lease's frozen ones in a trial.
+    assert.deepEqual([live0, t0, t1], ["", "", ""]);
+    assert.ok(live1.includes(LUNA) && tf.includes(LUNA), `${live1}\n${tf}`);
 });
 
 test("trial subagents fail closed without env, freeze subagents.profiles, and preview allows subagents", async (t) => {
@@ -2164,7 +2211,7 @@ test("trial subagents fail closed without env, freeze subagents.profiles, and pr
     const cId = await newSession(app);
     const derive = () => app.harness.commit((tx) => host.deriveTools(tx, mId, cId), context);
     const trySpawn = () =>
-        runTrialSubagent(host, mId, { action: "spawn", name: "x", message: "H" });
+        runTrialSubagent(host, mId, { action: "start", name: "x", message: "H" });
 
     assert.deepEqual([host.agentFiles(mId), host.subagentModels(mId)], [[], []]);
     assert.equal(host.inheritConversationEnv?.(mId, cId), false);
@@ -2243,9 +2290,9 @@ function subagentReply(
             return onWaiting(opts);
         }
 
-        const spawn = { action: "spawn", agent: "SubHelper", message: "Go" };
+        const start = { action: "start", mode: "quick", agent: "SubHelper", message: "Go" };
         const calls = Array.from({ length: children }, (_, i) =>
-            fauxToolCall("subagent", { ...spawn, name: i === 0 ? "scout" : `scout-${i}` }),
+            fauxToolCall("team", { ...start, name: i === 0 ? "scout" : `scout-${i}` }),
         );
 
         return fauxAssistantMessage(calls, { stopReason: "toolUse" });
@@ -2604,7 +2651,7 @@ test("stopping a trial stops its running subagent and live model changes add no 
             .length;
 
     const ping = async () => {
-        lastSubagentTool = undefined;
+        lastModelsGuide = undefined;
         const req = { type: "input" as const, content: "ping", requestId: crypto.randomUUID() };
 
         await (await conv.submit(req, context)).wait(context);
@@ -2616,10 +2663,7 @@ test("stopping a trial stops its running subagent and live model changes add no 
     await app.setSubagentModels(owner(app), [LUNA]);
     await ping();
     assert.equal(await sysCount(), before);
-    assert.equal(
-        "model" in (lastSubagentTool!.parameters as { properties: object }).properties,
-        false,
-    );
+    assert.equal(lastModelsGuide, "", "the trial's guide keeps its frozen (empty) models");
 });
 
 async function mcpFixture(
@@ -6805,7 +6849,7 @@ test("bot harness never substitutes default tools or a missing owner at submissi
 
 for (const deferred of [false, true]) {
     test(
-        "bot trial discovery ignores live subagent model changes: " +
+        "bot trial discovery of team ignores live quick-worker model changes: " +
             (deferred ? "deferred" : "hidden"),
         async (t) => {
             await botFixture(t);
@@ -6814,17 +6858,17 @@ for (const deferred of [false, true]) {
             t.after(() => app.setSubagentModels(owner(app), saved));
 
             if (deferred) {
-                await deferTool(t, "subagent");
+                await deferTool(t, "team");
             }
 
             const instructions =
-                "---\nname: ScoutView\ntools: [codemode, subagent, tool_search]\ncodemodeTools: [subagent]\nsystem: {chatSearch: false}\n---\nCheck discovery.";
+                "---\nname: ScoutView\ntools: [codemode, team, tool_search]\ncodemodeTools: [team]\nsystem: {chatSearch: false}\n---\nCheck discovery.";
 
             writeFixture(join(home, ".agents/agents/ScoutView.md"), instructions);
             const responses: string[] = [];
             const prompts: string[] = [];
             const script =
-                'return [await describeTool("subagent"),await tools.subagent({action:"status"})]';
+                'return [await describeTool("team"),await tools.team({action:"status"})]';
             const calls: AssistantMessage[] = [];
 
             await recordingEvalProvider((_, { messages }) => {
@@ -6841,22 +6885,14 @@ for (const deferred of [false, true]) {
                     profile: "ScoutView",
                     settings: { codemode: true },
                     subagents: {},
-                    tools: deferred ? { descriptions: { subagent: "Frozen scout" } } : undefined,
+                    tools: deferred ? { descriptions: { team: "Frozen scout" } } : undefined,
                 });
 
                 await app.setSubagentModels(owner(app), allow ? [] : [LUNA]);
-                const live = app
-                    .registeredTools()
-                    .find(({ tool }) => tool.name === "subagent")!.tool;
-
-                assert.equal(
-                    "model" in (live.parameters as { properties: object }).properties,
-                    !allow,
-                );
                 assert.deepEqual(sealed(pending).effective.modelTools, ["codemode", "tool_search"]);
 
                 if (deferred) {
-                    calls.push(askTool("tool_search", { query: "subagent" }));
+                    calls.push(askTool("tool_search", { query: "team" }));
                 }
 
                 calls.push(askTool("codemode", { code: script }));
@@ -6870,17 +6906,17 @@ for (const deferred of [false, true]) {
                     declared,
                     deferred
                         ? /Use these through codemode:.*Frozen scout/
-                        : /### .subagent.*Run disposable local helpers/s,
+                        : /### .team.*Coordinate team workers/s,
                 );
                 assert.match(
                     responses.at(-1)!,
                     deferred
-                        ? /Frozen scout.*No subagents/
-                        : /Run disposable local helpers.*No subagents/,
+                        ? /Frozen scout.*No team workers/
+                        : /Coordinate team workers.*No team workers/,
                 );
                 assert.doesNotMatch(
                     declared + responses.at(-1),
-                    /one of the models the user allows|model\?:|model, only one|\\"model\\":/,
+                    /allows team workers on these models/,
                 );
             }
         },

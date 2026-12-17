@@ -11,7 +11,7 @@
  *   plus, while the caller may delegate to the target, the target's grants that are read-only by explicit evidence
  *   (`McpManager.programRead`: the owner's `toolAccess: read`, or a `readOnlyHint` the owner's classifier agrees with;
  *   never destructive or approval-gated; at the live generation and digest). Anything else is asked for with
- *   `request_capability`.
+ *   `request_capability`. A spawn that asked for no tools (`tools: []`, its record's `noTools`) gets no MCP either.
  * - Exclusions (the target's `excludeTools`, template ones included, and `!server:tool` denies), system tools and the
  *   placement win over every grant: inherited, borrowed, temporary or work-scoped (`ToolPolicies.#grantCeiling`).
  * - `request_capability` is always there: what a worker lacks it asks for, for its task only.
@@ -46,6 +46,9 @@ export type WorkerMcp = {
 };
 
 export const NO_WORKER_MCP: WorkerMcp = { inherited: () => false, borrowed: new Set() };
+
+/** The spawn asked for no tools (`tools: []`): an empty ceiling, MCP included. */
+export const asksNoTools = (requested: readonly string[] | undefined) => requested?.length === 0;
 
 export type WorkerPolicy = {
     /** What the spawn froze (`namedChildren[child].tools`) and the worker's chat holds now. */

@@ -239,7 +239,10 @@ test("an instruction change after mail is logged without a permission card", asy
     const target = await bot("Target");
     const sender = await bot("Sender");
 
-    await app.toolPolicies.save(owner(app), sender, { system: { intercomDirect: true } });
+    await app.toolPolicies.save(owner(app), sender, {
+        system: { intercomDirect: true },
+        delegates: ["Target"],
+    });
 
     await app.botMail.send(sender, "Target", update({ instructions: "Be kind." }), "mail-1");
     await app.harness.waitForIdle(context);
@@ -252,7 +255,10 @@ test("name and model change only in the owner's own words: mail cannot change th
     const target = await bot("Steady");
     const sender = await bot("Pusher");
 
-    await app.toolPolicies.save(owner(app), sender, { system: { intercomDirect: true } });
+    await app.toolPolicies.save(owner(app), sender, {
+        system: { intercomDirect: true },
+        delegates: ["Steady"],
+    });
     // A fresh provider check can renew a sign-in and warn the owner: a bot's mail must not set one off.
     const problem = app.providers.problem.bind(app.providers);
     const checked: string[] = [];
@@ -292,7 +298,10 @@ test("values a bot already has are no change: padded calls neither ask nor get r
     const target = await bot("Padded");
     const sender = await bot("Filler");
 
-    await app.toolPolicies.save(owner(app), sender, { system: { intercomDirect: true } });
+    await app.toolPolicies.save(owner(app), sender, {
+        system: { intercomDirect: true },
+        delegates: ["Padded"],
+    });
 
     // Mail that repeats the current name and thinking changes only the instructions.
     await app.botMail.send(

@@ -392,8 +392,9 @@ test("shared boundary handles Om eval_run approval, allowlists, meaningful empti
     assert.match(both.text, /Provide exactly one of templateId or spec/);
 
     // An empty selection gives a live child only built-in recall.
-    const spawn = await runCall("subagent", {
-        action: "spawn",
+    const spawn = await runCall("team", {
+        action: "start",
+        mode: "quick",
         name: "q",
         message: "Hi",
         tools: [],

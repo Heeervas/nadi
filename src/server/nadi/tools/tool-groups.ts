@@ -64,12 +64,6 @@ const BUILT_IN_GROUPS: Readonly<Record<string, ToolGroup>> = {
             "set_env",
         ],
     },
-    "nadi-subagent-tools": {
-        label: "Quick workers",
-        description:
-            "Quick helper workers in this folder: team's quick mode (with team) or the older subagent tool.",
-        tools: ["subagent"],
-    },
     "nadi-memory-tools": {
         label: "Memory",
         description: "Save and look up persistent memory and Samskara cards.",
@@ -112,7 +106,7 @@ export const EXPLICIT_ONLY_TOOLS = {
         "Spawns detached Host processes across restarts; granted explicitly to chosen Host bots.",
     antigravity:
         "Runs the owner's local Antigravity CLI (agy) on Host as an autonomous subagent; off by default and granted explicitly to chosen Host bots.",
-    team: "Linked sessions via Agent Teams (off by default); granted explicitly when enabled.",
+    team: "Quick workers and linked sessions via Agent Teams; granted explicitly to chosen bots.",
 } as const;
 
 const RENAMED_GROUPS = new Map(
@@ -121,7 +115,6 @@ const RENAMED_GROUPS = new Map(
         "chat-tools",
         "memory-tools",
         "scheduling-tools",
-        "subagent-tools",
         "tool-helpers",
         "transcription-tools",
         "vision-tools",
@@ -130,6 +123,115 @@ const RENAMED_GROUPS = new Map(
 
 /** A built-in group's current ID. Agent files, templates, drop-ins and saved policies may hold the old `noid-` one. */
 export const currentGroupId = (id: string) => RENAMED_GROUPS.get(id) ?? id;
+
+/** Retired tools: a stored grant of one now grants its successor; an exclusion of one excludes nothing. */
+const RETIRED_TOOLS: ReadonlyMap<string, string> = new Map([["subagent", "team"]]);
+/** Retired built-in groups (and their old `noid-` IDs): a stored pick of one now grants this tool. */
+const RETIRED_GROUPS: ReadonlyMap<string, string> = new Map([
+    ["nadi-subagent-tools", "team"],
+    ["noid-subagent-tools", "team"],
+]);
+
+const hasRetired = (
+    names: readonly string[] | null | undefined,
+    retired: ReadonlyMap<string, string>,
+) => names?.some((name) => retired.has(name)) === true;
+
+/** Grant names with retired tools as their successors, in place. Returns whether any changed. */
+export function upgradeRetiredGrants(names: string[] | null | undefined): boolean {
+    if (!hasRetired(names, RETIRED_TOOLS)) {
+        return false;
+    }
+
+    const upgraded = names!.map((name) => RETIRED_TOOLS.get(name) ?? name);
+
+    names!.splice(0, names!.length, ...new Set(upgraded));
+
+    return true;
+}
+
+/** A list without retired tools, in place (an exclusion of one has nothing left to exclude). Returns whether any changed. */
+export function dropRetiredTools(names: string[] | null | undefined): boolean {
+    if (!hasRetired(names, RETIRED_TOOLS)) {
+        return false;
+    }
+
+    names!.splice(0, names!.length, ...names!.filter((name) => !RETIRED_TOOLS.has(name)));
+
+    return true;
+}
+
+/** Successors of the retired tools a list names, except those `kept` names itself. */
+const successorsOf = (names: readonly string[] | undefined, kept: Set<string>) =>
+    [...new Set((names ?? []).flatMap((name) => RETIRED_TOOLS.get(name) ?? []))].filter(
+        (name) => !kept.has(name),
+    );
+
+/** An owner definition (`groupTools`, built-in IDs included) lists a retired tool as its successor. */
+const mayListRetired = (id: string) => !RETIRED_GROUPS.has(id) && !isPluginSelector(id);
+
+/**
+ * A selection's retired group picks become its successor tool picks, and retired tool picks and exclusions are
+ * upgraded, in place. Returns whether any changed. Default working tools (`tools: null`) take no groups. A selection
+ * that excluded a retired tool kept it out: its retired picks go with the exclusion, and grant no successor. Nor
+ * does a custom group it picks that listed the retired tool: that successor is excluded, unless picked by name.
+ */
+export function upgradeRetiredSelection(selection: {
+    tools?: string[] | null;
+    toolGroups?: string[];
+    excludeTools?: string[];
+}): boolean {
+    const successors = selection.toolGroups?.some(mayListRetired)
+        ? successorsOf(
+              selection.excludeTools,
+              new Set([...(selection.tools ?? []), ...(selection.excludeTools ?? [])]),
+          )
+        : [];
+    const excluded = dropRetiredTools(selection.excludeTools);
+    const changed =
+        (excluded ? dropRetiredTools : upgradeRetiredGrants)(selection.tools) || excluded;
+
+    selection.excludeTools?.push(...successors);
+
+    if (!hasRetired(selection.toolGroups, RETIRED_GROUPS)) {
+        return changed;
+    }
+
+    const groups = selection.toolGroups!;
+    const picks = groups.flatMap((id) => RETIRED_GROUPS.get(id) ?? []);
+
+    groups.splice(0, groups.length, ...groups.filter((id) => !RETIRED_GROUPS.has(id)));
+
+    if (selection.tools !== null && !excluded) {
+        selection.tools = [...new Set([...(selection.tools ?? []), ...picks])];
+    }
+
+    return true;
+}
+
+/**
+ * A template override's retired picks, settled with its exclusions, in place; returns whether any changed. One that
+ * excluded a retired tool excludes its successor, which the template now grants, unless the override names that
+ * itself; its retired picks go with the exclusion. Its retired groups are upgraded as they merge with the recipe.
+ */
+export function upgradeTemplateOverrides(overrides: {
+    tools?: string[] | null;
+    excludeTools?: string[];
+}): boolean {
+    const successors = successorsOf(
+        overrides.excludeTools,
+        new Set([...(overrides.tools ?? []), ...(overrides.excludeTools ?? [])]),
+    );
+
+    if (!dropRetiredTools(overrides.excludeTools)) {
+        return upgradeRetiredGrants(overrides.tools);
+    }
+
+    dropRetiredTools(overrides.tools);
+    overrides.excludeTools!.push(...successors);
+
+    return true;
+}
 
 /** Rename old group IDs in every `toolGroups` list of a saved policy, in place. Returns whether any changed. */
 export function renameSavedGroups(value: unknown): boolean {
@@ -216,6 +318,19 @@ export function parseGroupList(value: unknown): string[] {
 }
 
 export function parseToolsField(value: unknown, field = "tools"): string[] {
+    const parsed = parseToolNames(value, field);
+
+    if (field === "excludeTools") {
+        dropRetiredTools(parsed);
+    } else {
+        upgradeRetiredGrants(parsed);
+    }
+
+    return parsed;
+}
+
+/** Local tool names as written: retired ones stay for the caller to settle against the rest of a selection. */
+export function parseToolNames(value: unknown, field: string): string[] {
     const names = csvOrList(value);
 
     if (!Array.isArray(names) || names.length > MAX_LOCAL_TOOLS || !names.every(isLocalToolName)) {
@@ -232,13 +347,13 @@ export function parseLocalTools(frontmatter: Record<string, unknown>): LocalTool
     const toolsNull = Object.hasOwn(frontmatter, "tools") && frontmatter.tools === null;
     const tools =
         Object.hasOwn(frontmatter, "tools") && frontmatter.tools !== null
-            ? parseToolsField(frontmatter.tools)
+            ? parseToolNames(frontmatter.tools, "tools")
             : undefined;
     const toolGroups = Object.hasOwn(frontmatter, "toolGroups")
         ? parseGroupList(frontmatter.toolGroups)
         : undefined;
     const excludeTools = Object.hasOwn(frontmatter, "excludeTools")
-        ? parseToolsField(frontmatter.excludeTools, "excludeTools")
+        ? parseToolNames(frontmatter.excludeTools, "excludeTools")
         : undefined;
 
     if (toolsNull && toolGroups !== undefined && toolGroups.length > 0) {
@@ -248,8 +363,12 @@ export function parseLocalTools(frontmatter: Record<string, unknown>): LocalTool
         );
     }
 
+    const upgraded = { tools, toolGroups, excludeTools };
+
+    upgradeRetiredSelection(upgraded);
+
     return {
-        ...(tools !== undefined ? { tools } : {}),
+        ...(upgraded.tools !== undefined ? { tools: upgraded.tools } : {}),
         ...(toolsNull && excludeTools !== undefined && excludeTools.length > 0
             ? { defaultTools: true as const }
             : {}),
@@ -298,7 +417,11 @@ function groupTools(value: unknown): string[] {
         );
     }
 
-    return [...new Set(value)];
+    const tools = [...new Set(value)];
+
+    upgradeRetiredGrants(tools);
+
+    return tools;
 }
 
 function groupText(field: string, value: unknown, limit: number): string | undefined {
@@ -472,7 +595,7 @@ const BOT_EXTENSION_META: Readonly<Record<string, { label: string; description: 
     },
     "agent-teams.ts": {
         label: "Agent teams",
-        description: "Coordinate linked sessions through Agent Teams.",
+        description: "Run team workers: quick helpers in this folder and linked sessions.",
     },
     "nadi-vision.ts": {
         label: "Vision",

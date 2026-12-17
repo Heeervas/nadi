@@ -1579,7 +1579,7 @@ export class Bots {
         return agentFolders(this.#app.home, getAgentDir());
     }
 
-    /** The agent files, the first of each name: bots, and what `subagent` takes as `agent`. */
+    /** The agent files, the first of each name: bots, and what `team` takes as `agent`. */
     agentFiles(): AgentFile[] {
         return structuredClone(this.#loadAgentFiles().files);
     }
@@ -2820,18 +2820,18 @@ export class Bots {
     }
 
     /**
-     * A bot's own tools: mail, its own settings, and its chats' search for every bot, bot management tools for the main bot, and the desktop for bots on
+     * A bot's own tools: mail and delegation (`bot_delegate`), its own settings, and its chats' search for every bot, bot management tools for the main bot, and the desktop for bots on
      * the computer.
      */
     sessionExtensions(bot: BotProfile, fresh = false) {
         const mail = this.#app.botMail;
 
         return [
-            mail.extension,
             ...(!fresh || bot.file !== undefined ? [this.#app.botSettings.extension] : []),
             this.#app.chatSearch.extension,
             ...(bot.main === true ? [mail.overseer] : []),
-            ...(bot.main === true || bot.file !== undefined ? [this.delegations.extension] : []),
+            // `bot_delegate` comes with bot mail, even without a "Can delegate to" list (live teammates).
+            this.delegations.extension,
             ...(bot.kind === "computer" ? [this.#app.desktop.extension] : []),
             ...(!fresh && bot.main === true && bot.kind === "host"
                 ? [this.#app.computerMaintenance]

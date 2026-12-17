@@ -162,7 +162,7 @@ function minimalSetup(api: Runtime, config: FrozenConfig) {
     const { tools, codemode, subagents } = config.effective;
     const names = [
         "coding-tools",
-        ...(subagents ? ["pocket-subagents"] : []),
+        ...(subagents ? ["pocket-subagents", "pocket-agent-teams"] : []),
         ...(codemode ? ["pocket-codemode", "noid-codemode-budget"] : []),
         ...(tools.includes("vision_analyze") ? ["noid-vision"] : []),
         ...(tools.includes("classify") ? ["noid-classify"] : []),
@@ -172,7 +172,7 @@ function minimalSetup(api: Runtime, config: FrozenConfig) {
         (name) =>
             api.registry.extension(name) ?? evalError(`Trial extension is not loaded: ${name}.`),
     );
-    const selected = [...trialToolNames(config.effective), ...(subagents ? ["subagent"] : [])];
+    const selected = [...trialToolNames(config.effective), ...(subagents ? ["team"] : [])];
     const registrations = extensions.flatMap((extension) => extension.tools ?? []);
     const effective = selected.map(
         (name) =>

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 // @ts-expect-error: browser module without types.
 import * as panes from "../../../web/sessions/panes/split-tree.js";
+// @ts-expect-error: browser module without types.
+import * as targets from "../../../web/sessions/target.js";
 
 type Shape = { id: string } & (
     | { kind: "leaf"; active: number }
@@ -57,6 +59,84 @@ test("shared threads move between tabs and panes, leaving only numeric sessions 
     for (const bad of ["group:", "group:a/b", "group:../", "group:" + "x".repeat(65), "1"]) {
         assert.equal(panes.makeLeaf(bad), null);
     }
+});
+
+test("target helpers discriminate sessions, groups, and extension pages and reject malformed page targets", () => {
+    const page = targets.pageTarget("nadi-apps", "apps");
+
+    assert.equal(page, "page:nadi-apps:apps");
+    assert.deepEqual(targets.parsePageTarget(page), { module: "nadi-apps", id: "apps" });
+    assert.equal(targets.isPageTarget(page), true);
+    assert.equal(targets.isGroupTarget(page), false);
+    assert.equal(targets.isSessionTarget(page), false);
+    assert.equal(targets.validTarget(page), true);
+
+    assert.equal(targets.isSessionTarget(42), true);
+    assert.equal(targets.isPageTarget(42), false);
+    assert.equal(targets.isGroupTarget("group:team-1"), true);
+    assert.equal(targets.isPageTarget("group:team-1"), false);
+    assert.equal(
+        targets.routeTarget({ conversationId: 5, groupTarget: null, pageTarget: page }),
+        page,
+    );
+    assert.equal(
+        targets.pendingTarget(page, { me: { role: "owner" }, sessionsLoaded: false }),
+        false,
+    );
+
+    for (const bad of [
+        "page:",
+        "page:nadi-apps",
+        "page:nadi-apps:",
+        "page::apps",
+        "page:nadi-apps:a:b",
+        "page:../x:apps",
+        "page:nadi-apps:a/b",
+        `page:${"x".repeat(65)}:apps`,
+        `page:nadi-apps:${"y".repeat(65)}`,
+    ]) {
+        assert.equal(targets.isPageTarget(bad), false, bad);
+        assert.equal(targets.validTarget(bad), false, bad);
+        assert.equal(panes.makeLeaf(bad), null, bad);
+    }
+
+    assert.equal(targets.pageTarget("bad/mod", "apps"), null);
+    assert.equal(targets.pageTarget("nadi-apps", ""), null);
+    assert.deepEqual(targets.queryPageTarget("?page=nadi-apps:apps"), {
+        module: "nadi-apps",
+        id: "apps",
+    });
+    assert.equal(targets.queryPageTarget("?ext=nadi-apps&page=apps"), null);
+    assert.equal(targets.queryPageTarget("?page=bad/x"), null);
+});
+
+test("extension page targets split, tab, focus, round-trip persistence, and close without affecting groups", () => {
+    const page = targets.pageTarget("nadi-apps", "apps");
+    const group = "group:team-1";
+    const split = panes.splitLeaf(layout(1), "p1", "right", page);
+
+    assert.equal(split.changed, true);
+    const withGroup = panes.splitLeaf(split.root, "p1", "bottom", group).root;
+    const saved = panes.serializeLayout(withGroup);
+    const restored = panes.parseLayout(JSON.parse(JSON.stringify(saved)), null);
+
+    assert.deepEqual(
+        panes.collectLeaves(restored).map((leaf: Shape & { tabs: unknown[] }) => leaf.tabs),
+        [[1], [group], [page]],
+    );
+    assert.deepEqual(panes.toV1Ids(restored), [1]);
+
+    const tabbed = panes.addTabToLeaf(restored, "p1", page);
+    const activated = panes.activateTab(tabbed, "p1", page);
+
+    assert.equal(panes.findLeaf(activated, "p1").active, page);
+    const closed = panes.closeTab(activated, "p1", page);
+
+    assert.equal(closed.nextActiveSessionId, 1);
+    assert.deepEqual(
+        panes.collectLeaves(closed.root).map((leaf: Shape & { tabs: unknown[] }) => leaf.tabs),
+        [[1], [group]],
+    );
 });
 
 test("sanitizes corrupt v2 tabs and node IDs, clamps ratios, collapses empty leaves and caps panes", () => {

@@ -224,6 +224,26 @@ const instead = (sheet) => () => {
     openSheet(sheet);
 };
 
+function whereOf(view) {
+    return [folderName(view.agent?.cwd), view.agent?.model && modelLabel(view.agent)]
+        .filter(Boolean)
+        .join(" · ");
+}
+
+/** Alone, the People row is hidden but the pins and notes are not: this row opens them. Until the Session Shelf (W2b). */
+function soloPinsRow(company, view) {
+    return (
+        collab() &&
+        !company && {
+            id: "pins-notes",
+            icon: "pin",
+            label: "Pinned & notes",
+            value: view.pins?.length > 0 ? String(view.pins.length) : "",
+            run: instead({ type: "chat", tab: "pins" }),
+        }
+    );
+}
+
 /**
  * A small menu by the button that opened it, as rakazo's and pi-web-desktop's: rows of an icon, a label, and maybe a
  * value or keys at the end, in groups between rules. On a phone it is a sheet from the bottom edge. It is a Sheet
@@ -511,9 +531,7 @@ export function MenuSheet() {
         : session && steer
           ? instead({ type: "rename" })
           : null;
-    const where = [folderName(view.agent?.cwd), view.agent?.model && modelLabel(view.agent)]
-        .filter(Boolean)
-        .join(" · ");
+    const where = whereOf(view);
 
     return html`<${PopMenu}
         title="Conversation"
@@ -568,6 +586,7 @@ export function MenuSheet() {
                     value: view.artifacts.length > 0 ? String(view.artifacts.length) : "",
                     run: instead({ type: "artifacts" }),
                 },
+                soloPinsRow(company, view),
                 browserAvailable() && {
                     id: "browser",
                     icon: "globe",

@@ -12,7 +12,8 @@ const SAFE_GROUPS = {
     "pocket-tool-search": ["tool_search"],
     "pocket-codemode": ["codemode"],
     [TRIAL_EXTENSION]: ["eval_mcp"],
-    "pocket-subagents": ["subagent"],
+    // Quick workers only: `team-router.ts` refuses session starts in a trial. Its engine is `pocket-subagents`.
+    "pocket-agent-teams": ["team"],
 };
 const STUB_GROUPS = {
     "pocket-ask": ["ask"],
@@ -28,8 +29,7 @@ const STUB_GROUPS = {
 
 // Never inherited or safe for children. Only explicit bot selections can use these owners.
 const ROUTING_GROUPS = {
-    "noid-bot-mail": ["bots"],
-    "noid-delegations": ["bot_sessions", "bot_delegate"],
+    "noid-delegations": ["bot_delegate"],
 };
 
 export const ROUTING_STUBS: ReadonlySet<string> = new Set(Object.values(ROUTING_GROUPS).flat());
@@ -69,7 +69,7 @@ export function extensionsForBotTools(
         "noid-repeat-guard",
         ...(options.compaction ? ["noid-approvals"] : []),
         ...(options.codemode ? ["pocket-codemode", "noid-codemode-budget"] : []),
-        ...(options.subagents ? ["pocket-subagents"] : []),
+        ...(options.subagents ? ["pocket-subagents", "pocket-agent-teams"] : []),
         ...(options.toolSearch ? ["pocket-tool-search"] : []),
         ...tools
             .filter((name) => Object.hasOwn(TOOL_EXTENSION_MAP, name))

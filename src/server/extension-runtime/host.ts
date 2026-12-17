@@ -601,7 +601,7 @@ export interface NadiHost {
         description: string;
         instructions: string;
     })[];
-    /** Caller bot identity & fallback instructions for `subagent` self-delegation. Optional across hot reload. */
+    /** Caller bot identity & fallback instructions for `team` self-delegation. Optional across hot reload. */
     selfSubagent?(
         conversationId: ConversationId,
     ): { name: string; fileStem?: string; instructions?: string } | undefined;

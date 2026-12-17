@@ -8,10 +8,12 @@ import { isGroupUnread } from "../list/seen.js";
 import { groupKey } from "../list/sidebar-layout.js";
 import {
     canPaneSession,
+    isGroupTarget,
+    isPageTarget,
     ownsGroups,
+    parsePageTarget,
     pendingTarget,
     routeTarget,
-    targetGroupId,
 } from "../target.js";
 import { navigate, openSheet, store, storedJSON, storeJSON } from "../stream/store.js";
 
@@ -103,7 +105,17 @@ function groupStatus(group, state) {
 }
 
 export function tabTitle(id, chat, botName) {
-    return targetGroupId(id) ? chat.name : displaySessionTitle(chat, botName);
+    if (isGroupTarget(id)) {
+        return chat.name;
+    }
+
+    const page = parsePageTarget(id);
+
+    if (page) {
+        return chat?.title ?? page.id;
+    }
+
+    return displaySessionTitle(chat, botName);
 }
 
 export function GroupTabFaces({ group }) {
@@ -117,7 +129,11 @@ export function GroupTabFaces({ group }) {
 }
 
 export function tabStatus(chat, state, id) {
-    if (targetGroupId(id)) {
+    if (isPageTarget(id)) {
+        return null;
+    }
+
+    if (isGroupTarget(id)) {
         return groupStatus(chat, state);
     }
 
@@ -222,7 +238,7 @@ function SlideSub({ active, chat, botName }) {
 }
 
 function slideIdentity(id, chat, active, state) {
-    const group = targetGroupId(id);
+    const group = isGroupTarget(id);
     const botSession = group ? null : ownerBotOf(chat, bots);
     const botName = botSession?.bot?.name ?? "";
     const name = tabTitle(id, chat, botName);

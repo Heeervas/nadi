@@ -964,8 +964,9 @@ test("Scratch cannot Return or Discard with a working helper or a waiting report
             if (text === "start helper") {
                 return fauxAssistantMessage(
                     [
-                        fauxToolCall("subagent", {
-                            action: "spawn",
+                        fauxToolCall("team", {
+                            action: "start",
+                            mode: "quick",
                             name: "helper",
                             message: "helper task",
                         }),
@@ -993,7 +994,7 @@ test("Scratch cannot Return or Discard with a working helper or a waiting report
     await say(app, main, "settled main turn");
     const scratch = await app.scratch.open(main, user);
 
-    await loadTools(app, scratch, "subagent");
+    await loadTools(app, scratch, "team");
     await say(app, scratch, "start helper");
     const child = (await app.harness.snapshot(SubagentsDoc, scratch, context))!.agents.helper!
         .conversationId;

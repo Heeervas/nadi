@@ -30,6 +30,8 @@ Run now and Run early queue the same filter as a due time, not an unconditional 
 
 Each observation creates a hidden session, even when the program decides to skip. Frequent schedules can accumulate many sessions. Archiving an idle session does not delete it. Do not rely on automatic deletion or a fixed retention period.
 
+To report only real changes in a watched list (new, closed, or a changed status, deadline or blocker) and stay silent otherwise, see [Recipe: watch a list for material changes](watch-recipe.md).
+
 ### Approved actions after a decision
 
 To let a program act, list the operations it may request in `program.actions`. The entire approved scope must fit on the approval card. Each has a unique `id` (1–48 letters A–Z or a–z, digits, underscores or hyphens), a `tool` and its exact `args`. For example:

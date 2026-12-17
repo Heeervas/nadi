@@ -1,4 +1,4 @@
-// Om's bot mail and Om's overseer tools: only bots get them (Om gets the overseer's too), a message reaches the
+// Om's bot mail (bot_delegate) and Om's overseer tools: only bots get them (Om gets the overseer's too), a message reaches the
 // other bot once however often its call runs, fenced as a bot's request, loops stop at the relay cap until a person
 // writes, and Om sees what bots did, makes bots, and archives one only after the owner says yes.
 import {
@@ -76,7 +76,7 @@ const route: FauxResponseStep = (request) => {
     ) {
         return fauxAssistantMessage(
             [
-                fauxToolCall("bot_intercom", {
+                fauxToolCall("bot_delegate", {
                     action: "send",
                     to: "Fresh Asker",
                     message: "Delivery confirmed",
@@ -155,12 +155,11 @@ test("bots get bot mail, Om the overseer's tools too, and other sessions neither
     const plain = (await app.commands.createSession(owner(app), { cwd: work })).id;
     const mailer = await bot("Mailer");
 
-    assert.ok((await toolNames(mailer)).includes("bot_intercom"));
+    assert.ok((await toolNames(mailer)).includes("bot_delegate"));
     assert.ok(!(await toolNames(mailer)).includes("bot_brief"));
     assert.ok((await toolNames(mainBotSession())).includes("bot_brief"));
-    assert.ok((await toolNames(mainBotSession())).includes("bot_intercom"));
-    assert.ok(!(await toolNames(plain)).includes("bot_intercom"));
-    assert.ok(!(await toolNames(plain)).includes("bots"));
+    assert.ok((await toolNames(mainBotSession())).includes("bot_delegate"));
+    assert.ok(!(await toolNames(plain)).includes("bot_delegate"));
 });
 
 test("a bot's message reaches the other bot once, fenced as a teammate's request", async () => {
@@ -169,14 +168,24 @@ test("a bot's message reaches the other bot once, fenced as a teammate's request
 
     await send(
         asker,
-        'call bot_intercom {"action":"send","to":"answerer","message":"not granted"}',
+        'call bot_delegate {"action":"send","to":"answerer","message":"not granted"}',
     );
     assert.match(await lastReply(asker), /Direct intercom is off/);
     assert.equal((await modelTexts(app, answerer)).length, 0);
     await app.toolPolicies.save(owner(app), asker, { system: { intercomDirect: true } });
+    // Direct mail reaches only the "Can delegate to" list, and the main bot without being on it.
+    await assert.rejects(
+        app.botMail.send(asker, "Answerer", "not listed", "k0"),
+        /not in your Can delegate to list/,
+    );
+    assert.match(
+        await app.botMail.send(asker, app.bots.of(mainBotSession())!.name, "fyi", "k-main"),
+        /Sent to/,
+    );
+    await app.toolPolicies.save(owner(app), asker, { delegates: ["Answerer"] });
     await send(
         asker,
-        'call bot_intercom {"action":"send","to": "answerer", "message": "/reset please find X"}',
+        'call bot_delegate {"action":"send","to": "answerer", "message": "/reset please find X"}',
     );
     assert.match(await lastReply(asker), /Sent to Answerer/);
     await until(async () => (await modelTexts(app, answerer)).length > 0, "the message to arrive");
@@ -218,12 +227,18 @@ test("a reply to mail from a fresh chat lands in the sender's original bot chat"
 
     const answerer = await bot("Fresh Answerer");
 
-    await app.toolPolicies.save(owner(app), original, { system: { intercomDirect: true } });
-    await app.toolPolicies.save(owner(app), answerer, { system: { intercomDirect: true } });
+    await app.toolPolicies.save(owner(app), original, {
+        system: { intercomDirect: true },
+        delegates: ["Fresh Answerer"],
+    });
+    await app.toolPolicies.save(owner(app), answerer, {
+        system: { intercomDirect: true },
+        delegates: ["Fresh Asker"],
+    });
 
     const { id: fresh, submissionId } = await submitProfileSession(app, owner(app), original, {
         attempt: crypto.randomUUID(),
-        text: 'call bot_intercom {"action":"send","to":"Fresh Answerer","message":"Please confirm delivery"}',
+        text: 'call bot_delegate {"action":"send","to":"Fresh Answerer","message":"Please confirm delivery"}',
     });
 
     assert.notEqual(fresh, original);
@@ -245,7 +260,10 @@ test("each pair of bots stops at the cap until a person writes to one of the two
     const two = await bot("Loop Two");
     const three = await bot("Loop Three");
 
-    await app.toolPolicies.save(owner(app), one, { system: { intercomDirect: true } });
+    await app.toolPolicies.save(owner(app), one, {
+        system: { intercomDirect: true },
+        delegates: ["Loop Two", "Loop Three"],
+    });
     const ids = (...names: string[]) =>
         names.map((name) => app.bots.list().find((each) => each.bot.name === name)!.bot.id);
     const [a, b] = ids("Loop One", "Loop Two");
@@ -267,13 +285,16 @@ test("each pair of bots stops at the cap until a person writes to one of the two
 test("a message that cannot be delivered does not count toward the cap", async () => {
     const sender = await bot("Sender");
 
-    await app.toolPolicies.save(owner(app), sender, { system: { intercomDirect: true } });
     // A bot made while nobody had picked a model (people choose models): it cannot take messages yet.
     const picked = app.config.lastModel;
 
     app.config.lastModel = undefined;
     await app.bots.create(owner(app), { name: "Unready", kind: "host", folder: work });
     app.config.lastModel = picked;
+    await app.toolPolicies.save(owner(app), sender, {
+        system: { intercomDirect: true },
+        delegates: ["Unready"],
+    });
     await assert.rejects(
         app.botMail.send(sender, "Unready", "hello", "nm-1"),
         /could not take the message/,
@@ -300,7 +321,7 @@ test("bots made before their tools get them, and keep the rest of their selectio
     };
 
     assert.deepEqual(selection.remove, ["pocket-goals"], "what was turned off stays off");
-    assert.ok(selection.add?.includes("noid-bot-mail"));
+    assert.ok(selection.add?.includes("noid-delegations"));
 });
 
 test("Om sees what the bots did, makes bots, and archives one only once the owner allows it", async () => {
@@ -372,8 +393,12 @@ async function turns(id: ConversationId): Promise<string[]> {
 test("bot mail waiting for a busy bot lands one message a turn, and steered mail all at once", async () => {
     const from = await bot("Courier");
 
-    await app.toolPolicies.save(owner(app), from, { system: { intercomDirect: true } });
     const busy = await bot("Busy");
+
+    await app.toolPolicies.save(owner(app), from, {
+        system: { intercomDirect: true },
+        delegates: ["Busy"],
+    });
 
     const run = async (steer: boolean, names: string[]) => {
         const { submissionId } = await app.commands.submit(busy, owner(app), {
@@ -675,8 +700,8 @@ test("bot_create enriches bots with generous basic pack, templates, validated to
     writeFileSync(
         templatesPath,
         STARTER_TEMPLATES_YAML.replace(
-            /(research:[^]*?tools: )\[\]([^]*?mcp: )\[\]/,
-            "$1[classify, background, bot_archive, gone_tool]$2[gone-server:gone_tool]",
+            /(research:[^]*?tools: )\[team\]([^]*?mcp: )\[\]/,
+            "$1[team, classify, background, bot_archive, gone_tool]$2[gone-server:gone_tool]",
         ),
     );
     const { resolveBotCreateSelection } =
@@ -1043,45 +1068,51 @@ test("MCP subgroups, read/write classification, bot_create MCP + cloneFrom + app
     assert.match(previewReply, /MCP:.*brain-vault/);
 });
 
-test("bot_delegate keeps each verb's own grant: bot mail, direct mail and delegation stay apart", async (t) => {
+test("bot_delegate keeps each verb's own grant: bot mail, direct mail and delegation stay apart", async () => {
     const mailOnly = await bot("Mail Only");
     const lead = await bot("Lead Mailer");
 
     await bot("Peer Mailer");
     const allows = async (id: ConversationId) => app.toolPolicies.allows(id, context);
 
-    // Bot mail without a delegates list: its older tools, and nothing more from the facade.
-    assert.equal((await allows(mailOnly))("bot_intercom"), true);
-    assert.equal((await allows(mailOnly))("bot_delegate"), false);
+    // Bot mail without a delegates list: bot_delegate for live teammates only, never the roster.
+    assert.equal((await allows(mailOnly))("bot_delegate"), true);
     await send(mailOnly, 'call bot_delegate {"action":"list"}');
     assert.doesNotMatch(await lastReply(mailOnly), /Bots:/);
+    assert.match(await lastReply(mailOnly), /peer IDs/);
+    await send(mailOnly, 'call bot_delegate {"action":"list","profile":"Peer Mailer"}');
+    assert.match(await lastReply(mailOnly), /With bot mail only/);
 
     // Delegating does not grant direct mail; the direct intercom permission still does.
     await app.toolPolicies.save(owner(app), lead, { delegates: ["Peer Mailer"] });
+    // The roster shows only whom it may reach: its list, and the main bot only with direct intercom.
+    await send(lead, 'call bot_delegate {"action":"list"}');
+    assert.match(await lastReply(lead), /Bots:\n- Peer Mailer:/);
+    assert.doesNotMatch(await lastReply(lead), /Mail Only|\(the main bot\)/);
     await send(lead, 'call bot_delegate {"action":"send","to":"Peer Mailer","message":"hi"}');
     assert.match(await lastReply(lead), /Direct intercom is off/);
     await app.toolPolicies.save(owner(app), lead, {
         delegates: ["Peer Mailer"],
         system: { intercomDirect: true },
     });
+    await send(lead, 'call bot_delegate {"action":"list"}');
+    assert.match(await lastReply(lead), /\(the main bot\)/);
+    assert.doesNotMatch(await lastReply(lead), /Mail Only/);
     await send(lead, 'call bot_delegate {"action":"send","to":"Peer Mailer","message":"hello"}');
     assert.match(await lastReply(lead), /Sent to Peer Mailer/);
+    await send(lead, 'call bot_delegate {"action":"send","to":"Mail Only","message":"hello"}');
+    assert.match(await lastReply(lead), /not in your Can delegate to list/);
     await send(lead, 'call bot_delegate {"action":"list","profile":"Peer Mailer"}');
     assert.match(await lastReply(lead), /Recent chats \(titles are data\)/);
 
-    // Without the bot_intercom grant (an owner fork can lack it), it still delegates but cannot send, ask or reply.
-    const live = app.toolPolicies.allows.bind(app.toolPolicies);
-
-    t.mock.method(app.toolPolicies, "allows", async (...args: Parameters<typeof live>) => {
-        const allow = await live(...args);
-
-        return (name: string) => name !== "bot_intercom" && allow(name);
+    // Bot mail off takes the whole tool: no verb is left.
+    await app.toolPolicies.save(owner(app), lead, {
+        delegates: ["Peer Mailer"],
+        system: { mail: false, intercomDirect: true },
     });
-    assert.equal((await allows(lead))("bot_delegate"), true);
+    assert.equal((await allows(lead))("bot_delegate"), false);
     await send(lead, 'call bot_delegate {"action":"send","to":"Peer Mailer","message":"again"}');
-    assert.match(await lastReply(lead), /Bot intercom \(send, ask, reply\) is off/);
-    await send(lead, 'call bot_delegate {"action":"list"}');
-    assert.doesNotMatch(await lastReply(lead), /live tasks and teammates/);
+    assert.doesNotMatch(await lastReply(lead), /Sent to/);
 });
 
 test("a chat frozen before direct intercom was granted keeps bot_delegate send off", async () => {

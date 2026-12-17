@@ -27,13 +27,13 @@
     "scripts": {
         "start": "node bin/nadi.js",
         "dev": "node bin/nadi.js --cwd .",
-        "check": "tsc --noEmit -p . && node test/types-file.ts && node scripts/validation/check-reference.mjs && node scripts/validation/context-size.mjs",
-        "check:fast": "tsc --noEmit --incremental --tsBuildInfoFile /tmp/nadi-tsc.tsbuildinfo -p . && node test/types-file.ts && node scripts/validation/check-reference.mjs && node scripts/validation/context-size.mjs",
+        "check": "tsc --noEmit -p . && node test/types-file.ts && node scripts/validation/check-reference.mjs && node scripts/validation/context-size.mjs && node scripts/build-tsx.mjs --check",
+        "check:fast": "tsc --noEmit --incremental --tsBuildInfoFile /tmp/nadi-tsc.tsbuildinfo -p . && node test/types-file.ts && node scripts/validation/check-reference.mjs && node scripts/validation/context-size.mjs && node scripts/build-tsx.mjs --check",
+        "build:tsx": "node scripts/build-tsx.mjs",
         "test": "node scripts/validation/run-tests.ts",
         "test:changed": "node scripts/validation/test-select.ts",
         "health:prompt": "NADI_PROMPT_BUDGET=12000 NADI_FEEDBACK_PROMPT_BUDGET=1100 node --test --test-timeout=120000 test/server/models/functions/prompt-budget.test.ts",
         "format": "eslint --fix --prune-suppressions . && prettier --write .",
-        "quality": "scripts/validation/quality-gate.sh",
         "format:check": "prettier --check . && eslint .",
         "format:check:fast": "prettier --check --cache --cache-location /tmp/nadi-prettier-cache . && eslint --cache --cache-location /tmp/nadi-eslint-cache .",
         "lint": "eslint ."

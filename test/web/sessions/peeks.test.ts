@@ -41,8 +41,9 @@ const route: FauxResponseStep = (request) => {
     }
 
     if (text.includes("start a slow helper")) {
-        return call("subagent", {
-            action: "spawn",
+        return call("team", {
+            action: "start",
+            mode: "quick",
             name: "helper",
             message: "work slowly please",
         });

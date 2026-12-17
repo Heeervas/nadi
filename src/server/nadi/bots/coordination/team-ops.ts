@@ -62,7 +62,8 @@ function isEmptyOptional(value: unknown): boolean {
 
 /**
  * Shared GPT empty-optional-arg normalizer at one boundary:
- * drops `""`, whitespace-only strings, `{}`, `[]`, and `null` on all optional `team` fields.
+ * drops `""`, whitespace-only strings, `{}`, `[]`, and `null` on all optional `team` fields,
+ * except an explicit `tools: []`, which is a ceiling of no tools, never "inherit".
  */
 export function normalizeTeamArgs(raw: unknown): TeamToolRequest {
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
@@ -77,7 +78,7 @@ export function normalizeTeamArgs(raw: unknown): TeamToolRequest {
             continue;
         }
 
-        if (!isEmptyOptional(value)) {
+        if (!isEmptyOptional(value) || (key === "tools" && Array.isArray(value))) {
             out[key] = value;
         }
     }

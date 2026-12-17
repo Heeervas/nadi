@@ -161,7 +161,7 @@ function groupToolReply(text: string) {
     if (text.includes("GROUP MAIL ATTEMPT")) {
         return fauxAssistantMessage(
             [
-                fauxToolCall("bot_intercom", {
+                fauxToolCall("bot_delegate", {
                     action: "send",
                     to: "Mail Recipient",
                     message: "private-room-mail-marker",
@@ -1015,7 +1015,7 @@ test("a joined bot cannot see a reply whose owner ask is missing", () => {
     assert.doesNotMatch(prompt, /orphaned reply/);
 });
 
-test("bot_intercom from a group room is refused before it reaches the recipient's primary chat", async () => {
+test("direct mail from a group room is refused before it reaches the recipient's primary chat", async () => {
     const sender = await bot("Mail Sender");
     const recipient = await bot("Mail Recipient");
     const user = owner(app);
@@ -1028,7 +1028,7 @@ test("bot_intercom from a group room is refused before it reaches the recipient'
     await until(() => settled(group.id), "the group tool attempt finished");
     const entries = await app.transcripts.allEntries(await roomOf(group.id, sender.botId), true);
     const result = entries.find(
-        (entry) => entry.kind === "toolResult" && entry.name === "bot_intercom",
+        (entry) => entry.kind === "toolResult" && entry.name === "bot_delegate",
     );
 
     assert.ok(result?.kind === "toolResult" && result.isError);
@@ -2848,4 +2848,100 @@ test("group-scoped background task wakes the Group room on exit without waking t
         anchorBefore,
         "private anchor was not woken",
     );
+});
+
+// Reachable: `pendingWakes` is one list per group. Under one spend hold (nothing drains) each of up to 8
+// member rooms can have 10 background tasks running, each its own wake when they end apart: 80, plus 20
+// delegations per Group message. This test fills one room: the cap ignores origin.
+test("a full pending-wake queue posts the 33rd result's receipt once, across a restart", async function fullQueuePostsReceipt() {
+    const one = await bot("Saturate One");
+    const two = await bot("Saturate Two");
+    const me = owner(app);
+    const group = await app.groups.create(me, {
+        name: "Saturated",
+        members: [one.botId, two.botId],
+    });
+
+    await app.groups.send(me, group.id, { text: "kickoff", mentions: [one.botId] });
+    await until(() => settled(group.id), "initial round settles");
+    const snap = (await app.harness.snapshot(GroupsDoc, context))!.groups[group.id]!;
+    const room = snap.rooms![one.botId]! as ConversationId;
+    const origin = {
+        groupId: group.id,
+        messageId: snap.messages.find((m) => m.from === "owner")!.id,
+        originRoom: Number(room),
+        members: [...snap.members].sort(),
+    };
+
+    const wake = async (n: number) => {
+        const handle = (await app.harness.conversation(room, context))!;
+
+        return app.harness.commit(
+            (tx) =>
+                app.groups.queueAsyncWake(tx, handle, {
+                    origin,
+                    botId: one.botId,
+                    requestId: `sat-${n}`,
+                    content: `[background] Task sat-${n} exited.`,
+                    kind: "background",
+                    fallbackPost: `[background] Task sat-${n} finished (receipt).`,
+                }),
+            context,
+        );
+    };
+
+    const state = async () => {
+        const g = (await app.harness.snapshot(GroupsDoc, context))!.groups[group.id]!;
+
+        return {
+            pending: (g.pendingWakes ?? []).map((w) => w.requestId),
+            receipts: g.messages.filter((m) => /sat-\d+ finished/.test(m.text)).map((m) => m.text),
+        };
+    };
+
+    // Spend-held room: everything queues. This app closes below, so nothing restores the hold.
+    app.spend.heldBack = () => "held for test";
+
+    for (let n = 1; n <= 31; n++) {
+        assert.deepEqual(await wake(n), {});
+    }
+
+    assert.equal((await state()).pending.length, 31);
+    assert.deepEqual(await wake(32), {}, "the 32nd still queues");
+    assert.deepEqual(await wake(1), {}, "a duplicate neither queues nor posts");
+    assert.deepEqual(await state(), {
+        pending: Array.from({ length: 32 }, (_, i) => `sat-${i + 1}`),
+        receipts: [],
+    });
+    assert.equal(
+        (await wake(33)).postedFallback?.text,
+        "[background] Task sat-33 finished (receipt).",
+    );
+    assert.deepEqual((await state()).receipts, ["[background] Task sat-33 finished (receipt)."]);
+
+    // After a restart the queue drains: three follow-up turns, then the hard cap's receipts. Every request is accounted for.
+    await app.close();
+    app = await openApp(model, dataDir, undefined, { mainBot: true });
+    await until(async () => (await state()).receipts.length === 30, "the queue drains");
+    const turns = await app.harness.commit(async (tx) => {
+        const ids = [];
+
+        for (let n = 1; n <= 33; n++) {
+            if ((await tx.submissionByRequest(room, `sat-${n}`)) !== undefined) {
+                ids.push(`sat-${n}`);
+            }
+        }
+
+        return ids;
+    }, context);
+    const after = await state();
+
+    assert.deepEqual(turns, ["sat-1", "sat-2", "sat-3"]);
+    assert.deepEqual(after.pending, []);
+    assert.deepEqual(
+        after.receipts.map((text) => Number(/sat-(\d+)/.exec(text)![1])).sort((a, b) => a - b),
+        Array.from({ length: 30 }, (_, i) => i + 4),
+    );
+    assert.deepEqual(await wake(33), {}, "a replayed saturated request never posts twice");
+    assert.equal((await state()).receipts.length, 30);
 });

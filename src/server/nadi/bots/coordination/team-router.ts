@@ -75,7 +75,10 @@ export {
 } from "./team-ops.ts";
 
 const READ_ONLY_ACTIONS = new Set<TeamAction>(["list", "status", "read"]);
-/** What a linked worker whose own profile lacks `team` may do with it: message its team. */
+/** What a lead may still do to its own quick worker in another environment (a moved main bot's old Computer ones). */
+const MANAGE_ACTIONS = new Set<TeamAction>(["status", "read", "stop"]);
+const TRIAL_QUICK_ONLY = "Eval trials run quick workers only: leave out mode, worktree and folder.";
+/** What a linked worker whose own profile lacks `team` may do with it: message its team, never start work. */
 const PEER_ACTIONS = new Set<TeamAction>(["ask", "reply", "send", "list"]);
 const PEER_ONLY =
     "This worker has team only to message its team: ask, reply, send or list. Starting, stopping, reading or accepting work stays with its lead.";
@@ -168,7 +171,14 @@ export class TeamRouter implements TeamToolApi {
         const args = normalizeTeamArgs(rawArgs);
         const deps = this.#actionDeps();
 
-        await this.#guardPeer(args, api.conversationId, ctx);
+        // A trial has no linked workers, and never reads live bot policy.
+        if (
+            !PEER_ACTIONS.has(args.action) &&
+            !this.#isTrial(api.conversationId) &&
+            (await this.#app.toolPolicies.teamPeerOnly(api.conversationId, ctx))
+        ) {
+            throw new HttpError(403, PEER_ONLY);
+        }
 
         switch (args.action) {
             case "list":
@@ -194,30 +204,15 @@ export class TeamRouter implements TeamToolApi {
         }
     }
 
-    /** A peer-only worker's own `subagent` grant still starts quick workers through `team`, which offers it instead. */
-    async #guardPeer(args: TeamToolRequest, source: ConversationId, ctx: Context): Promise<void> {
-        if (
-            PEER_ACTIONS.has(args.action) ||
-            !(await this.#app.toolPolicies.teamPeerOnly(source, ctx))
-        ) {
-            return;
-        }
+    /** `team` runs both engines. An eval trial runs quick workers only. */
+    async #engineCaps(source: ConversationId, ctx: Context) {
+        const allowed = (await this.#app.toolPolicies.allows(source, ctx))("team");
 
-        const quick =
-            args.action === "start" &&
-            args.mode !== "session" &&
-            args.worktree !== true &&
-            args.folder === undefined;
-
-        if (!quick || !(await this.#engineCaps(source, ctx)).canQuick) {
-            throw new HttpError(403, PEER_ONLY);
-        }
+        return { canQuick: allowed, canSession: allowed && !this.#isTrial(source) };
     }
 
-    async #engineCaps(source: ConversationId, ctx: Context) {
-        const allows = await this.#app.toolPolicies.allows(source, ctx);
-
-        return { canQuick: allows("subagent"), canSession: allows("team") };
+    #isTrial(source: ConversationId): boolean {
+        return this.#app.isEvalConversation(source);
     }
 
     #isMovedHost(source: ConversationId): boolean {
@@ -242,8 +237,10 @@ export class TeamRouter implements TeamToolApi {
             throw new HttpError(
                 403,
                 engine === "quick"
-                    ? "This session is not authorized for quick workers (subagent tool is not enabled)."
-                    : "This session is not authorized for linked session workers (team tool is not enabled).",
+                    ? "This session is not authorized for quick workers (team tool is not enabled)."
+                    : this.#isTrial(source)
+                      ? TRIAL_QUICK_ONLY
+                      : "This session is not authorized for linked session workers (team tool is not enabled).",
             );
         }
 
@@ -252,12 +249,22 @@ export class TeamRouter implements TeamToolApi {
                 throw new HttpError(403, "Subagents cannot spawn nested subagents.");
             }
 
-            if (worker !== undefined && app.onHost(source) !== app.onHost(worker)) {
+            if (
+                worker !== undefined &&
+                !MANAGE_ACTIONS.has(action) &&
+                app.onHost(source) !== app.onHost(worker)
+            ) {
                 throw new HttpError(403, "Cannot target a quick worker in another environment.");
             }
         }
 
-        if (!READ_ONLY_ACTIONS.has(action)) {
+        // Stopping its own quick worker is always the lead's, as the older subagent tool allowed. A trial's quick
+        // workers run in its lease (the engine checks it), never on Host.
+        if (
+            !READ_ONLY_ACTIONS.has(action) &&
+            !(engine === "quick" && action === "stop") &&
+            !this.#isTrial(source)
+        ) {
             await this.#authorizeHostMutating(source, api.taskId, engine, action);
         }
     }
@@ -401,6 +408,7 @@ export class TeamRouter implements TeamToolApi {
             };
         }
 
+        this.#refuseTrialSessionStart(source, args, prior);
         const legacy = legacyCalls?.items[token];
         // A linked session cannot start sessions: its own quick workers are what `team start` gives it.
         const caps = {
@@ -450,7 +458,8 @@ export class TeamRouter implements TeamToolApi {
         const existingAgents = (await api.snapshot(SubagentsDoc, source, ctx))?.agents ?? {};
         const name = prior?.handle ?? quickSlug(args, token, existingAgents);
         const opId = prior?.operationId ?? `op:${token.slice(0, 24)}`;
-        const botSelf = this.#app.bots.of(source) !== undefined;
+        // A trial's bot is no live bot: its quick workers never read one.
+        const botSelf = !this.#isTrial(source) && this.#app.bots.of(source) !== undefined;
         const agent = args.agent ?? (botSelf && args.memory !== undefined ? "self" : undefined);
         const result = await quick.start(
             {
@@ -695,6 +704,38 @@ export class TeamRouter implements TeamToolApi {
         };
     }
 
+    /** A new eval trial start that asks for a session (mode, worktree or folder) is refused. */
+    #refuseTrialSessionStart(
+        source: ConversationId,
+        args: TeamToolRequest,
+        prior: TeamCallOutcome | undefined,
+    ): void {
+        const wantsSession =
+            args.mode === "session" || args.worktree === true || args.folder !== undefined;
+
+        if (prior === undefined && wantsSession && this.#isTrial(source)) {
+            throw new HttpError(403, TRIAL_QUICK_ONLY);
+        }
+    }
+
+    /** Only a named agent's session narrows to `tools`: refuse, never drop, a ceiling it cannot keep. */
+    #refuseUnnarrowedTools(
+        source: ConversationId,
+        args: TeamToolRequest,
+        prior: TeamCallOutcome | undefined,
+    ): void {
+        if (
+            prior === undefined &&
+            args.tools !== undefined &&
+            this.#resolveAgentProfile(source, args.agent).profile === undefined
+        ) {
+            throw new HttpError(
+                400,
+                'tools narrows quick workers and named agents only: a session worker of yours (or "self") has your tools. Leave tools out, or pass mode: "quick".',
+            );
+        }
+    }
+
     async #startSession(opts: {
         args: TeamToolRequest;
         api: ToolExecutionApi;
@@ -707,6 +748,8 @@ export class TeamRouter implements TeamToolApi {
         const { args, api, ctx, key, token, prior, promotedWorktree } = opts;
         const app = this.#app;
         const source = api.conversationId;
+
+        this.#refuseUnnarrowedTools(source, args, prior);
         const prep = await app.linkedSessions.prepareTeamStart(
             source,
             {

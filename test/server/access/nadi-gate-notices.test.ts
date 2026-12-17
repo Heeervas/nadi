@@ -51,8 +51,9 @@ const model = scriptedModel((request) => {
     if (role === "user" && text.includes("SPAWN_HOLD_SUBAGENT")) {
         return fauxAssistantMessage(
             [
-                fauxToolCall("subagent", {
-                    action: "spawn",
+                fauxToolCall("team", {
+                    action: "start",
+                    mode: "quick",
                     name: "helper",
                     message: "HOLD_TURN child",
                 }),

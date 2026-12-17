@@ -50,10 +50,10 @@ const route: FauxResponseStep = (request) => {
     if (redo !== null) {
         return fauxAssistantMessage(
             [
-                fauxToolCall("subagent", { action: "stop", name: redo[1]! } as never),
-                fauxToolCall("subagent", {
+                fauxToolCall("team", { action: "stop", to: redo[1]! } as never),
+                fauxToolCall("team", {
                     action: "send",
-                    name: redo[1]!,
+                    to: redo[1]!,
                     message: "Try again.",
                 } as never),
             ],
@@ -67,12 +67,12 @@ const route: FauxResponseStep = (request) => {
         const [, verb, name] = action;
         const args =
             verb === "spawn"
-                ? { action: "spawn", name, message: `Check ${name}.` }
+                ? { action: "start", mode: "quick", name, message: `Check ${name}.` }
                 : verb === "nudge"
-                  ? { action: "send", name, message: "One more thing." }
-                  : { action: "stop", name };
+                  ? { action: "send", to: name, message: "One more thing." }
+                  : { action: "stop", to: name };
 
-        return fauxAssistantMessage([fauxToolCall("subagent", args as never)], {
+        return fauxAssistantMessage([fauxToolCall("team", args as never)], {
             stopReason: "toolUse",
         });
     }
@@ -98,7 +98,7 @@ after(async () => {
 async function session(): Promise<ConversationId> {
     const id = await newSession(app);
 
-    await loadTools(app, id, "subagent");
+    await loadTools(app, id, "team");
 
     return id;
 }

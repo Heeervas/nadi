@@ -300,7 +300,7 @@ test("guest-visible, guest-authored, routine and subagent turns cannot write", a
     const shared = await newSession(f.app);
     const guest = f.app.config.addUser("Guest", "guest", [String(shared)]).user;
 
-    await loadTools(f.app, id, REPORT, "subagent");
+    await loadTools(f.app, id, REPORT, "team");
     await loadTools(f.app, shared, REPORT);
     assert.equal(f.app.canSee(guest, shared), true);
     await f.run(shared, "shared-owner", report());
@@ -315,16 +315,16 @@ test("guest-visible, guest-authored, routine and subagent turns cannot write", a
     await f.run(
         id,
         "spawn child",
-        fauxToolCall("subagent", {
-            action: "spawn",
+        fauxToolCall("team", {
+            action: "start",
+            mode: "quick",
             name: "rf1-witness",
             message: "child fixture",
             tools: [REPORT],
         }),
     );
-    const spawn = (await results(f.app, id, "subagent")).at(-1);
-    const childId = (spawn?.details as { conversationId?: ConversationId } | undefined)
-        ?.conversationId;
+    const spawn = (await results(f.app, id, "team")).at(-1);
+    const childId = (spawn?.details as { worker?: ConversationId } | undefined)?.worker;
 
     assert.ok(childId, JSON.stringify(spawn?.content));
     assert.equal(f.app.parentOf(childId), id);

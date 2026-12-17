@@ -418,5 +418,6 @@ test("raw Nobody waits behind an in-flight admission commit", async () => {
 
     assert.equal(seenDuringAdmission, source);
     assert.equal(readFileSync(mainFile, "utf8"), nobody);
-    assert.equal((await app.toolPolicies.allows(id, context))("bot_delegate"), false);
+    // Nobody: bot_delegate stays for live teammates, but starts nothing.
+    assert.equal(await app.bots.delegations.canActFrom(id), false);
 });

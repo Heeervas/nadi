@@ -1,5 +1,5 @@
-// Models are a person's to choose. A subagent runs on its session's model: with no models allowed (the default), Pi is
-// offered no model and one it names is refused; the owner may allow others, and Pi may use only those. A subagent on a
+// Models are a person's to choose. A quick worker runs on its session's model: with no models allowed (the default), one
+// Pi names is refused; the owner may allow others, which team's guide lists, and Pi may use only those. A subagent on a
 // model no longer allowed gets no more work. A subagent its model failed is reported as such, and Pi is told to stop
 // and tell the user rather than try another model.
 import {
@@ -26,8 +26,8 @@ import { SubagentsDoc } from "../../../../src/server/storage/docs.ts";
 import { MODEL_FAILED } from "../../../../src/server/extensions/subagents.ts";
 import { modelFailure } from "../../../../src/server/models/providers/provider-errors.ts";
 
-/** The subagent tool's parameters as the parent's last request offered them. */
-let offered: Record<string, unknown> | undefined;
+/** The parent's last system prompt: team's guide lists the models the owner allows. */
+let guided = "";
 /** Subagents whose model fails, as a provider whose sign-in expired would. */
 const failing = new Set<string>();
 
@@ -52,19 +52,10 @@ const route: FauxResponseStep = (request) => {
             : fauxAssistantMessage([fauxText(`result of ${subagent}`)]);
     }
 
-    for (const message of messages) {
-        for (const tool of (message.toolsAdded ?? []) as {
-            name: string;
-            parameters: { properties: Record<string, unknown> };
-        }[]) {
-            if (tool.name === "subagent") {
-                offered = tool.parameters.properties;
-            }
-        }
-    }
+    guided = JSON.stringify(messages.filter(({ role }) => role === "system")) || guided;
 
     if (role === "user" && text === "status") {
-        return fauxAssistantMessage([fauxToolCall("subagent", { action: "status", name: " " })], {
+        return fauxAssistantMessage([fauxToolCall("team", { action: "status", to: " " })], {
             stopReason: "toolUse",
         });
     }
@@ -75,9 +66,9 @@ const route: FauxResponseStep = (request) => {
     if (role === "user" && (spawn !== null || send !== null)) {
         return fauxAssistantMessage(
             [
-                fauxToolCall("subagent", {
-                    action: spawn === null ? "send" : "spawn",
-                    name: (spawn ?? send)![1]!,
+                fauxToolCall("team", {
+                    action: spawn === null ? "send" : "start",
+                    ...(spawn === null ? { to: send![1]! } : { mode: "quick", name: spawn[1]! }),
                     message: "Review it, please.",
                     ...(spawn?.[2] === undefined ? {} : { model: spawn[2] }),
                 }),
@@ -97,8 +88,6 @@ let app: App;
 
 before(async () => {
     app = await openApp(faux);
-    // These read the subagent tool's own declaration, offered only where team's quick mode is not.
-    await app.setExtensionEnabled(owner(app), "agent-teams.ts", false);
 });
 
 after(async () => {
@@ -137,7 +126,7 @@ async function ask(id: ConversationId, text: string) {
     };
 }
 
-test("with no models allowed, a subagent runs on its session's model, and Pi is offered no other", async () => {
+test("with no models allowed, a quick worker runs on its session's model, and one Pi names is refused", async () => {
     const id = await session();
     const started = await ask(id, "spawn plain");
 
@@ -151,8 +140,7 @@ test("with no models allowed, a subagent runs on its session's model, and Pi is 
 
     assert.equal(shown?.runsOn?.name, "mine");
     assert.equal(shown?.runsOn?.other, undefined);
-    assert.ok(offered !== undefined, "the parent was offered the tool");
-    assert.equal("model" in offered, false, "no model parameter");
+    assert.doesNotMatch(guided, /allows team workers on these models/);
     assert.match((await ask(id, "status")).answer, /plain: (working|idle)/);
 
     // One it names anyway is refused, nothing made, and Pi is told to ask the user.
@@ -174,7 +162,10 @@ test("the owner allows models: Pi may use those, and is refused any other with w
     const allowed = await ask(id, "spawn reviewer faux/pricey");
 
     assert.match(allowed.answer, /Started reviewer on faux\/pricey\./);
-    assert.ok(offered !== undefined && "model" in offered, "the tool offers a model now");
+    assert.match(
+        guided,
+        /allows team workers on these models, passed to start as model: faux\/pricey/,
+    );
     assert.equal(
         (await app.agentState(allowed.agents.reviewer!.conversationId))?.model?.modelId,
         "pricey",
@@ -201,7 +192,12 @@ test("the owner allows models: Pi may use those, and is refused any other with w
         after.answer,
         /reviewer runs on faux\/pricey, which is neither this session's model nor one/,
     );
-    assert.equal("model" in (offered ?? {}), false, "the tool offers no model again");
+    await ask(id, "status");
+    assert.doesNotMatch(
+        guided,
+        /allows team workers on these models/,
+        "the guide lists none again",
+    );
 });
 
 test("a subagent its model failed is reported with the model, and Pi is told to stop and tell the user", async () => {

@@ -279,7 +279,12 @@ test(
         await say(
             app,
             id,
-            doing("subagent", { action: "spawn", name: "helper", message: "use the key" }),
+            doing("team", {
+                action: "start",
+                mode: "quick",
+                name: "helper",
+                message: "use the key",
+            }),
         );
         await until(() => refusals() > before, "the subagent's refusal");
         app.config.addInvite("computer-invite", {
@@ -1269,7 +1274,7 @@ test("only ticked bots use a secret, subagents never do, and a broken vault is r
     await say(
         restarted,
         id,
-        doing("subagent", { action: "spawn", name: "helper", message: "use the key" }),
+        doing("team", { action: "start", mode: "quick", name: "helper", message: "use the key" }),
     );
     await until(
         () => results.some((each) => each.includes("only available in the owner's private")),

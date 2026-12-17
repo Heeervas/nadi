@@ -11,6 +11,7 @@ import { projectTrialTools, type TrialToolView } from "./trial-runtime.ts";
 import { trialRecall, type TrialRecall } from "./trial-recall.ts";
 import { ROUTING_STUBS, STUB_TRIAL_TOOLS } from "./trial-policy.ts";
 
+import { isRawEmpty } from "../../runtime/optional-args.ts";
 import { cutWhole } from "../../sessions/records/cut.ts";
 import { defang } from "../../sessions/runs/fence.ts";
 
@@ -204,6 +205,57 @@ function simulatedDelegation(args: JsonObject, { receipts }: StubState) {
     return `Synthetic receipt ${receipt}: ${name}; not sent.`;
 }
 
+/** A verb's own fields, blanks dropped as the native tool drops them. */
+function fieldsOf(args: JsonObject, keys: readonly string[]): JsonObject {
+    return Object.fromEntries(
+        keys.flatMap((key) => (isRawEmpty(args[key]) ? [] : [[key, args[key]!]])),
+    );
+}
+
+/** `bot_delegate`'s verbs over the same synthetic bots and receipts: never live mail, stops or private chats. */
+function simulatedVerb(args: JsonObject, state: StubState) {
+    const { action } = args;
+
+    if (action === "list" && isRawEmpty(args.query) && !state.recall) {
+        if (!isRawEmpty(args.profile)) {
+            const [name, , session] = specialist(args.profile);
+
+            return `Synthetic chat for ${name}: ${session} (idle). No transcript.`;
+        }
+
+        const bots = specialists.map(([name, role]) => `- ${name}: ${role}`);
+
+        return ["Synthetic bots (idle):", ...bots, "No live teammates."].join("\n");
+    }
+
+    if (action === "list" || action === "read") {
+        const search = action === "list";
+        const keys = search ? ["query", "cursor", "profile", "limit"] : ["id", "offset", "limit"];
+
+        return trialRecall(
+            "bot_delegate",
+            { mode: search ? "search" : "read", ...fieldsOf(args, keys) },
+            state.recall,
+        );
+    }
+
+    if (state.recall) {
+        throw new Error("bot_delegate is unavailable in this eval trial.");
+    }
+
+    if (action === "status") {
+        return syntheticStatus(fieldsOf(args, ["id", "includeAnswer"]), state.receipts);
+    }
+
+    if (action === "start") {
+        const keys = ["profile", "chat", "brief", "reason", "refs", "model", "thinking", "folder"];
+
+        return simulatedDelegation(fieldsOf(args, keys), state);
+    }
+
+    throw new Error("No bot mail or stops in an eval trial: only simulated hand-offs.");
+}
+
 // Only the isolation extension selects this wrapper. Never consult the live session catalogue.
 const hidden = [
     "tracked_handoffs",
@@ -267,19 +319,12 @@ const handlers: Record<string, StubHandler> = {
     chat_search: (args, state) =>
         state.recall ? trialRecall("chat_search", args, state.recall) : searchChat(args, state),
     session_read: (args, state) => trialRecall("session_read", args, state.recall),
-    bots: () =>
-        ["Synthetic bots (idle):", ...specialists.map(([name, role]) => `- ${name}: ${role}`)].join(
-            "\n",
-        ),
-    bot_sessions: ({ profile }) => {
-        const [name, , session] = specialist(profile);
-
-        return `Synthetic chat for ${name}: ${session} (idle). No transcript.`;
-    },
     bot_delegate: (args, state) =>
-        state.recall || args.mode !== undefined
-            ? trialRecall("bot_delegate", args, state.recall)
-            : simulatedDelegation(args, state),
+        typeof args.action === "string" && args.action.trim() !== ""
+            ? simulatedVerb(args, state)
+            : state.recall || args.mode !== undefined
+              ? trialRecall("bot_delegate", args, state.recall)
+              : simulatedDelegation(args, state),
 };
 
 export function createTrialStubRegistry(

@@ -394,7 +394,6 @@ test("Host packs get separate folders; leads can delegate and Reviewer remains r
     for (const tool of [
         "browser",
         "bot_delegate",
-        "subagent",
         "team",
         "ask",
         "artifact",
@@ -548,7 +547,7 @@ async function assertScoutReadOnly(
         "edit",
         "bash",
         "browser",
-        "subagent",
+        "team",
         "bot_delegate",
         "bot_intercom",
         "session_start",
@@ -731,6 +730,7 @@ function assertStarterContract(
             "bash",
             "browser",
             "subagent",
+            "team",
             "schedule",
             "memory",
             "samsk_add",
@@ -743,8 +743,8 @@ function assertStarterContract(
     }
 
     if (file === "dev-coordinator.md") {
-        assert.ok(tools.includes("subagent"), "dev-coordinator.md includes subagent");
-        assert.ok(tools.includes("team"), "dev-coordinator.md includes team beside subagent");
+        assert.ok(!tools.includes("subagent"), "dev-coordinator.md lists no retired subagent");
+        assert.ok(tools.includes("team"), "dev-coordinator.md includes team");
         assert.deepEqual(frontmatter.delegates, ["scout", "researcher", "builder", "reviewer"]);
     }
 
@@ -791,7 +791,7 @@ test("all starter packs parse cleanly and declare coherent, non-stale tools and 
     }
 });
 
-test("Developer alone runs subagent, delegates to Scout/Researcher/Builder/Reviewer, and blocks excess permissions", async (t) => {
+test("Developer alone runs quick team workers, delegates to Scout/Researcher/Builder/Reviewer, and blocks excess permissions", async (t) => {
     const { app, packs } = await open(t);
     const nadi = join(hostRealpath(app.home), "Nadi");
 
@@ -809,7 +809,7 @@ test("Developer alone runs subagent, delegates to Scout/Researcher/Builder/Revie
     const scout = byName("Scout").conversationId;
     const coordCan = await app.toolPolicies.allows(coordinator, context);
 
-    assert.equal(coordCan("subagent"), true);
+    assert.equal(coordCan("team"), true);
 
     for (const denied of ["write", "edit", "bot_settings", "routine", "gate", "webhook"]) {
         assert.equal(coordCan(denied), false, `Dev Coordinator denies ${denied}`);
@@ -819,7 +819,7 @@ test("Developer alone runs subagent, delegates to Scout/Researcher/Builder/Revie
     await say(
         app,
         coordinator,
-        'CALL subagent {"action":"spawn","name":"local-scout","message":"Map callers"}',
+        'CALL team {"action":"start","mode":"quick","name":"local-scout","message":"Map callers"}',
     );
     await app.harness.waitForIdle(context);
     assert.match((await modelTexts(app, coordinator)).join("\n"), /Started local-scout/);
@@ -845,8 +845,8 @@ test("Developer alone runs subagent, delegates to Scout/Researcher/Builder/Revie
     const builderCan = await app.toolPolicies.allows(byName("Builder").conversationId, context);
     const reviewerCan = await app.toolPolicies.allows(byName("Reviewer").conversationId, context);
 
-    assert.equal(builderCan("write") && builderCan("bash") && !builderCan("subagent"), true);
-    assert.equal(reviewerCan("read") && !reviewerCan("write") && !reviewerCan("subagent"), true);
+    assert.equal(builderCan("write") && builderCan("bash") && !builderCan("team"), true);
+    assert.equal(reviewerCan("read") && !reviewerCan("write") && !reviewerCan("team"), true);
 });
 
 test("Developer works in no-browser mode and fails cleanly when a worker is retired", async (t) => {
@@ -1017,7 +1017,7 @@ test("Clean Dev Coordinator upgrade adds verified starter Scout, skips personal 
     });
     const updated = agentFrontmatter(readFileSync(coordPath, "utf8")).frontmatter;
 
-    assert.ok((updated.tools as string[]).includes("subagent"));
+    assert.ok((updated.tools as string[]).includes("team"));
     assert.deepEqual(updated.delegates, ["scout", "builder", "reviewer"]);
     assert.deepEqual((await (await request("bot-packs/updates")).json()).bots, []);
 
@@ -1026,7 +1026,7 @@ test("Clean Dev Coordinator upgrade adds verified starter Scout, skips personal 
     await app.bots.reload(owner(app), coordinator.conversationId);
     const can = await app.toolPolicies.allows(coordinator.conversationId, context);
 
-    assert.equal(can("subagent"), true);
+    assert.equal(can("team"), true);
     await delegate(app, coordinator.conversationId, "Scout");
     await expectDelegateDenied(
         app,
@@ -1135,7 +1135,7 @@ test("Customized Dev Coordinator upgrade preserves reduced tools, system opt-out
     assert.equal(can("read") && can("bash"), true);
 
     for (const denied of [
-        "subagent",
+        "team",
         "browser",
         "schedule",
         "memory",

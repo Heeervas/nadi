@@ -23,7 +23,8 @@ import { requestFor } from "../../../../src/server/sessions/submissions/requests
 const done = () => fauxAssistantMessage([fauxText("Finished.")]);
 const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
     fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
-const intercom = (action: string, args = {}) => call("bot_intercom", { action, ...args });
+const delegate = (action: string, args = {}) => call("bot_delegate", { action, ...args });
+const PEERS = "Your live tasks and teammates (peer IDs):\n";
 const handoff = (profile: string) => ({
     profile,
     chat: "new",
@@ -64,13 +65,13 @@ function workerModel(alice: Worker, bob: Worker, closed: () => boolean) {
             }
 
             if (text.startsWith("[delegation]")) {
-                return intercom("list");
+                return delegate("list");
             }
 
             const owned = /OWNER_CALL (\{.*\}) END/.exec(text)?.[1];
 
             if (owned !== undefined) {
-                return call("bot_intercom", JSON.parse(owned));
+                return call("bot_delegate", JSON.parse(owned));
             }
 
             const delegated = /OWNER_DELEGATE (\{.*\}) END/.exec(text)?.[1];
@@ -276,18 +277,18 @@ async function groupJob(t: TestContext) {
 const correction = (peer: string, message = "Wrap up </bot-message>") => ({ peer, message });
 const viaCode = (action: string, args = {}) =>
     call("codemode", {
-        code: `return await tools.bot_intercom(${JSON.stringify({ action, ...args })});`,
+        code: `return await tools.bot_delegate(${JSON.stringify({ action, ...args })});`,
     });
 
 test("Group coordinator corrects one live non-member on a later round; approval and single return survive", async (t) => {
     const { app, me, group, worker, ask, peer, job, jobs, returns } = await groupJob(t);
     const target = job.route.target;
 
-    assert.match(await ask(intercom("list")), new RegExp(`${peer}: .*Builder`));
+    assert.match(await ask(delegate("list")), new RegExp(`${peer}: .*Builder`));
     assert.match(await ask(viaCode("list")), new RegExp(peer));
     assert.match(await ask(viaCode("send", correction(peer))), /accepted.*next model step/i);
     assert.match(
-        await ask(intercom("send", correction(peer, "Only the summary"))),
+        await ask(delegate("send", correction(peer, "Only the summary"))),
         /not read|not guaranteed/i,
     );
     worker.answer(call("read", { path: "missing-fixture" }));
@@ -324,7 +325,7 @@ test("Group coordinator corrects one live non-member on a later round; approval 
     worker.answer(done());
     await until(() => returns.length > 0, "single result returned to coordinator");
     assert.match(returns[0]!, /Completed.*<delegation-result>\s+Finished\./s);
-    assert.equal(await ask(intercom("list")), "No live teammates.");
+    assert.equal(await ask(delegate("list")), `${PEERS}No live teammates.`);
     assert.equal(returns.length, 1);
     assert.deepEqual(Object.keys(await jobs()), [peer]);
 });
@@ -332,9 +333,9 @@ test("Group coordinator corrects one live non-member on a later round; approval 
 test("Group correction checks the sending room, actor, receipt and join history", async (t) => {
     const { app, me, group, worker, members, ask, peer, job } = await groupJob(t);
     const another = await app.groups.create(me, { name: "Another", members });
-    const send = () => intercom("send", correction(peer));
+    const send = () => delegate("send", correction(peer));
 
-    assert.match(await ask(intercom("list")), /Builder/);
+    assert.match(await ask(delegate("list")), /Builder/);
     assert.match(await ask(send(), another.id), /Not a live Group task/);
     assert.match(await ask(send(), group.id, members[1]), /Not a live Group task/);
     const hop = fauxAssistantMessage([fauxText("@Om please relay this")]);
@@ -342,14 +343,14 @@ test("Group correction checks the sending room, actor, receipt and join history"
     assert.match(await ask([hop, send()], group.id, members[1]), /Not a live Group task/);
     const outward = fauxAssistantMessage([fauxText("@Other please check")]);
 
-    assert.equal(await ask([outward, hop, intercom("list")]), "No live teammates.");
+    assert.equal(await ask([outward, hop, delegate("list")]), `${PEERS}No live teammates.`);
     assert.match(await ask([outward, hop, send()]), /Not a live Group task/);
     assert.match(
         await ask([outward, hop, viaCode("send", correction(peer))]),
         /Not a live Group task/,
     );
-    assert.match(await ask(intercom("send", correction("Builder"))), /Not a live Group task/);
-    assert.match(await ask(intercom("ask", correction(peer))), /Not a live teammate/);
+    assert.match(await ask(delegate("send", correction("Builder"))), /Not a live Group task/);
+    assert.match(await ask(delegate("ask", correction(peer))), /Not a live teammate/);
     assert.match(
         await ask(viaCode("send", { to: "Builder", message: "Wrap up" })),
         /leave this group/,
@@ -359,7 +360,7 @@ test("Group correction checks the sending room, actor, receipt and join history"
 
     await app.groups.removeMember(me, group.id, other);
     await app.groups.addMember(me, group.id, { botId: other, history: "from_here" });
-    assert.equal(await ask(intercom("list")), "No live teammates.");
+    assert.equal(await ask(delegate("list")), `${PEERS}No live teammates.`);
     assert.match(await ask(send()), /Not a live Group task/);
     worker.answer(call("read", { path: "missing-fixture" }));
     assert.doesNotMatch(await worker.next(), /Wrap up/);
@@ -375,22 +376,27 @@ test("A Group result wake cannot see the coordinator's other running task", asyn
     alice.answer(done());
     const lookup = async () =>
         (await app.transcripts.allEntries(source.source, true)).find(
-            (entry) => entry.kind === "toolResult" && entry.name === "bot_intercom",
+            (entry) =>
+                entry.kind === "toolResult" &&
+                entry.name === "bot_delegate" &&
+                entry.text.includes("peer IDs"),
         );
 
     await until(async () => !!(await lookup()), "list on the result wake");
     const result = await lookup();
 
-    assert.equal(result?.kind === "toolResult" && result.text, "No live teammates.");
+    assert.equal(result?.kind === "toolResult" && result.text, `${PEERS}No live teammates.`);
 });
 
 test("Replay counts once; a mail revocation between dispatch and admission stops a correction", async (t) => {
     const { app, me, main, worker, ask, peer } = await groupJob(t);
-    const tool = app.botMail.extension.tools!.find((tool) => tool.name === "bot_intercom")!;
+    const tool = app.bots.delegations.extension.tools!.find(
+        (tool) => tool.name === "bot_delegate",
+    )!;
     const execute = tool.execute.bind(tool);
 
     assert.match(
-        await ask(intercom("send", correction(peer, "x".repeat(8001)))),
+        await ask(delegate("send", correction(peer, "x".repeat(8001)))),
         /8000 characters total/,
     );
     const replay = t.mock.method(tool, "execute", async (...args: Parameters<typeof execute>) => {
@@ -399,7 +405,7 @@ test("Replay counts once; a mail revocation between dispatch and admission stops
         return execute(...args);
     });
 
-    assert.match(await ask(intercom("send", correction(peer))), /already accepted/);
+    assert.match(await ask(delegate("send", correction(peer))), /already accepted/);
     replay.mock.restore();
     const pairs = (await app.harness.snapshot(BotMailRelayDoc, context))!.pairs;
 
@@ -411,7 +417,7 @@ test("Replay counts once; a mail revocation between dispatch and admission stops
 
         return execute(...args);
     });
-    assert.match(await ask(intercom("send", correction(peer, "Revoked"))), /Not a live Group task/);
+    assert.match(await ask(delegate("send", correction(peer, "Revoked"))), /Not a live Group task/);
     worker.answer(call("read", { path: "another-fixture" }));
     assert.doesNotMatch(await worker.next(), /Wrap up|Revoked/);
 });
@@ -419,7 +425,7 @@ test("Replay counts once; a mail revocation between dispatch and admission stops
 test("An outside input mixed into the worker run cannot receive a Group correction", async (t) => {
     const { app, me, worker, ask, peer, job } = await groupJob(t);
 
-    assert.match(await ask(intercom("send", correction(peer))), /accepted/);
+    assert.match(await ask(delegate("send", correction(peer))), /accepted/);
     await app.commands.submit(
         job.route.target,
         me,
@@ -431,7 +437,7 @@ test("An outside input mixed into the worker run cannot receive a Group correcti
 
     assert.match(request, /Webhook data/);
     assert.doesNotMatch(request, /Wrap up/);
-    assert.equal(await ask(intercom("list")), "No live teammates.");
+    assert.equal(await ask(delegate("list")), `${PEERS}No live teammates.`);
 });
 
 for (const end of ["Stop", "failure", "final answer"]) {
@@ -439,7 +445,7 @@ for (const end of ["Stop", "failure", "final answer"]) {
         const { app, me, worker, ask, peer, job, restart } = await groupJob(t);
         const target = job.route.target;
 
-        assert.match(await ask(intercom("send", correction(peer))), /accepted/);
+        assert.match(await ask(delegate("send", correction(peer))), /accepted/);
 
         if (end === "Stop") {
             await app.commands.abort(target, me);
@@ -458,7 +464,7 @@ for (const end of ["Stop", "failure", "final answer"]) {
         assert.equal(status.status, end === "final answer" ? "done" : "unanswered");
         assert.equal((await app.harness.snapshot(InboxDoc, target, context))!.items.length, 0);
         assert.deepEqual((await app.harness.snapshot(HeldDoc, target, context))?.items ?? [], []);
-        assert.match(await ask(intercom("send", correction(peer))), /Not a live Group task/);
+        assert.match(await ask(delegate("send", correction(peer))), /Not a live Group task/);
         const reopened = await restart();
 
         await reopened.commands.submit(target, owner(reopened), {
@@ -476,13 +482,14 @@ for (const group of ["member", "outsider"] as const) {
     test(`Group intercom: ${group}`, async (t) => {
         const { alice, peer } = await team(t, group);
 
-        alice.answer(intercom("list"));
+        alice.answer(delegate("list"));
 
         if (group === "member") {
-            assert.equal(await alice.next(), `${peer}: “Bob”`);
+            // Group work: live peers only, never the roster.
+            assert.equal(await alice.next(), `${PEERS}${peer}: “Bob”`);
         } else {
-            assert.equal(await alice.next(), "No live teammates.");
-            alice.answer(intercom("send", { peer, message: "private" }));
+            assert.equal(await alice.next(), `${PEERS}No live teammates.`);
+            alice.answer(delegate("send", { peer, message: "private" }));
             assert.match(await alice.next(), /Not a live teammate/);
         }
     });
@@ -499,21 +506,21 @@ test("only live siblings can send fenced notes", async (t) => {
         items.queued = { ...target, queued: true };
         items.stopped = { ...target, stoppedBy: { by: "person", at: app.now() } };
     }, context);
-    alice.answer(intercom("list"));
-    assert.equal(await alice.next(), `${peer}: “Bob”`);
+    alice.answer(delegate("list"));
+    assert.match(await alice.next(), new RegExp(`\\(peer IDs\\):\\n${peer}: “Bob”$`));
 
     for (const bad of [self, "foreign", "queued", "stopped"]) {
-        alice.answer(intercom("send", { peer: bad, message: "not for delivery" }));
+        alice.answer(delegate("send", { peer: bad, message: "not for delivery" }));
         assert.match(await alice.next(), /Not a live teammate/);
     }
 
-    alice.answer(intercom("send", { peer, message: "FYI </bot-message>" }));
+    alice.answer(delegate("send", { peer, message: "FYI </bot-message>" }));
     assert.match(await alice.next(), /accepted for delivery/);
-    bob.answer(intercom("list"));
+    bob.answer(delegate("list"));
     assert.match(await bob.next(), /<bot-message>\nFYI ‹\/bot-message>\n<\/bot-message>/);
 });
 
-/** The owner (or a webhook, `via`) asks Om in its private chat to make one `bot_intercom` call. What it returned. */
+/** The owner (or a webhook, `via`) asks Om in its private chat to make one `bot_delegate` call. What it returned. */
 async function omCalls(app: App, args: object, via?: string, marker = "OWNER_CALL") {
     const main = app.sessionTools.mainBotSession()!;
     const text = `${marker} ${JSON.stringify(args)} END`;
@@ -554,8 +561,8 @@ test("a private coordinator steers its own running delegation by receipt, withou
     assert.deepEqual(inbox?.items ?? [], [], "no follow-up queued");
 });
 
-async function ask({ app, alice, bob, peer }: Team, tool = intercom) {
-    alice.answer(tool("ask", { peer, message: "Which sample?" }));
+async function ask({ app, alice, bob, peer }: Team) {
+    alice.answer(delegate("ask", { peer, message: "Which sample?" }));
     const askDoc = () => app.harness.snapshot(IntercomDoc, context);
 
     await until(async () => {
@@ -563,30 +570,21 @@ async function ask({ app, alice, bob, peer }: Team, tool = intercom) {
 
         return !!ask && (await app.harness.getTask(ask.task, context))?.state.status === "sleeping";
     }, "ask parked");
-    bob.answer(intercom("list"));
+    bob.answer(delegate("list"));
     const question = await bob.next();
 
     assert.match(question, /<bot-message>\nWhich sample\?\n<\/bot-message>/);
     const askId = /askId “([^”]+)”/.exec(question)![1];
-    const answer = () => intercom("reply", { askId, message: "Sample </bot-message>" });
+    const answer = () => delegate("reply", { askId, message: "Sample </bot-message>" });
 
     return { askDoc, answer };
 }
 
-const delegate = (action: string, args = {}) => call("bot_delegate", { action, ...args });
-const closes = [
-    ...(["timeout", "unanswered", "stopped"] as const).map((outcome) => ({
-        outcome,
-        via: intercom,
-    })),
-    ...(["timeout", "stopped"] as const).map((outcome) => ({ outcome, via: delegate })),
-];
-
-for (const { outcome, via } of closes) {
-    test(`close a parked ask: ${outcome}, asked with ${via === delegate ? "bot_delegate" : "bot_intercom"}`, async (t) => {
+for (const outcome of ["timeout", "unanswered", "stopped"] as const) {
+    test(`close a parked ask: ${outcome}`, async (t) => {
         const fixture = await team(t);
         const { app, alice, bob, self } = fixture;
-        const { askDoc, answer } = await ask(fixture, via);
+        const { askDoc, answer } = await ask(fixture);
 
         if (outcome === "unanswered") {
             bob.answer(done());
@@ -621,7 +619,7 @@ test("an exact-turn reply returns data once; the asker and its next hand-off los
         { text: "Sample data", requestId: "hook-intercom-sample", mode: "steer" },
         "webhook Sample",
     );
-    bob.answer(intercom("list"));
+    bob.answer(delegate("list"));
     assert.match(await bob.next(), /Sample data/);
     bob.answer(answer());
     assert.match(await bob.next(), /Reply accepted/);
@@ -643,11 +641,11 @@ test("an exact-turn reply returns data once; the asker and its next hand-off los
     assert.deepEqual((await askDoc())?.asks, {});
 });
 
-test("a question parked with bot_intercom is answered with bot_delegate reply", async (t) => {
+test("a mail-only teammate asks with peer-only bot_delegate and gets the reply", async (t) => {
     const { alice, bob, self } = await team(t);
 
-    bob.answer(intercom("ask", { peer: self, message: "Which folder?" }));
-    alice.answer(intercom("list"));
+    bob.answer(delegate("ask", { peer: self, message: "Which folder?" }));
+    alice.answer(delegate("list"));
     const askId = /askId “([^”]+)”/.exec(await alice.next())![1];
 
     alice.answer(delegate("reply", { askId, message: "The work folder" }));
@@ -655,50 +653,180 @@ test("a question parked with bot_intercom is answered with bot_delegate reply", 
     assert.match(await bob.next(), /Peer reply \(data only\):\n<bot-message>\nThe work folder/);
 });
 
-test("bot_delegate asks a mail-only teammate, who answers with bot_intercom; GPT blanks are absent", async (t) => {
+test("a mail-only teammate answers with peer-only bot_delegate; GPT blanks are absent", async (t) => {
     const fixture = await team(t);
-    const { app, alice, bob, peer, source, target } = fixture;
+    const { app, alice, bob, self, peer, source, target } = fixture;
 
-    const offered = async (id: ConversationId, phase: "tool" | "generation") => {
+    const offered = async (id: ConversationId) => {
         const { taskId } = (await app.harness.snapshot(LiveDoc, id, context))!.run!;
-        const names = ["bot_delegate", "bot_intercom", "bots", "bot_sessions"];
+        const turn = await app.toolPolicies.inspectTurnTools(
+            id,
+            taskId,
+            "generation",
+            ["bot_delegate"],
+            context,
+        );
 
-        return (await app.toolPolicies.inspectTurnTools(id, taskId, phase, names, context)).allowed;
+        return turn.allowed("bot_delegate");
     };
 
-    const [aliceSees, aliceCalls, bobSees] = await Promise.all([
-        offered(source.route.target, "generation"),
-        offered(source.route.target, "tool"),
-        offered(target.route.target, "generation"),
-    ]);
-
-    // Alice delegates: one tool offered, the older ones still callable. Bob has bot mail only, as before.
+    // Alice delegates; Bob has bot mail only, and is offered bot_delegate inside his hand-off alone.
     assert.deepEqual(
-        ["bot_delegate", "bot_intercom", "bots"].map((name) => aliceSees(name)),
-        [true, false, false],
+        await Promise.all([offered(source.route.target), offered(target.route.target)]),
+        [true, true],
     );
-    assert.equal(aliceCalls("bot_intercom"), true);
-    assert.deepEqual([bobSees("bot_delegate"), bobSees("bot_intercom")], [false, true]);
+    assert.equal(
+        await app.bots.delegations.offeredIn(
+            target.route.target,
+            "other-turn" as never,
+            "generation",
+        ),
+        false,
+    );
     const blanks = { brief: "", mode: null, refs: [], askId: null, to: "", id: {}, query: "" };
 
-    alice.answer(delegate("list", blanks));
-    assert.match(await alice.next(), new RegExp(`Bots:.*Bob.*peer IDs\\):\\n${peer}: “Bob”`, "s"));
-    alice.answer(delegate("ask", { ...blanks, peer, message: "Which sample?" }));
-    bob.answer(intercom("list"));
-    const question = await bob.next();
+    // Peer-only: live peers, never the roster; nothing that starts, reads or stops work; no direct mail.
+    bob.answer(delegate("list", blanks));
+    const peers = await bob.next();
 
     assert.match(
-        question,
-        /Answer with action reply, askId “[^”]+” \(bot_delegate, or bot_intercom\)/,
+        peers,
+        new RegExp(`^Your live tasks and teammates \\(peer IDs\\):\\n${self}: “Alice”$`),
     );
+
+    for (const refused of [
+        delegate("start", handoff("Leaf")),
+        delegate("status", { id: peer }),
+        delegate("read", { id: peer }),
+        delegate("stop", { id: peer }),
+        delegate("list", { profile: "Leaf" }),
+        delegate("list", { query: "sample" }),
+    ]) {
+        bob.answer(refused);
+        assert.match(await bob.next(), /With bot mail only/);
+    }
+
+    for (const legacy of [
+        call("bot_delegate", handoff("Leaf")),
+        call("bot_delegate", { id: peer }),
+    ]) {
+        bob.answer(legacy);
+        assert.match(await bob.next(), /Delegation is off/);
+    }
+
+    bob.answer(delegate("send", { to: "Alice", message: "hi" }));
+    assert.match(await bob.next(), /Direct intercom is off/);
+
+    alice.answer(delegate("list", blanks));
+    // Alice's roster is her Can delegate to list (Leaf); Bob is a live peer, not a direct-mail recipient.
+    assert.match(
+        await alice.next(),
+        new RegExp(`^Bots:\\n- Leaf:[^\\n]*\\n\\n.*peer IDs\\):\\n${peer}: “Bob”$`, "s"),
+    );
+    alice.answer(delegate("ask", { ...blanks, peer, message: "Which sample?" }));
+    bob.answer(delegate("list"));
+    const question = await bob.next();
+
+    assert.match(question, /Answer with action reply, askId “[^”]+” \(bot_delegate\)/);
     const askId = /askId “([^”]+)”/.exec(question)![1];
 
-    // A bot with bot mail only cannot reach the facade; its own reply tool answers the parked ask.
-    bob.answer(delegate("reply", { askId, message: "Not this way" }));
-    assert.doesNotMatch(await bob.next(), /Reply accepted/);
-    bob.answer(intercom("reply", { askId, message: "Sample B" }));
+    bob.answer(delegate("reply", { askId, message: "Sample B" }));
     assert.match(await bob.next(), /Reply accepted/);
     assert.match(await alice.next(), /Peer reply \(data only\):\n<bot-message>\nSample B/);
+});
+
+test("a mail-only teammate lists and replies through Codemode; start, titles and direct mail stay refused", async (t) => {
+    const { alice, bob, self, peer } = await team(t);
+
+    bob.answer(viaCode("list"));
+    assert.match(await bob.next(), new RegExp(`${self}: “Alice”`));
+
+    for (const [refused, why] of [
+        [viaCode("start", handoff("Leaf")), /With bot mail only/],
+        [viaCode("list", { profile: "Leaf" }), /With bot mail only/],
+        [viaCode("send", { to: "Alice", message: "hi" }), /Direct intercom is off/],
+    ] as const) {
+        bob.answer(refused);
+        assert.match(await bob.next(), why);
+    }
+
+    alice.answer(delegate("ask", { peer, message: "Which sample?" }));
+    bob.answer(delegate("list"));
+    const askId = /askId “([^”]+)”/.exec(await bob.next())![1];
+
+    bob.answer(viaCode("reply", { askId, message: "Sample C" }));
+    assert.match(await bob.next(), /Reply accepted/);
+    assert.match(await alice.next(), /Peer reply \(data only\):\n<bot-message>\nSample C/);
+});
+
+test("Om's bot_brief stays in private chats: a Group room or Group work gets no roster or private reply", async (t) => {
+    const SECRET = "PRIVATE-SENTINEL-7Q";
+    const results: string[] = [];
+    const model = scriptedModel(
+        (request) => {
+            const { role, text } = lastText(request as never);
+
+            if (role === "toolResult") {
+                results.push(text);
+            } else if (text.includes("PLANT")) {
+                return fauxAssistantMessage([fauxText(SECRET)]);
+            } else if (text.includes("BRIEF") || text.includes("<group-thread>")) {
+                return call("bot_brief", {});
+            }
+
+            return done();
+        },
+        { pace: false },
+    );
+    const app = await openApp(model, join(root, t.name), undefined, { mainBot: true });
+
+    t.after(() => app.close());
+    const { me, main, lead, members, group } = await launchGroup(app);
+    const other = app.bots.list().find(({ bot }) => bot.name === "Other")!.conversationId;
+    let turns = 0;
+
+    const turn = async (id: ConversationId, text: string, requestId = `turn-${++turns}`) => {
+        await app.commands.submit(id, me, { text, requestId });
+        await until(() => !app.isBusy(id), "turn ended");
+
+        return results.at(-1) ?? "";
+    };
+
+    await turn(other, "PLANT");
+    // Positive control: in Om's private chat, the brief carries Other's private reply.
+    assert.match(await turn(main, "BRIEF"), new RegExp(SECRET));
+    results.length = 0;
+    await app.groups.send(me, group.id, { text: "Review the launch", mentions: [lead] });
+    await until(async () => !(await app.groups.get(me, group.id)).answering, "room answered");
+    assert.match(results.join("\n"), /bot_brief works only in a private chat/);
+    assert.doesNotMatch(results.join("\n"), new RegExp(`${SECRET}|Other \\(`));
+
+    // Group work seeded on Om's chat, run by a routine: an owner's own message there would make it private again.
+    await app.harness.commit(async (tx) => {
+        const data = await tx.doc(DelegationsDoc);
+
+        data.chats = {
+            ...data.chats,
+            [String(main)]: {
+                source: Number(main),
+                group: { groupId: group.id, messageId: "m1", originRoom: 1, members },
+            },
+        };
+    }, context);
+    results.length = 0;
+    const work = await turn(main, "BRIEF", "schedule-1-brief");
+
+    assert.match(work, /bot_brief works only in a private chat/);
+    assert.doesNotMatch(work, new RegExp(SECRET));
+});
+
+test("bot mail switched off mid-task refuses a teammate's send at once", async (t) => {
+    const { app, bob, self } = await team(t);
+    const bobBot = app.bots.list().find(({ bot }) => bot.name === "Bob")!.conversationId;
+
+    await app.toolPolicies.save(owner(app), bobBot, { system: { mail: false } });
+    bob.answer(delegate("send", { peer: self, message: "still there?" }));
+    assert.match(await bob.next(), /blocked: bot_delegate is off in this bot's tool list/);
 });
 
 test("bot_delegate in a Group: own tasks by receipt only, no direct mail, no private chat titles", async (t) => {

@@ -64,63 +64,60 @@ function callStep(text: string) {
 
     const [name, args] =
         call === null
-            ? ["subagent", { action: "send", name: send![1]!, message: send![2]!, followUp: true }]
+            ? ["team", { action: "send", to: send![1]!, message: send![2]!, steer: false }]
             : [call[1]!, JSON.parse(call[2]!)];
 
     return fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
 }
 
-const app = await openApp(
-    scriptedModel((request) => {
-        const { role, text } = lastText(request as never);
-        const spawn =
-            /^spawn (\S+) (\S+)(?: (.*))?$/s.exec(role === "user" ? text : "") ??
-            /WP_SPAWN (\S+) (\S+)/.exec(role === "user" ? text : "");
-        const chain = /WORKER_CHAIN (\w+) (\{.*?\}) THEN (\w+) (\{.*\})/s.exec(text);
-        const next = role === "toolResult" && text.startsWith("Granted for this task") && then;
+const model = scriptedModel((request) => {
+    const { role, text } = lastText(request as never);
+    const spawn =
+        /^spawn (\S+) (\S+)(?: (.*))?$/s.exec(role === "user" ? text : "") ??
+        /WP_SPAWN (\S+) (\S+)/.exec(role === "user" ? text : "");
+    const chain = /WORKER_CHAIN (\w+) (\{.*?\}) THEN (\w+) (\{.*\})/s.exec(text);
+    const next = role === "toolResult" && text.startsWith("Granted for this task") && then;
 
-        if (next) {
-            then = undefined;
+    if (next) {
+        then = undefined;
 
-            return fauxAssistantMessage([fauxToolCall(...next)], { stopReason: "toolUse" });
-        }
+        return fauxAssistantMessage([fauxToolCall(...next)], { stopReason: "toolUse" });
+    }
 
-        if (role === "toolResult") {
-            return fauxAssistantMessage([fauxText(`tool: ${text}`)]);
-        }
+    if (role === "toolResult") {
+        return fauxAssistantMessage([fauxText(`tool: ${text}`)]);
+    }
 
-        const direct = callStep(role === "user" ? text : "");
+    const direct = callStep(role === "user" ? text : "");
 
-        if (direct !== undefined) {
-            return direct;
-        }
+    if (direct !== undefined) {
+        return direct;
+    }
 
-        if (chain !== null && spawn === null) {
-            then = [chain[3]!, JSON.parse(chain[4]!)];
+    if (chain !== null && spawn === null) {
+        then = [chain[3]!, JSON.parse(chain[4]!)];
 
-            return fauxAssistantMessage([fauxToolCall(chain[1]!, JSON.parse(chain[2]!))], {
-                stopReason: "toolUse",
-            });
-        }
+        return fauxAssistantMessage([fauxToolCall(chain[1]!, JSON.parse(chain[2]!))], {
+            stopReason: "toolUse",
+        });
+    }
 
-        return spawn === null
-            ? fauxAssistantMessage([fauxText("ok")])
-            : fauxAssistantMessage(
-                  [
-                      fauxToolCall("subagent", {
-                          action: "spawn",
-                          name: spawn[1]!,
-                          agent: spawn[2]!,
-                          message: spawn[3] ?? "hello",
-                      }),
-                  ],
-                  { stopReason: "toolUse" },
-              );
-    }),
-    undefined,
-    undefined,
-    { mainBot: true },
-);
+    return spawn === null
+        ? fauxAssistantMessage([fauxText("ok")])
+        : fauxAssistantMessage(
+              [
+                  fauxToolCall("team", {
+                      action: "start",
+                      mode: "quick",
+                      name: spawn[1]!,
+                      agent: spawn[2]!,
+                      message: spawn[3] ?? "hello",
+                  }),
+              ],
+              { stopReason: "toolUse" },
+          );
+});
+let app = await openApp(model, undefined, undefined, { mainBot: true });
 const agents = join(home, ".agents", "agents");
 const mcp = (tool: string) => createMcpToolName("hub", tool);
 
@@ -204,7 +201,7 @@ test("a named worker composes the target's own tools with the caller's MCP, reva
     const coordinator = (delegates: string) =>
         sync(
             "wp-coordinator",
-            `tools: [read, bash, subagent, antigravity, memory]\ndelegates: [${delegates}]\nmcp: [hub:caller_read]`,
+            `tools: [read, bash, team, antigravity, memory]\ndelegates: [${delegates}]\nmcp: [hub:caller_read]`,
         );
     const coord = await coordinator("wp-builder, wp-reviewer");
     const builder = await spawn(coord, "b", "wp-builder");
@@ -276,7 +273,7 @@ test("a named worker composes the target's own tools with the caller's MCP, reva
 test("a worker asks for what it lacks: the card shows in its root chat and grants this task only", async () => {
     const coord = await sync(
         "wp-coordinator",
-        "tools: [read, subagent]\ndelegates: [wp-builder]\nmcp: [hub:caller_read]",
+        "tools: [read, team]\ndelegates: [wp-builder]\nmcp: [hub:caller_read]",
     );
     const ask = { kind: "tool", name: "grep", reason: "Search for this task" };
     const search = { pattern: "needle-worker-scope", path: work };
@@ -338,7 +335,7 @@ test("a worker's task grant stays under its profile's ceiling: template exclusio
 
     const coord = await sync(
         "wp-coordinator",
-        "tools: [read, write, edit, bash, subagent]\ndelegates: [wp-review-tpl, wp-scout-tpl]",
+        "tools: [read, write, edit, bash, team]\ndelegates: [wp-review-tpl, wp-scout-tpl]",
     );
     const reviewer = await spawn(coord, "rv", "wp-review-tpl");
     const scout = await spawn(coord, "sc", "wp-scout-tpl");
@@ -346,10 +343,10 @@ test("a worker's task grant stays under its profile's ceiling: template exclusio
         app.toolPolicies.excludedFromGrants(id, names);
 
     // The Review template excludes edits; a system tool is never a worker's; Scout's missing shell may be asked for.
-    assert.deepEqual(await forbidden(reviewer, ["write", "edit", "bot_intercom", "grep"]), [
+    assert.deepEqual(await forbidden(reviewer, ["write", "edit", "bot_delegate", "grep"]), [
         "write",
         "edit",
-        "bot_intercom",
+        "bot_delegate",
     ]);
     assert.deepEqual(await forbidden(scout, ["bash", "write"]), []);
     assert.equal((await app.toolPolicies.allows(scout, context))("bash"), false, "missing");
@@ -385,7 +382,7 @@ test("a worker of a chat that keeps its creation list loses MCP the moment its b
         owner(app),
         { name: "wp-frozen-coord", role: "Coordinates", kind: "host", folder: work },
         undefined,
-        { tools: ["read", "subagent"], mcp: ["hub:search_text"], delegates: ["wp-builder"] },
+        { tools: ["read", "team"], mcp: ["hub:search_text"], delegates: ["wp-builder"] },
     );
     const om = app.bots.list().find(({ bot }) => bot.main === true)!.conversationId;
 
@@ -435,7 +432,7 @@ test("a worker of a chat that keeps its creation list loses MCP the moment its b
 test("a follow-up queued behind a worker's running message neither takes nor drops that message's grant", async () => {
     const coord = await sync(
         "wp-coordinator",
-        "tools: [read, subagent]\ndelegates: [wp-builder]\nmcp: [hub:caller_read]",
+        "tools: [read, team]\ndelegates: [wp-builder]\nmcp: [hub:caller_read]",
     );
     const ask = { kind: "tool", name: "grep", reason: "Search for this task" };
     const search = { pattern: "needle-follow-up", path: work };
@@ -487,7 +484,7 @@ test("a worker asks the owner: the card shows in its origin chat, and the reply 
         owner(app),
         { name: "wp-ask-coord", role: "Coordinates", kind: "host", folder: work },
         undefined,
-        { tools: ["read", "ask", "subagent", "request_capability"], delegates: ["wp-asker"] },
+        { tools: ["read", "ask", "team", "request_capability"], delegates: ["wp-asker"] },
     );
     const worker = await spawn(coord, "qa", "wp-asker", "WORKER_ASK");
     const card = () =>
@@ -518,7 +515,7 @@ test("a worker asks the owner: the card shows in its origin chat, and the reply 
 
     assert.ok((await declared(self)).includes("request_capability"), "self worker keeps it");
     assert.equal((await app.toolPolicies.allows(self, context))("request_capability"), true);
-    await app.toolPolicies.save(owner(app), coord, { tools: ["read", "ask", "subagent"] });
+    await app.toolPolicies.save(owner(app), coord, { tools: ["read", "ask", "team"] });
 
     const narrow = await spawn(coord, "me2", "self");
 
@@ -630,7 +627,7 @@ test("a linked team worker asks as its lead's worker: one Needs you row on the l
 
 test("a linked worker's task grant stays its own: a quick helper it starts never inherits it", async () => {
     await app.setExtensionEnabled(owner(app), "agent-teams.ts", true);
-    await sync("wp-grant-worker", "tools: [read, subagent]");
+    await sync("wp-grant-worker", "tools: [read, team]");
     const lead = await sync(
         "wp-grant-lead",
         "tools: [read, bash, team]\ndelegates: [wp-grant-worker]",
@@ -773,22 +770,29 @@ async function askAndReply(research: ConversationId, build: ConversationId, buil
     );
 }
 
-/** Peer-only workers message their team only; one's own subagent grant still starts quick workers via team. */
+/**
+ * Peer-only workers message their team only: they never start work, quick or session. A worker whose own profile
+ * grants team (here an old `subagent` grant, upgraded as it is read) starts quick workers, never sessions.
+ */
 async function assertPeerOnly(research: ConversationId, build: ConversationId, buildHere: string) {
-    for (const [who, verb] of [
-        [research, { action: "start", mode: "quick", message: "spawn" }],
-        [research, { action: "stop", to: buildHere }],
-        [research, { action: "accept", to: buildHere }],
-        [research, { action: "status", to: buildHere }],
-        [build, { action: "start", mode: "session", message: "spawn" }],
+    for (const verb of [
+        { action: "start", mode: "quick", message: "spawn" },
+        { action: "start", message: "spawn" },
+        { action: "start", mode: "session", message: "spawn" },
+        { action: "stop", to: buildHere },
+        { action: "accept", to: buildHere },
+        { action: "status", to: buildHere },
     ] as const) {
-        const refused = await teamCall(who, verb);
+        const refused = await teamCall(research, verb);
 
         assert.equal(refused.isError, true, `${verb.action} refused`);
         assert.match(refused.text, /only to message its team/, refused.text);
     }
 
-    // Its own subagent grant still starts quick workers through team, which the model sees instead.
+    const session = await teamCall(build, { action: "start", mode: "session", message: "spawn" });
+
+    assert.equal(session.isError, true, session.text);
+    assert.match(session.text, /cannot start sessions/, session.text);
     const quick = await teamCall(build, { action: "start", message: "Check one file" });
 
     assert.equal(quick.isError, false, quick.text);
@@ -798,6 +802,7 @@ test("named session siblings without team message each other through team, and o
     await app.setExtensionEnabled(owner(app), "agent-teams.ts", true);
     // Its profile lists team, but its start asked for read only: team is still for messaging only.
     await sync("wp-sib-research", "tools: [read, team]");
+    // A profile from before team ran quick workers: its subagent grant now reads as team.
     await sync("wp-sib-build", "tools: [read, subagent]");
     const lead = await sync(
         "wp-sib-lead",
@@ -842,4 +847,84 @@ test("named session siblings without team message each other through team, and o
     assert.ok(unknown.text.includes(buildHere), unknown.text);
 
     await assertPeerOnly(research!, build!, buildHere);
+});
+
+test("a named worker started with no tools gets no MCP either, before and after a restart", async (t) => {
+    const enable = () => t.mock.method(app.mcp, "isEnabled", () => true);
+
+    enable();
+    await catalog(true, "none");
+    await app.setExtensionEnabled(owner(app), "agent-teams.ts", true);
+    await sync("wp-none-target", "tools: [read, grep]\nmcp: [hub]");
+    const lead = await sync(
+        "wp-none-lead",
+        "tools: [read, team]\ndelegates: [wp-none-target]\nmcp: [hub:caller_read]",
+    );
+
+    const start = async (extra: object) => {
+        const result = await teamCall(lead, {
+            action: "start",
+            agent: "wp-none-target",
+            message: "hello",
+            ...extra,
+        });
+
+        assert.equal(result.isError, false, result.text);
+    };
+
+    const quick = async (name: string, extra: object = {}) => {
+        await start({ mode: "quick", name, ...extra });
+
+        return (await app.harness.snapshot(SubagentsDoc, lead, context))!.agents[name]!
+            .conversationId;
+    };
+
+    const none = await quick("none", { tools: [] });
+    const full = await quick("full");
+
+    await start({ mode: "session", title: "wp-none-session", tools: [] });
+    const session = Object.entries(app.sessionCatalogue())
+        .filter(([, meta]) => meta.linkedFrom?.id === Number(lead))
+        .map(([id]) => Number(id) as unknown as ConversationId)[0]!;
+    const names = ["caller_read", "note_read", "vault_list"].map(mcp);
+    const declared = async (id: ConversationId) =>
+        (await (await app.conversation(id)).agent(context)).tools.map(({ name }) => name);
+
+    const assertNoMcp = async (id: ConversationId) => {
+        const allows = await app.toolPolicies.allows(id, context);
+
+        assert.deepEqual(
+            (await declared(id)).filter((name) => name.startsWith("mcp__")),
+            [],
+        );
+
+        for (const name of names) {
+            assert.equal(allows(name), false, `${name} allowed`);
+        }
+
+        assert.ok(await app.toolPolicies.check(id, mcp("caller_read"), context), "refused");
+    };
+
+    await until(() => !app.isBusy(session), "the session worker idle");
+
+    for (const id of [none, session]) {
+        await assertNoMcp(id);
+    }
+
+    // Asked for no tools, a session worker still messages its team.
+    assert.equal((await app.toolPolicies.allows(session, context))("team"), true);
+    // The same target without `tools: []` inherits the caller's MCP and borrows its read-only grants.
+    assert.equal((await app.toolPolicies.allows(full, context))(mcp("caller_read")), true);
+    assert.ok((await declared(full)).includes(mcp("note_read")));
+
+    await app.close();
+    app = await openApp(model, undefined, undefined, { mainBot: true });
+    enable();
+    await app.mcp.syncExtensions();
+
+    for (const id of [none, session]) {
+        await assertNoMcp(id);
+    }
+
+    assert.equal((await app.toolPolicies.allows(full, context))(mcp("caller_read")), true);
 });

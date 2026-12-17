@@ -18,7 +18,7 @@ export default [
         ],
     },
     {
-        files: ["**/*.ts"],
+        files: ["**/*.{ts,tsx}"],
         languageOptions: {
             parser: tseslint.parser,
         },
@@ -45,7 +45,7 @@ export default [
     },
     prettier,
     {
-        files: ["**/*.{js,mjs,cjs,ts}"],
+        files: ["**/*.{js,mjs,cjs,ts,tsx}"],
         plugins: {
             "@stylistic": stylistic,
         },

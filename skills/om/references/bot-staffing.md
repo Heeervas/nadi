@@ -4,13 +4,13 @@ Load this reference when incoming work looks recurring, domain-specific, or outs
 
 ## 1. Check Coverage Before Creating Anything
 
-Always call `bots` first to inspect the live roster and roles, then choose the lightest fit:
+In a private chat, always call `bot_brief` first to inspect the live roster and roles (it is refused in Groups and Group work), then choose the lightest fit:
 
-| Situation                                                      | Decision                                                                                                | Example                                                                                                                |
-| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| An existing specialist already covers the domain and placement | **Reuse that bot** via `bot_delegate` (do not create a duplicate)                                       | Code fix when `Builder` exists; web lookup when `Researcher` exists                                                    |
-| No bot fits and the kind of work can come back (the default)   | **Create a reusable specialist for that kind of work**, then send this task to it with `bot_delegate`   | Brand audit of a website: create `Designer`, then delegate the audit; a multi-week creativity course: create a `Coach` |
-| Clearly one-off work tied to one repo or project               | **Project-only role** (`subagent` or `session_start`); a task-only bot only when the owner asks for one | One-time migration script or single PR audit                                                                           |
+| Situation                                                      | Decision                                                                                                   | Example                                                                                                                |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| An existing specialist already covers the domain and placement | **Reuse that bot** via `bot_delegate` (do not create a duplicate)                                          | Code fix when `Builder` exists; web lookup when `Researcher` exists                                                    |
+| No bot fits and the kind of work can come back (the default)   | **Create a reusable specialist for that kind of work**, then send this task to it with `bot_delegate`      | Brand audit of a website: create `Designer`, then delegate the audit; a multi-week creativity course: create a `Coach` |
+| Clearly one-off work tied to one repo or project               | **Project-only role** (`team` worker or `session_start`); a task-only bot only when the owner asks for one | One-time migration script or single PR audit                                                                           |
 
 The task's specifics (which site, which files, the deadline) go in the brief you send, never in the bot's profile. Ask the owner only when you are unsure which row applies or a similar bot already exists; otherwise decide and say what you did.
 

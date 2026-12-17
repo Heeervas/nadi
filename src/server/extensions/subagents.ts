@@ -1,6 +1,7 @@
 /**
- * Persistent background subagents, after Pi Durable's example 23. One `subagent` tool spawns named subagents,
- * messages them, stops them, and lists them. Each subagent is its own conversation, so a user can open it, watch it
+ * Persistent background subagents (`team`'s quick workers), after Pi Durable's example 23. `team` (`team-router.ts`)
+ * starts named subagents through this engine, messages them, stops them, and lists them; the older `subagent` tool is
+ * retired. Each subagent is its own conversation, so a user can open it, watch it
  * work, and talk to it. Their answers go back to the parent at its next pause: after a tool call, or, when it is idle,
  * a moment after. Answers that arrive meanwhile wait together, and go as one message, so many subagents cost the
  * parent one extra turn at most rather than one each, and its queue holds one message of theirs at a time.
@@ -16,8 +17,6 @@
 import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessage, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { StringEnum } from "@earendil-works/pi-ai";
-import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import {
@@ -29,7 +28,6 @@ import {
     configure,
     defineExtension,
     defineTask,
-    defineTool,
     type Extension,
     InboxDoc,
     LiveDoc,
@@ -41,7 +39,6 @@ import {
     type TaskId,
     type TaskRuntime,
     type ToolExecutionApi,
-    type ToolRegistration,
     type Tx,
 } from "@earendil-works/pi-durable";
 import {
@@ -59,7 +56,6 @@ import { GROUP_SOFT_CAP_NOTE } from "../nadi/bots/coordination/groups.ts";
 import { CHAT_SEARCH_TOOL } from "../nadi/context/chat-search.ts";
 import { admitWithColdResume } from "../nadi/context/cold-resume.ts";
 import { describe } from "../runtime/errors.ts";
-import { blankAsUndefined, preserveEmpty } from "../runtime/optional-args.ts";
 import {
     hasExposedTool,
     type ExtensionWeb,
@@ -69,10 +65,9 @@ import {
     type QuickStartArgs,
     type QuickWorkerEngine,
 } from "../extension-runtime/host.ts";
-import { levelFor, sameModel, THINKING_LEVELS } from "../models/providers/models.ts";
+import { levelFor, sameModel } from "../models/providers/models.ts";
 import { modelFailure } from "../models/providers/provider-errors.ts";
 import {
-    REQUEST_SPEEDS,
     type RequestSpeed,
     saveSpeed,
     supportsFast,
@@ -86,7 +81,6 @@ import { formatDuration } from "../nadi/tools/resource-signals.ts";
 import {
     resolveResourceKey,
     resolveWorkRole,
-    WORK_ROLES,
     type WorkRole,
 } from "../nadi/bots/coordination/work-guard.ts";
 
@@ -1258,12 +1252,9 @@ function courierFor(limits: Limits) {
     });
 }
 
-const GUIDE = `You can delegate to background subagents with the subagent tool. A subagent is a disposable local helper, in your environment and folder, with its own transcript: it works while you keep talking to the user; its answer comes back to you at your next pause (after a tool call, or when you are done) as a message starting with "${REPORT_PREFIX}<name> answered". Answers that arrive together come in one message. Use them for independent, self-contained work (research, long builds, test runs, a second opinion). Give each message everything the subagent needs: it does not see this conversation. Do not poll: wait for the report. The user can open a subagent and talk to it directly.
-A subagent runs on your model. Name a thinking level when the work needs one: a cheap model can think hard, and a strong one can think little. Models are the user's to choose: never pick one on your own. If a subagent fails because of its model or provider (a sign-in, a missing model, a quota), stop and tell the user what failed; never start it again on another model.`;
-
 /** What the tool says when Pi names a model, and none but its own may be used. */
 const NO_CHOICE =
-    "Subagents run on this session's model: you cannot choose another. Leave model out. If the work needs a different model, stop and ask the user: only they choose models.";
+    "Quick workers run on this session's model: you cannot choose another. Leave model out. If the work needs a different model, stop and ask the user: only they choose models.";
 
 /** Models allowed for subagents (frozen lease list for eval trials, else owner config); none before support. */
 function allowedModels(host: NadiHost, id?: ConversationId): readonly string[] {
@@ -1293,25 +1284,17 @@ async function problemOf(host: NadiHost, ref: ModelRef, fresh: boolean) {
     return typeof host.modelProblem === "function" ? host.modelProblem(ref, fresh) : undefined;
 }
 
-/**
- * The guide, self-delegation note (for bots), and allowed models, each unavailable model saying why. Beside `team`,
- * whose guide covers quick workers, only the self note and models remain.
- */
-async function guide(
-    host: NadiHost,
-    conversationId?: ConversationId,
-    team = false,
-): Promise<string | undefined> {
+/** Beside `team`'s own guide: the self-delegation note (for bots) and allowed models, each unavailable one saying why. */
+async function guide(host: NadiHost, conversationId?: ConversationId): Promise<string | undefined> {
     const self = conversationId === undefined ? undefined : host.selfSubagent?.(conversationId);
     const selfNote =
         self === undefined
             ? ""
-            : `\nYou can also self-delegate in your current folder and tool ceiling with agent: "self" (or "${self.name}").`;
+            : `You can also self-delegate in your current folder and tool ceiling with team start, agent: "self" (or "${self.name}").`;
     const allowed = allowedModels(host, conversationId);
-    const base = team ? "" : GUIDE;
 
     if (allowed.length === 0) {
-        return `${base}${selfNote}`.trim() || undefined;
+        return selfNote || undefined;
     }
 
     const listed = await Promise.all(
@@ -1323,7 +1306,7 @@ async function guide(
         }),
     );
 
-    return `${base}${selfNote}\nThe user also allows subagents on these models, passed as model: ${listed.join(", ")}. Leave model out unless the work needs one of them; no others.`.trim();
+    return `${selfNote}\nThe user also allows team workers on these models, passed to start as model: ${listed.join(", ")}. Leave model out unless the work needs one of them; no others.`.trim();
 }
 
 /**
@@ -1430,13 +1413,6 @@ const WORKER_MEMORY = ["read", "none", "write"] as const;
 
 type WorkerMemoryChoice = (typeof WORKER_MEMORY)[number];
 
-const MEMORY_ARG = opt(
-    StringEnum(WORKER_MEMORY, {
-        description:
-            'spawn with agent only: its memory. "read" (default) reads, "none" has none, "write" may also save (only with agent "self").',
-    }),
-);
-
 type ChildPlan = {
     name: string;
     profile?: ReturnType<NadiHost["agentFiles"]>[number];
@@ -1477,23 +1453,10 @@ async function inheritEvalEnv(tx: Tx, host: NadiHost, src: ConversationId, dst: 
 // Runs in renderSections before planSystemEntries, so live subagentModels toggles add no pi.system entry in trials.
 function renderSubagentSection(
     host: NadiHost,
-    agent: Pick<Agent, "cwd" | "tools" | "callable">,
+    agent: Pick<Agent, "tools" | "callable">,
     id: ConversationId,
 ) {
-    if (!hasExposedTool(agent, "subagent")) {
-        return undefined;
-    }
-
-    if (isEvalCwd(host, id, agent.cwd) || hasLease(host, id)) {
-        const tools = agent.tools as ToolRegistration[];
-        const i = tools.findIndex((tool) => tool.name === "subagent");
-
-        if (i >= 0) {
-            tools[i] = { ...tools[i]!, ...subagentDeclaration(allowedModels(host, id).length > 0) };
-        }
-    }
-
-    return guide(host, id, hasExposedTool(agent, "team"));
+    return hasExposedTool(agent, "team") ? guide(host, id) : undefined;
 }
 
 async function checkSubagentRun(
@@ -1915,96 +1878,6 @@ function resolveSpawnAgent(
     );
 }
 
-const SPAWN_TOOLS = opt(
-    preserveEmpty(
-        arr(str(), {
-            description: "spawn only: the tool names it may use. Default: your tools.",
-        }),
-    ),
-);
-
-function buildSubagentDeclaration() {
-    const base = {
-        action: StringEnum(["spawn", "send", "stop", "status"] as const),
-        name: opt(str({ description: "Short kebab-case name, for example test-runner." })),
-        message: opt(str()),
-        followUp: opt(bool()),
-        thinking: opt(
-            StringEnum(THINKING_LEVELS, {
-                description:
-                    "spawn only: its thinking level; left out, yours. One its model lacks becomes the nearest lower one it has, else its lowest.",
-            }),
-        ),
-        speed: opt(
-            StringEnum(REQUEST_SPEEDS, {
-                description: "spawn only: normal or fast; leave out to copy this session's speed.",
-            }),
-        ),
-        tools: SPAWN_TOOLS,
-        agent: opt(
-            str({
-                description:
-                    'spawn only: an agent file name or unambiguous Markdown file stem (e.g. "Dev Coordinator" or "dev-coordinator") whose instructions it takes, or "self" / your own bot name to self-delegate with your own instructions in your current folder and tool ceiling.',
-            }),
-        ),
-        memory: MEMORY_ARG,
-        includeAgentsMd: opt(
-            bool({
-                description:
-                    "spawn with agent only: include the named bot's workspace AGENTS.md when working outside its workspace (default: true).",
-            }),
-        ),
-        resourceKey: opt(
-            str({
-                description:
-                    "spawn only: optional logical resource key for the concurrent build/review soft-guard (auto-derived only when cwd is inside /.worktrees/<slug>).",
-            }),
-        ),
-        role: opt(
-            StringEnum(WORK_ROLES, {
-                description:
-                    "spawn only: optional work role (build or review) for the concurrent soft-guard; inferred from agent builder/reviewer when resourceKey is set.",
-            }),
-        ),
-        replace: opt(
-            bool({
-                description:
-                    "spawn only: explicitly override an active (resourceKey, role) conflict; does NOT stop or prove the prior worker stopped.",
-            }),
-        ),
-    };
-    const offered = obj(
-        {
-            ...base,
-            model: opt(
-                str({
-                    description:
-                        "spawn only: one of the models the user allows for subagents, listed in your instructions, as provider/modelId. Leave it out to use your own model.",
-                }),
-            ),
-        },
-        { open: true },
-    );
-    // Without a choice, no model parameter at all. A model passed anyway is still refused.
-    const plain = obj(base, { open: true }) as unknown as typeof offered;
-
-    const declaration = (allow: boolean) => ({
-        description:
-            "Run disposable local helpers right here: background subagents in your own environment and folder, with no identity or memory of their own. Actions: spawn (name, message; optional " +
-            (allow ? "model, only one the user allows (it runs on your model otherwise), " : "") +
-            'thinking level and speed (left out: yours), tools to allow, and agent: an agent file name/stem whose instructions it takes, or "self"/your own bot name to self-delegate in your current folder' +
-            (allow ? "" : "; it runs on your model") +
-            "), send (name, message; followUp: true queues it after the current answer instead of steering), stop " +
-            "(name: aborts its current work), status (one name, or all). Answers come back to you as messages at your " +
-            "next pause; those that arrive together come in one.",
-        parameters: allow ? offered : plain,
-    });
-    const fixed = declaration(false);
-    const selectable = declaration(true);
-
-    return (allow: boolean) => (allow ? selectable : fixed);
-}
-
 async function formatSpawnReceipt(
     host: NadiHost,
     api: ToolExecutionApi,
@@ -2294,135 +2167,16 @@ function createQuickEngineAdapter(
     };
 }
 
-export const subagentDeclaration = buildSubagentDeclaration();
-
 export default function createSubagents(host: NadiHost, web?: ExtensionWeb) {
     const Courier = courierFor(host);
     const Reporter = reporterFor(Courier, host);
     const unregisterQuick = host.registerQuickEngine?.(createQuickEngineAdapter(host, Reporter));
 
     web?.onDispose(() => unregisterQuick?.());
-    // Read as the module is built: the app builds it again when the owner changes the models subagents may use, so the
-    // tool offers Pi a model only while some are allowed. Its call checks the list as it is then, whatever it offered.
-    const choosing = allowedModels(host).length > 0;
-    const subagent = defineTool({
-        name: "subagent",
-        ...subagentDeclaration(choosing),
-        // Not rerun after a crash: repeating stop could stop newer work. The model sees the interruption and can check
-        // with status.
-        replay: "unsafe",
-        execute: async (args, api, context) => {
-            const { action, message, followUp } = args;
-            const name = blankAsUndefined(args.name);
-            const reply = (text: string, conversationId?: ConversationId) => ({
-                output: [{ type: "text" as const, text }],
-                ...(conversationId === undefined || name === undefined
-                    ? {}
-                    : {
-                          details: {
-                              action,
-                              name,
-                              conversationId,
-                              ...(message === undefined ? {} : { message }),
-                          },
-                      }),
-            });
-            const registry = (await api.snapshot(SubagentsDoc, api.conversationId, context)) ?? {
-                agents: {},
-                reporters: {},
-            };
-
-            if (action === "status") {
-                return reply(await subagentStatus(registry, name, host, api, context));
-            }
-
-            if (name === undefined) {
-                return reply(`${action} needs a name.`);
-            }
-
-            const agent = Object.hasOwn(registry.agents, name) ? registry.agents[name] : undefined;
-
-            if (action !== "spawn" && agent === undefined) {
-                return reply(`No subagent named ${name}.`);
-            }
-
-            if (action === "stop") {
-                // Its report says the parent stopped it, not a person.
-                await api.commit(async (tx) => {
-                    const record = (await tx.doc(SubagentsDoc, api.conversationId)).agents[name];
-
-                    if (record !== undefined) {
-                        record.stoppedBy = { by: "parent", at: Date.now() };
-                    }
-                }, context);
-                await (await api.conversation(agent!.conversationId, context))!.abort(context);
-
-                return reply(`Stopped ${name}.`, agent!.conversationId);
-            }
-
-            if (message === undefined || message.trim() === "") {
-                return reply(`${action} needs a message.`);
-            }
-
-            const auth = await checkSubagentRun(host, api, context, action, agent?.conversationId);
-            const parent = await api.agent(context);
-
-            // Work goes to a subagent only on this session's model, or one the owner allows: one started on a model the
-            // owner no longer allows (or before there was a choice) gets none. A model a person set there is the
-            // owner's to allow too.
-            // A level set by hand stays: work sent to a subagent no longer lowers it (Pi Pocket 5a45afd).
-            if (action === "send") {
-                await checkSendModel(host, api, context, name, agent!.conversationId, parent.model);
-            }
-
-            // Resolve spawn options before the commit, so a refused model fails without side effects.
-            const { plan, guard, notes } = await planSubagentDispatch(
-                host,
-                api,
-                context,
-                { ...args, action, name },
-                parent,
-            );
-            const ownerDirect = await auth.isDirectOwner();
-            const committed = await api.commit(
-                (tx) =>
-                    commitSubagentDispatch(tx, {
-                        action,
-                        name,
-                        message,
-                        followUp,
-                        api,
-                        host,
-                        Reporter,
-                        auth,
-                        plan,
-                        guard,
-                        ownerDirect,
-                        parentModel: parent.model,
-                        notes,
-                    }),
-                context,
-            );
-            const current = (await api.snapshot(SubagentsDoc, api.conversationId, context))?.agents[
-                name
-            ];
-            const receipt = await formatSpawnReceipt(
-                host,
-                api,
-                context,
-                action,
-                current?.conversationId,
-                committed.text,
-            );
-
-            return reply(receipt, current?.conversationId);
-        },
-    });
 
     const SubagentTools: Extension = defineExtension({
         name: SUBAGENTS_EXTENSION,
         tasks: [Anchor, Reporter, Courier],
-        tools: [subagent],
         sections: [
             section("subagents", (i) => renderSubagentSection(host, i.agent, i.conversationId)),
         ],

@@ -20,8 +20,8 @@
 
 Nadi runs are durable across restarts, but replay-unsafe calls cut off mid-flight return an `"interrupted"` error because side effects may already have happened:
 
-- **Never retry blindly** (especially `bash`, `write`, `bot_intercom`, `session_send`, or MCP mutations).
-- **Inspect actual state first** (`read`, `git status`, `sessions`, `session_read`, `bots`, or a read-only query), then only perform what did not happen.
+- **Never retry blindly** (especially `bash`, `write`, `bot_delegate` `send`, `session_send`, or MCP mutations).
+- **Inspect actual state first** (`read`, `git status`, `sessions`, `session_read`, `bot_delegate` `list`, or a read-only query), then only perform what did not happen.
 
 ## Skills Not Showing
 
@@ -45,5 +45,5 @@ Nadi runs are durable across restarts, but replay-unsafe calls cut off mid-fligh
 
 ## Subagents & Delegations Stuck
 
-- Check `subagent(action="status")` or **Rail → Subagents board**; stop a wedged subagent with `subagent(action="stop", ...)`.
+- Check `team(action="status")` or **Rail → Subagents board**; stop a wedged worker with `team(action="stop", to=...)`.
 - Check a delegated bot with `bot_delegate({ id: "delegation-..." })` or `bot_brief({ name: "..." })`; if it is waiting on an owner approval, link `[its title](/s/ID)` so the owner can approve or deny.

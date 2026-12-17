@@ -31,9 +31,9 @@ const route: FauxResponseStep = (request) => {
     if (role === "user" && again !== null) {
         return fauxAssistantMessage(
             [
-                fauxToolCall("subagent", {
+                fauxToolCall("team", {
                     action: "send",
-                    name: again[1]!,
+                    to: again[1]!,
                     message: "Think again.",
                 }),
             ],
@@ -46,15 +46,16 @@ const route: FauxResponseStep = (request) => {
 
         return fauxAssistantMessage(
             [
-                fauxToolCall("subagent", {
-                    action: "spawn",
+                fauxToolCall("team", {
+                    action: "start",
+                    mode: "quick",
                     name: name!,
                     message: "Think about it.",
                     ...(thinking === "-"
                         ? {}
                         : { thinking: thinking === "blank" ? " " : thinking }),
                     ...(model === "blank"
-                        ? { model: "", agent: "", tools: ["read"], followUp: false }
+                        ? { model: "", agent: "", tools: ["read"], steer: null }
                         : {}),
                     ...(model === undefined || model === "blank" ? {} : { model }),
                 }),

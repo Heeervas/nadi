@@ -1,15 +1,16 @@
 /**
- * `bot_delegate`'s verbs: one model-facing tool over the handlers it absorbed (`bot_intercom`, `bots`,
- * `bot_sessions`). Each verb keeps the check its old tool had, so no stored grant is renamed or widened:
+ * `bot_delegate`'s verbs: the one bot-to-bot tool. Bot mail (`system.mail`) grants it, and the tool guard checked that
+ * live grant before any verb runs. What a verb may then do depends on the chat:
  *
- * - `start`, `status`, `read`, `stop` and receipt search (`list` with `query`): `bot_delegate`'s own grant, which the
- *   tool guard already checked, and the delegation handlers' own checks (delegates list, receipt ownership, Groups).
- * - `send`, `ask`, `reply`: the live `bot_intercom` grant, then the intercom body (direct mail still needs
- *   `intercomDirect`; Groups still reach only their own tasks).
- * - `list` without fields: the bot roster under `bots`, live peers under `bot_intercom`; `list` with `profile`: that
- *   bot's recent chats under `bot_sessions`, which still refuses Groups.
+ * - It may start work (its "Can delegate to" list, `Delegations.canActFrom`): every verb. `start`, `status`, `read`,
+ *   `stop` and `list` with `query` or `profile` keep the delegation handlers' own checks (delegates list, receipt
+ *   ownership, Groups); `list` alone shows the bots it may reach and its live peers.
+ * - Bot mail only (peer-only): `list` alone (live peers), `send`/`ask` with `peer`, `reply`, and `send` with `to`
+ *   only under direct intercom, which then reaches the main bot alone.
+ *
+ * Direct mail always needs `intercomDirect` and a recipient on the list or the main bot; a Group never sees the roster
+ * and reaches only its own tasks.
  */
-import type { Context } from "@earendil-works/chord/context";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { bool, opt, str } from "@earendil-works/pi-schema";
@@ -61,10 +62,10 @@ const VERB_KEYS: Readonly<Record<DelegateAction, readonly string[]>> = {
     reply: ["askId", "message"],
 };
 
-const GRANT_OFF: Readonly<Record<string, string>> = {
-    bot_intercom: "Bot intercom (send, ask, reply) is off for this bot.",
-    bot_sessions: "Listing a bot's chats is off for this bot.",
-};
+/** Verbs a bot with bot mail only may use: what its live teammates need. */
+const PEER_VERBS: ReadonlySet<DelegateAction> = new Set(["send", "ask", "reply", "list"]);
+const PEER_ONLY =
+    "With bot mail only (no Can delegate to list), bot_delegate answers live teammates: list, send or ask with peer, reply.";
 
 type Reply = { output: { type: "text"; text: string }[] };
 /** An intercom ask parks the call until its reply: a sleep, not a reply. */
@@ -73,6 +74,8 @@ type VerbArgs = Record<string, unknown> & { action: DelegateAction };
 
 /** The delegation side of the facade, kept in `Delegations` with the receipts it reads. */
 export type DelegateHandlers = {
+    /** Whether this chat may start work, and whether its turn belongs to a Group. */
+    scope(): Promise<{ full: boolean; group: boolean }>;
     start(args: Record<string, unknown>): Promise<Reply>;
     status(id: string, includeAnswer: boolean): Promise<Reply>;
     recall(request: Record<string, unknown>): Promise<Reply>;
@@ -123,65 +126,45 @@ function needed(args: VerbArgs, key: string): string {
     return value;
 }
 
-/** The live grant of a legacy tool, as its own call would be checked now (delegated chains included). */
-async function granted(app: NadiApp, api: ToolExecutionApi, ctx: Context, tool: string) {
-    const id = api.conversationId;
-
-    return (
-        (await app.toolPolicies.allows(id, ctx))(tool) &&
-        (await app.toolPolicies.check(id, tool, ctx, api.taskId)) === undefined
-    );
-}
-
-async function requireGrant(app: NadiApp, api: ToolExecutionApi, ctx: Context, tool: string) {
-    if (!(await granted(app, api, ctx, tool))) {
-        throw new Error(GRANT_OFF[tool] ?? `${tool} is off for this bot.`);
-    }
-}
-
 async function list(
     app: NadiApp,
     handlers: DelegateHandlers,
     args: VerbArgs,
     api: ToolExecutionApi,
-    ctx: Context,
+    scope: { full: boolean; group: boolean },
 ) {
     if (args.query !== undefined) {
         return handlers.recall({ mode: "search", ...pick(args, VERB_KEYS.list) });
     }
 
     if (args.profile !== undefined) {
-        await requireGrant(app, api, ctx, "bot_sessions");
-
         return handlers.chats(String(args.profile));
     }
 
-    const parts: string[] = [];
+    const peers = `Your live tasks and teammates (peer IDs):\n${await app.botMail.peers(api)}`;
 
-    if (await granted(app, api, ctx, "bots")) {
-        parts.push(`Bots:\n${await app.botMail.roster(api.conversationId)}`);
+    if (!scope.full || scope.group) {
+        return reply(peers);
     }
 
-    if (await granted(app, api, ctx, "bot_intercom")) {
-        parts.push(`Your live tasks and teammates (peer IDs):\n${await app.botMail.peers(api)}`);
-    }
-
-    if (parts.length === 0) {
-        throw new Error("Bot mail is off for this bot: nothing to list.");
-    }
-
-    return reply(parts.join("\n\n"));
+    return reply(`Bots:\n${await app.botMail.roster(api.conversationId)}\n\n${peers}`);
 }
 
-/** Run one verb through the handler it always had, after that handler's own grant. */
+/** Run one verb through its handler, within what this chat may do now. */
 export async function runDelegateVerb(
     app: NadiApp,
     handlers: DelegateHandlers,
     raw: Record<string, unknown>,
     api: ToolExecutionApi,
-    ctx: Context,
 ): Promise<VerbResult> {
     const args = verbArgs(raw);
+    const scope = await handlers.scope();
+    const peerList =
+        args.action === "list" && args.query === undefined && args.profile === undefined;
+
+    if (!scope.full && (!PEER_VERBS.has(args.action) || (args.action === "list" && !peerList))) {
+        throw new Error(PEER_ONLY);
+    }
 
     switch (args.action) {
         case "start":
@@ -197,10 +180,8 @@ export async function runDelegateVerb(
         case "stop":
             return handlers.stop(needed(args, "id"));
         case "list":
-            return list(app, handlers, args, api, ctx);
+            return list(app, handlers, args, api, scope);
         default:
-            await requireGrant(app, api, ctx, "bot_intercom");
-
             return app.botMail.intercom(args as IntercomArgs, api);
     }
 }

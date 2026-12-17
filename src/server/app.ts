@@ -325,7 +325,6 @@ import {
 import { BASE_THEME, Themes } from "./themes.ts";
 import { THEME_ID } from "./themes/format.ts";
 import { measureModelStreams } from "./runtime/timing.ts";
-import { subagentDeclaration } from "./extensions/subagents.ts";
 import { BOT_TRIAL_ISOLATION } from "./extensions/nadi-evals/trial-policy.ts";
 import { createTrialStubRegistry } from "./extensions/nadi-evals/trial-stubs.ts";
 import {
@@ -457,7 +456,7 @@ const BROWSER_FILE = "browser.ts";
 const BROWSER_EXTENSION = "pocket-browser";
 /** The extension module with the app's session tools. */
 const SESSION_TOOLS_FILE = "session-tools.ts";
-/** The extension module with the subagent tool, rebuilt when the models subagents may use change. */
+/** The quick-worker extension module, rebuilt when the models team workers may use change. */
 const SUBAGENTS_FILE = "subagents.ts";
 /** The most models the owner may allow subagents besides their session's own. */
 const MAX_SUBAGENT_MODELS = 50;
@@ -3321,7 +3320,6 @@ export class NadiApp {
     #installBotExtensions(registry: Registry): void {
         // Install the definitions once. Recall is core; the other tools are selected by bot profiles.
         for (const extension of [
-            this.botMail.extension,
             this.botMail.overseer,
             this.botSettings.extension,
             this.chatSearch.extension,
@@ -3507,12 +3505,6 @@ export class NadiApp {
     #registerConversationEnv(id: ConversationId, env: ExecutionEnv, opts?: ConversationEnvOptions) {
         if (this.hasConversationEnv(id)) {
             throw new Error("This conversation already has an isolated environment lease.");
-        }
-
-        if (opts?.bot && opts.toolView) {
-            const subagent = subagentDeclaration(!!opts.subagentModels?.length);
-
-            opts = { ...opts, toolView: { ...opts.toolView, subagent } };
         }
 
         const lease = { env, options: opts };
@@ -7930,8 +7922,8 @@ export class NadiApp {
 
     /**
      * The owner picks the models Pi may start subagents on besides their session's own (`provider/modelId`, models Pi
-     * knows). Empty, the default: none, and the subagent tool offers Pi no choice of model at all. The tool is rebuilt
-     * to match, so its description and parameters say what Pi may do. This replaces the whole list; the Providers sheet
+     * knows). Empty, the default: none, and `team` offers Pi no choice of model at all. Its guide is rebuilt
+     * to match, so it says what Pi may do. This replaces the whole list; the Providers sheet
      * changes one model at a time (`allowSubagentModel`).
      */
     async setSubagentModels(user: User, models: unknown): Promise<void> {
@@ -8024,7 +8016,7 @@ export class NadiApp {
     }
 
     /**
-     * Keep the models for subagents, rebuild the subagent tool to match, and tell the owner's tabs, the only ones whose
+     * Keep the models for subagents, rebuild the quick-worker module to match, and tell the owner's tabs, the only ones whose
      * hello carries the list.
      */
     async #saveSubagentModels(chosen: readonly string[]): Promise<void> {

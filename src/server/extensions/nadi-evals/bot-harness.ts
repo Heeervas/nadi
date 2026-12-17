@@ -55,7 +55,7 @@ function permittedBy(
 ) {
     const enabled = new Map([
         ["eval_mcp", false],
-        ["subagent", switches.subagents],
+        ["team", switches.subagents],
         ["codemode", switches.codemode],
         ["classify", media.classifier],
         ["vision_analyze", media.vision],
@@ -87,7 +87,7 @@ async function selectTools(
     const allowed = permittedBy(projection.installed, media, switches);
     const features = [
         ...(switches.codemode ? ["codemode"] : []),
-        ...(switches.subagents ? ["subagent"] : []),
+        ...(switches.subagents ? ["team"] : []),
         ...(switches.toolSearch ? ["tool_search"] : []),
     ];
     const tools: string[] = [];

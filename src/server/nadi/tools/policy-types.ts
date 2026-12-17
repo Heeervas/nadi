@@ -6,7 +6,7 @@ import type { TemplateBinding } from "./tool-templates.ts";
 
 export const MAIN_TOOLS = ["bot_brief", "bot_create", "bot_update", "bot_archive"];
 
-export const DELEGATION_TOOLS = ["bot_delegate", "bot_sessions"];
+export const DELEGATION_TOOLS = ["bot_delegate"];
 
 /**
  * Session dispatch outside `team`/`bot_delegate`: only the main bot and bot-less owner sessions use it. Session tools,
@@ -16,7 +16,7 @@ export const SESSION_DISPATCH_TOOLS = ["session_start", "session_send"];
 
 /** The tools each system capability brings. */
 export const SYSTEM = {
-    mail: ["bots", "bot_intercom", ...MAIN_TOOLS, ...DELEGATION_TOOLS],
+    mail: [...MAIN_TOOLS, ...DELEGATION_TOOLS],
     intercomDirect: [] as string[],
     chatSearch: ["chat_search"],
     botSettings: ["bot_settings"],

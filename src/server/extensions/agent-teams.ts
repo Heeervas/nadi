@@ -1,6 +1,6 @@
 /**
- * Unified `team` tool: dispatches coordinator-scoped work across quick workers (`subagent`) and durable
- * linked sessions (`linked-sessions`) via `host.team` (`team-router.ts`), with hot-reload fallback.
+ * Unified `team` tool: dispatches coordinator-scoped work across quick workers (the `subagents.ts` engine) and
+ * durable linked sessions (`linked-sessions`) via `host.team` (`team-router.ts`), with hot-reload fallback.
  */
 import type { JsonValue } from "@earendil-works/chord/json";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -9,6 +9,7 @@ import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { ExtensionWeb, LinkedStartRequest, NadiHost } from "../extension-runtime/host.ts";
 import { toolSection } from "../extension-runtime/host.ts";
 import { REQUEST_SPEEDS, type RequestSpeed } from "../models/providers/request-speed.ts";
+import { preserveEmpty } from "../runtime/optional-args.ts";
 import { WORK_ROLES } from "../nadi/bots/coordination/work-guard.ts";
 import { normalizeTeamArgs } from "../nadi/bots/coordination/team-ops.ts";
 
@@ -29,7 +30,7 @@ const TEAM_MEMORY_MODES = ["read", "none", "write"] as const;
 
 const GUIDE = `Use the team tool to run coordinator-scoped workers (lightweight quick helpers or durable linked sessions) under one verb set: start, send, ask, reply, list, status, stop, read, accept.
 - start launches a worker and sends its first message. Omitting model or thinking ALWAYS inherits this session's current model and thinking level (only pass model to override with an owner-allowed subagent model, or thinking to override). Give it everything it needs (goal, paths, known facts, limits).
-- Mode selection is automatic and deterministic: worktree: true always uses a durable linked session (even if mode: "quick" is passed); omit mode unless you want to force "quick" or "session".
+- Two kinds of worker: quick (a disposable helper in your own environment and folder, no identity of its own) and session (a durable linked session you can follow). Mode selection is deterministic: worktree: true or folder always uses a session (even if mode: "quick" is passed); name, agent, tools, memory or role: "review" pick quick; a bare start picks a session. Pass mode to choose.
 - When a worker finishes, fails, or stops, its final answer comes back to you automatically: do not ask it to report, do not poll, and do not send thanks or acknowledgements. Start the workers you need, end your turn, and wait.
 - send messages a worker by address/name (steer: false queues after its current run; default lands at its next pause). ask sends a correlated question to a teammate; reply answers a correlated question by id.
 - list shows reachable workers; status checks progress; read inspects the latest bound report; stop aborts a worker's active run cleanly; accept releases a finished worktree (keeps the committed branch with no auto-merge and locks the worker history read-only).
@@ -221,9 +222,12 @@ const BASE_TEAM_FIELDS = {
         }),
     ),
     tools: opt(
-        arr(str(), {
-            description: "start: optional narrow tool names list for the worker.",
-        }),
+        preserveEmpty(
+            arr(str(), {
+                description:
+                    "start: optional narrow tool names list for the worker ([] gives it none). Default: your tools.",
+            }),
+        ),
     ),
     includeAgentsMd: opt(
         bool({
@@ -278,7 +282,7 @@ export default function createAgentTeams(host: NadiHost, web?: ExtensionWeb) {
     const team = defineTool({
         name: "team",
         description:
-            "Coordinate team workers (quick subagents or durable linked sessions). " +
+            "Coordinate team workers: quick helpers in your own folder, or durable linked sessions. " +
             "Actions: start (launch a worker; omitting model/thinking inherits this session's current model and thinking level; worktree: true always uses session mode), " +
             "send (message a worker by to/id), ask (send a correlated question), reply (answer a correlated question by id), " +
             "list (reachable workers), status (worker progress), read (latest bound report), stop (abort active run safely), accept (release a finished worktree, keeping the branch read-only).",

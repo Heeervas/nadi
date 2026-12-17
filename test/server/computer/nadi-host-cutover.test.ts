@@ -162,7 +162,12 @@ before(async () => {
     await send(mainSessionId, call("session_title", {}));
     await send(
         mainSessionId,
-        call("subagent", { action: "spawn", name: "old-computer", message: "old helper" }),
+        call("team", {
+            action: "start",
+            mode: "quick",
+            name: "old-computer",
+            message: "old helper",
+        }),
     );
     await app.harness.waitForIdle(context);
     routine = await app.commands.schedule(mainSessionId, owner(app), {
@@ -279,12 +284,12 @@ test("moved Om dispatches to private Host and Computer sessions on internal turn
     const message = "fixture dispatch only";
     const externalMessage = "external webhook relay blocked";
 
-    // External webhook -> bot_intercom -> Host Om carries hook-relay- and is blocked from Host dispatch.
+    // External webhook -> bot_delegate -> Host Om carries hook-relay- and is blocked from Host dispatch.
     await app.commands.submit(
         other,
         owner(app),
         {
-            text: call("bot_intercom", {
+            text: call("bot_delegate", {
                 action: "send",
                 to: "Om",
                 message: call("session_send", {
@@ -301,10 +306,10 @@ test("moved Om dispatches to private Host and Computer sessions on internal turn
     assert.match((await modelTexts(app, mainSessionId)).join("\n"), denied);
     assert.ok(!(await modelTexts(app, host)).join("\n").includes(externalMessage));
 
-    // Legitimate internal bot_intercom -> Host Om dispatches to private Host AND Computer sessions.
+    // Legitimate internal bot_delegate -> Host Om dispatches to private Host AND Computer sessions.
     await send(
         other,
-        call("bot_intercom", {
+        call("bot_delegate", {
             action: "send",
             to: "Om",
             message: call("session_send", { session: Number(host), message, report: false }),
@@ -443,7 +448,6 @@ test("Host automation accepts owner and internal turns but not external event tu
 
 test("Host Om can use the enabled Memory and Agent Teams tools", async (t) => {
     await app.setExtensionEnabled(owner(app), "agent-teams.ts", true);
-    t.after(() => app.setExtensionEnabled(owner(app), "agent-teams.ts", false));
     await send(mainSessionId, call("memory", { action: "list" }));
     assert.match((await modelTexts(app, mainSessionId)).at(-1)!, /No lessons yet/);
     await send(mainSessionId, call("team", { action: "list" }));
@@ -485,7 +489,7 @@ test("ordinary picker and fresh bot_delegate override work after Host adoption w
         thinking: "off",
     });
 
-    await send(other, call("bot_intercom", { action: "send", to: "Om", message: handoff }));
+    await send(other, call("bot_delegate", { action: "send", to: "Om", message: handoff }));
     await app.harness.waitForIdle(context);
     const fresh = Object.entries(app.sessionCatalogue()).find(
         ([, meta]) => meta.profileSession?.anchor === Number(target),
@@ -501,7 +505,7 @@ test("ordinary picker and fresh bot_delegate override work after Host adoption w
     assert.equal(app.approvals.all().length, beforeApprovals);
 });
 
-test("moved Om can check/stop old Computer subagents, spawn bounded Host subagents, and blocks unsafe spawns", async (t) => {
+test("moved Om can check/stop old Computer quick workers through team, start bounded Host ones, and blocks unsafe starts", async (t) => {
     const agents = async () =>
         (await app.harness.snapshot(SubagentsDoc, mainSessionId, context))?.agents;
     const old = (await agents())?.["old-computer"];
@@ -509,22 +513,27 @@ test("moved Om can check/stop old Computer subagents, spawn bounded Host subagen
     assert.ok(old && !app.onHost(old.conversationId));
     await send(mainSessionId, call("session_title", { status: "waiting" }));
     assert.equal(app.sessionMeta(mainSessionId)?.naming?.status, "waiting");
-    await send(mainSessionId, call("subagent", { action: "status", name: "old-computer" }));
+    await send(mainSessionId, call("team", { action: "status", to: "old-computer" }));
     assert.match((await modelTexts(app, mainSessionId)).join("\n"), /old-computer: idle/);
-    await send(mainSessionId, call("subagent", { action: "stop", name: "old-computer" }));
+    await send(mainSessionId, call("team", { action: "stop", to: "old-computer" }));
     assert.equal((await agents())?.["old-computer"]?.stoppedBy?.by, "parent");
 
     // Cross-environment send to the pre-cutover Computer subagent stays blocked.
     await send(
         mainSessionId,
-        call("subagent", { action: "send", name: "old-computer", message: "no send" }),
+        call("team", { action: "send", to: "old-computer", message: "no send" }),
     );
     assert.ok(!(await modelTexts(app, old.conversationId)).join("\n").includes("no send"));
 
     // Eligible direct-owner Host Om turn can spawn a bounded Host subagent cleanly.
     await send(
         mainSessionId,
-        call("subagent", { action: "spawn", name: "new-host", message: "host worker check" }),
+        call("team", {
+            action: "start",
+            mode: "quick",
+            name: "new-host",
+            message: "host worker check",
+        }),
     );
     await app.harness.waitForIdle(context);
     const spawned = (await agents())?.["new-host"];
@@ -539,14 +548,14 @@ test("moved Om can check/stop old Computer subagents, spawn bounded Host subagen
         "new-host subagent report",
     );
 
-    // Depth limit & privilege boundary: the Host subagent has no subagent tool and cannot nest or run maintenance.
+    // Depth limit & privilege boundary: the Host quick worker has no team tool and cannot nest or run maintenance.
     const childAgent = await (await app.conversation(spawned.conversationId)).agent(context);
 
-    assert.ok(!childAgent.tools.some(({ name }) => name === "subagent"));
+    assert.ok(!childAgent.tools.some(({ name }) => name === "team" || name === "subagent"));
     assert.ok(!childAgent.tools.some(({ name }) => name === "computer_maintenance"));
     await send(
         spawned.conversationId,
-        call("subagent", { action: "spawn", name: "nested", message: "must not nest" }),
+        call("team", { action: "start", mode: "quick", name: "nested", message: "must not nest" }),
     );
     assert.equal(
         (await app.harness.snapshot(SubagentsDoc, spawned.conversationId, context))?.agents.nested,
@@ -556,7 +565,7 @@ test("moved Om can check/stop old Computer subagents, spawn bounded Host subagen
     // Follow-up send to the Host subagent works on an eligible turn.
     await send(
         mainSessionId,
-        call("subagent", { action: "send", name: "new-host", message: "second host check" }),
+        call("team", { action: "send", to: "new-host", message: "second host check" }),
     );
     await app.harness.waitForIdle(context);
     assert.ok(
@@ -568,11 +577,12 @@ test("moved Om can check/stop old Computer subagents, spawn bounded Host subagen
         other,
         owner(app),
         {
-            text: call("bot_intercom", {
+            text: call("bot_delegate", {
                 action: "send",
                 to: "Om",
-                message: call("subagent", {
-                    action: "spawn",
+                message: call("team", {
+                    action: "start",
+                    mode: "quick",
                     name: "from-hook",
                     message: "blocked hook spawn",
                 }),
@@ -593,8 +603,9 @@ test("moved Om can check/stop old Computer subagents, spawn bounded Host subagen
     });
     await send(
         mainSessionId,
-        call("subagent", {
-            action: "spawn",
+        call("team", {
+            action: "start",
+            mode: "quick",
             name: "from-invited",
             message: "blocked invite spawn",
         }),
@@ -610,8 +621,9 @@ test("moved Om can check/stop old Computer subagents, spawn bounded Host subagen
     await app.bots.syncAgentFiles();
     await send(
         mainSessionId,
-        call("subagent", {
-            action: "spawn",
+        call("team", {
+            action: "start",
+            mode: "quick",
             name: "cross-env",
             agent: "Computer Only",
             message: "must stay on host",
@@ -637,7 +649,12 @@ test("moved Om can check/stop old Computer subagents, spawn bounded Host subagen
 
     await send(
         mainSessionId,
-        call("subagent", { action: "spawn", name: "over-budget", message: "blocked by spend cap" }),
+        call("team", {
+            action: "start",
+            mode: "quick",
+            name: "over-budget",
+            message: "blocked by spend cap",
+        }),
     );
     heldMock.mock.restore();
     assert.equal((await agents())?.["over-budget"], undefined);
@@ -646,14 +663,15 @@ test("moved Om can check/stop old Computer subagents, spawn bounded Host subagen
     profile({ enabled: false });
     await send(
         mainSessionId,
-        call("subagent", {
-            action: "spawn",
+        call("team", {
+            action: "start",
+            mode: "quick",
             name: "no-dev",
             message: "blocked without dev opt-in",
         }),
     );
     assert.equal((await agents())?.["no-dev"], undefined);
-    await send(mainSessionId, call("subagent", { action: "status", name: "new-host" }));
+    await send(mainSessionId, call("team", { action: "status", to: "new-host" }));
     assert.match((await modelTexts(app, mainSessionId)).join("\n"), /new-host: idle/);
     profile({ enabled: true });
 });
@@ -691,7 +709,7 @@ test("Computer maintenance is direct-only in original Host Om and refuses routin
     assert.equal(queued.mock.callCount(), 1);
     assert.match((await modelTexts(app, mainSessionId)).join("\n"), /Waiting: recreate/);
     await send(other, maintenance);
-    await send(other, call("bot_intercom", { action: "send", to: "Om", message: maintenance }));
+    await send(other, call("bot_delegate", { action: "send", to: "Om", message: maintenance }));
     await app.harness.waitForIdle(context);
     assert.match((await modelTexts(app, mainSessionId)).join("\n"), /requires a direct owner turn/);
     const scheduled = await app.commands.schedule(mainSessionId, owner(app), {
@@ -789,19 +807,19 @@ test("Om's original chat can develop on Host on eligible internal turns while th
     await send(childId, write("from-derived"));
     await send(
         other,
-        call("bot_intercom", { action: "send", to: "Om", message: write("from-mail") }),
+        call("bot_delegate", { action: "send", to: "Om", message: write("from-mail") }),
     );
     await app.harness.waitForIdle(context);
     assert.match(
         JSON.stringify(await app.transcripts.allEntries(mainSessionId, true)),
         /Message from Other bot/,
     );
-    // External webhook -> bot_intercom -> Om carries hook-relay- and stays refused on Host writes.
+    // External webhook -> bot_delegate -> Om carries hook-relay- and stays refused on Host writes.
     await app.commands.submit(
         other,
         owner(app),
         {
-            text: call("bot_intercom", {
+            text: call("bot_delegate", {
                 action: "send",
                 to: "Om",
                 message: write("from-hook-relay"),
@@ -954,11 +972,14 @@ async function exerciseFreshOmTurns() {
         app.config.removeUser(forkGuest.id);
     }
 
-    await send(id, call("subagent", { action: "spawn", name: "fresh-helper", message: "Hello" }));
+    await send(
+        id,
+        call("team", { action: "start", mode: "quick", name: "fresh-helper", message: "Hello" }),
+    );
     await app.harness.waitForIdle(context);
     assert.ok(
         (await modelTexts(app, id)).join("\n").includes(`Environment: Host (${folder}).`),
-        "subagent spawn receipt includes Host environment and folder",
+        "team quick start receipt includes Host environment and folder",
     );
     const child = (await app.harness.snapshot(SubagentsDoc, id, context))?.agents["fresh-helper"];
 
@@ -971,11 +992,23 @@ test("Om self-delegation works via self and Om without polluting agentFiles", as
     assert.ok(!app.bots.agentFiles().some((f) => f.name.toLowerCase() === "om"));
     await send(
         mainSessionId,
-        call("subagent", { action: "spawn", name: "om-self", agent: "self", message: "Self" }),
+        call("team", {
+            action: "start",
+            mode: "quick",
+            name: "om-self",
+            agent: "self",
+            message: "Self",
+        }),
     );
     await send(
         mainSessionId,
-        call("subagent", { action: "spawn", name: "om-named", agent: "Om", message: "Named" }),
+        call("team", {
+            action: "start",
+            mode: "quick",
+            name: "om-named",
+            agent: "Om",
+            message: "Named",
+        }),
     );
     await app.harness.waitForIdle(context);
     const omAgents = (await app.harness.snapshot(SubagentsDoc, mainSessionId, context))?.agents;
@@ -997,7 +1030,10 @@ async function exerciseFreshOmTeamAndPrechecks() {
     const user = owner(app);
     const { id } = await startProfileSession(app, user, mainSessionId, "fresh-team-check");
 
-    await send(id, call("subagent", { action: "spawn", name: "child-check", message: "Hi" }));
+    await send(
+        id,
+        call("team", { action: "start", mode: "quick", name: "child-check", message: "Hi" }),
+    );
     await app.harness.waitForIdle(context);
     const child = (await app.harness.snapshot(SubagentsDoc, id, context))?.agents["child-check"]!;
 
@@ -1052,7 +1088,8 @@ async function exerciseFreshOmTeamAndPrechecks() {
             profile();
         }
     } finally {
-        await app.setExtensionEnabled(user, "agent-teams.ts", false);
+        // On by default: `team` runs every quick worker in the tests after this one.
+        await app.setExtensionEnabled(user, "agent-teams.ts", true);
     }
 }
 

@@ -32,9 +32,11 @@ import {
 } from "./shell/peeks.js";
 import { mainBot, toMainBot } from "./extensions/nadi.js";
 import { ProfileDraft } from "./sessions/composer/profile-draft.js";
-import { routeTarget } from "./sessions/target.js";
+import { isSessionTarget, pageTarget, routeTarget } from "./sessions/target.js";
 import { ChatTabs, MobileTopbarCarousel, useMobileCarousel } from "./sessions/tabs/tabs.js";
 import {
+    canOpenBeside,
+    openBeside,
     openPanesLauncher,
     Panes,
     switchActivePaneTab,
@@ -716,7 +718,7 @@ function SessionBody({ state, panes }) {
 }
 
 function SessionShell({ state, panes, peeking, tiles, peekColumn }) {
-    const singleChat = !panes.rootNode && !state.groupTarget;
+    const singleChat = !panes.rootNode && isSessionTarget(panes.active);
 
     return html`${singleChat && html`<${Topbar} /><${ChatTabs} />`}
         ${
@@ -1221,7 +1223,7 @@ startSwipes((where) => {
         return { right: { path: iconPath("back"), label: "Back", run: goBack } };
     }
 
-    if (profileDraft !== null || store.state.groupTarget) {
+    if (profileDraft !== null || store.state.groupTarget || store.state.pageTarget) {
         return {
             right: {
                 path: iconPath("back"),
@@ -1348,7 +1350,15 @@ function replacementPane(state) {
     }
 
     if (state.page !== null) {
-        return html`<${ExtensionPage} key=${`${state.page.module}:${state.page.id}`} />`;
+        const hasParams = Object.keys(state.page.params ?? {}).length > 0;
+        const target = hasParams ? null : pageTarget(state.page.module, state.page.id);
+        const onDock = target && canOpenBeside(target, state) ? () => openBeside(target) : null;
+
+        return html`<${ExtensionPage}
+            key=${`${state.page.module}:${state.page.id}`}
+            target=${state.page}
+            onDock=${onDock}
+        />`;
     }
 
     if (state.tool !== null && state.me?.role === "owner") {

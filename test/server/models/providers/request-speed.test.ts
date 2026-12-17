@@ -41,6 +41,9 @@ const native = { provider: "openai-codex", modelId: "gpt-6.2-sol" };
 const incompatible = { provider: "custom-route", modelId: "gpt-6.2-sol" };
 const anthropic = { provider: "anthropic", modelId: "claude-sonnet-4-5" };
 
+/** `team` start for a quick worker. */
+const QUICK = { action: "start", mode: "quick" } as const;
+
 function recordingFixture() {
     const calls: { text: string; payload: Record<string, unknown> }[] = [];
     let interrupted = false;
@@ -92,8 +95,8 @@ function recordingFixture() {
             const message = launch
                 ? fauxAssistantMessage(
                       [
-                          fauxToolCall("subagent", {
-                              action: "spawn",
+                          fauxToolCall("team", {
+                              ...QUICK,
                               name: "speed-probe",
                               message: "SUB-FAST",
                               thinking: "high",
@@ -357,7 +360,7 @@ test("Om and another Sol conversation stay Normal while both real worker tools l
     const naming = await solChat(app);
 
     await app.setExtensionEnabled(me, "agent-teams.ts", true);
-    await app.toolPolicies.save(me, om, { tools: ["subagent", "team"] });
+    await app.toolPolicies.save(me, om, { tools: ["team"] });
     await app.commands.configure(om, me, { model: sol, thinkingLevel: "high" });
     await app.commands.configure(naming, me, { speed: "fast" });
     await app.setTitleModel(me, `${sol.provider}/${sol.modelId}`);

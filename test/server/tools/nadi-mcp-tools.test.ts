@@ -274,9 +274,10 @@ function modelCall(role: string, text: string): Parameters<typeof fauxToolCall> 
         const target = text.slice(6);
 
         return [
-            "subagent",
+            "team",
             {
-                action: "spawn",
+                action: "start",
+                mode: "quick",
                 name: target,
                 message: "work",
                 ...(target === "named" ? { agent: "MCP derived" } : {}),
@@ -1744,7 +1745,7 @@ test("Group tool search explains only this bot’s known restrictions; a shared 
     const host = await search(
         botId,
         "Lookup",
-        `camofox,antigravity,bot_intercom,${mcp("private-other")}`,
+        `camofox,antigravity,bot_delegate,${mcp("private-other")}`,
     );
     const output = host.result?.kind === "toolResult" ? host.result.text : "";
 
@@ -1757,7 +1758,7 @@ test("Group tool search explains only this bot’s known restrictions; a shared 
         host.summary.capabilities.find(({ tool }) => tool === "antigravity")!.status,
         "Blocked",
     );
-    const mail = host.summary.capabilities.find(({ tool }) => tool === "bot_intercom")!;
+    const mail = host.summary.capabilities.find(({ tool }) => tool === "bot_delegate")!;
 
     assert.notEqual(mail.status, "Blocked");
     assert.match(mail.reason!, /own live tasks by receipt only. No direct mail/);
@@ -1810,7 +1811,7 @@ async function derived(app: App, id: ConversationId) {
 test("fresh owner sessions and owner forks honor MCP revocation; derived work gets none", async (t) => {
     const f = await fixture(t, "mcp-derived");
     const { app, remote } = f;
-    const id = await bot(app, "MCP derived", `tools: [read, subagent]\nmcp: ${name}:ga4-report`);
+    const id = await bot(app, "MCP derived", `tools: [read, team]\nmcp: ${name}:ga4-report`);
 
     await f.save({ exposure: "direct" });
     await say(app, id, "Fork before discovery");

@@ -1,6 +1,7 @@
-import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { LookButton } from "../../appearance/look-panel.js";
 import { BrowserButton } from "../../browser/browser-panel.js";
+import { closePage, ExtensionPage, extensionPageInfo } from "../../extensions/extension-ui.js";
 import { Face, faceOf } from "../../faces/face.js";
 import { FilesButton } from "../../files/files-panel.js";
 import { Tabs, tabPanelId } from "../../shell/controls.js";
@@ -9,13 +10,18 @@ import { APPLE, html, Icon, useMatches } from "../../shell/ui.js";
 import { openSubagents } from "../../subagents/subagents.js";
 import { Composer } from "../composer/composer.js";
 import { LinkedSessions } from "../list/linked-sessions.js";
+import { toSessions } from "../list/session-state.js";
 import { lazyView } from "../../shell/lazy.js";
 import {
     canPaneSession,
+    isGroupTarget,
+    isPageTarget,
+    isSessionTarget,
     listedGroup,
+    pageTarget,
+    parsePageTarget,
     pendingTarget,
     routeTarget,
-    targetGroupId,
 } from "../target.js";
 import { ConversationView } from "../stream/conversation-view.js";
 import {
@@ -92,18 +98,38 @@ function saveTree(next) {
 
 export { canPaneSession };
 
+function pageInfo(id) {
+    const parsed = parsePageTarget(id);
+
+    return parsed ? extensionPageInfo(parsed.module, parsed.id) : null;
+}
+
 function summary(id, sessions) {
-    return typeof id === "string"
-        ? listedGroup(id, store.state)
-        : sessions.find((session) => session.id === id);
+    if (isGroupTarget(id)) {
+        return listedGroup(id, store.state);
+    }
+
+    if (isPageTarget(id)) {
+        return pageInfo(id);
+    }
+
+    return isSessionTarget(id) ? sessions.find((session) => session.id === id) : undefined;
 }
 
 function available(id, state) {
-    if (typeof id === "string") {
+    if (isGroupTarget(id)) {
         return Boolean(listedGroup(id, state));
     }
 
+    if (isPageTarget(id)) {
+        return (
+            Boolean(state.me) &&
+            (Boolean(pageInfo(id)?.live) || findLeafBySession(tree, id) !== null)
+        );
+    }
+
     return (
+        isSessionTarget(id) &&
         !state.rooms[id]?.missing &&
         state.sessions.some((chat) => chat.id === id && canPaneSession(chat))
     );
@@ -112,7 +138,13 @@ function available(id, state) {
 function dropTarget(event) {
     const value = event.dataTransfer.getData(DRAG_TYPE);
 
-    return targetGroupId(value) ? value : Number(value);
+    if (isGroupTarget(value) || isPageTarget(value)) {
+        return value;
+    }
+
+    const id = Number(value);
+
+    return isSessionTarget(id) ? id : null;
 }
 
 // Keep unconfirmed tabs on disk, never in the rendered tree or the room watch list.
@@ -201,6 +233,18 @@ store.subscribe((state) => {
     });
 });
 
+export function canOpenBeside(id, state = store.state) {
+    return DESKTOP_PANES.matches && available(id, state) && available(routeTarget(state), state);
+}
+
+export function openPageBeside(module, id) {
+    const target = pageTarget(module, id);
+
+    if (target) {
+        openBeside(target);
+    }
+}
+
 export function openBeside(id) {
     const state = store.state;
 
@@ -208,15 +252,20 @@ export function openBeside(id) {
         return;
     }
 
-    const active = routeTarget(state);
+    if (state.page !== null) {
+        closePage();
+    }
 
-    if (!available(active, state)) {
+    const current = store.state;
+    const active = routeTarget(current);
+
+    if (!available(active, current)) {
         navigate(id);
 
         return;
     }
 
-    reconcileLayout(state);
+    reconcileLayout(current);
     const base = tree ?? makeLeaf(active);
     const existing = findLeafBySession(base, id);
 
@@ -603,9 +652,11 @@ function PaneTabItem({ leafId, tabId, selected, paneActive, multiTab, sessions }
         >
             <span class="pane-head-face" aria-hidden="true">
                 ${
-                    targetGroupId(tabId)
+                    isGroupTarget(tabId)
                         ? html`<${GroupTabFaces} group=${chat} />`
-                        : html`<${Face} id=${tabId} ...${faceOf(botSession?.bot)} size=${18} />`
+                        : isPageTarget(tabId)
+                          ? html`<${Icon} path=${chat.iconPath} size=${15} />`
+                          : html`<${Face} id=${tabId} ...${faceOf(botSession?.bot)} size=${18} />`
                 }
             </span>
             <span class="pane-head-name">${title}</span>
@@ -659,6 +710,7 @@ function PaneHeader({ leaf, active, sessions, onTabDragOver, onTabDrop }) {
     const botSession = paneBotSession(activeChat, sessions);
     const title = tabTitle(leaf.active, activeChat);
     const multiTab = leaf.tabs.length > 1;
+    const isSession = isSessionTarget(leaf.active);
 
     return html`<header
         class=${`session-pane-head ${multiTab ? "multi-tab" : ""}`}
@@ -667,8 +719,8 @@ function PaneHeader({ leaf, active, sessions, onTabDragOver, onTabDrop }) {
     >
         <${PaneStrip} leaf=${leaf} active=${active} sessions=${sessions} />
         <div class="pane-head-actions">
-            ${active && html`<${PaneActiveActions} botSession=${botSession} />`}
-            <${PaneMenuButton} id=${leaf.active} active=${active} />
+            ${isSession && active && html`<${PaneActiveActions} botSession=${botSession} />`}
+            ${isSession && html`<${PaneMenuButton} id=${leaf.active} active=${active} />`}
             <${ClosePane} leafId=${leaf.id} id=${leaf.active} title=${title} />
         </div>
     </header>`;
@@ -771,17 +823,29 @@ function groupBody(target, pane = null) {
     return html`<${GroupThread} key=${target} id=${group.id} pane=${pane} />`;
 }
 
+function pageBody(target, onClose, { inPane = false, asRoute = false } = {}) {
+    const parsed = parsePageTarget(target);
+
+    return parsed
+        ? html`<${ExtensionPage} key=${target} target=${parsed} inPane=${inPane} asRoute=${asRoute} onClose=${onClose} />`
+        : null;
+}
+
 function paneContent(props, scratch) {
-    const { leaf, active, sessions } = props;
+    const { leaf, active, sessions, closeActivePage } = props;
     const id = leaf.active;
 
-    if (targetGroupId(id)) {
+    if (isGroupTarget(id)) {
         return groupBody(id, {
             ...props,
             strip: html`<${PaneStrip} ...${props} />`,
             picker: active && props.picker,
             close: html`<${ClosePane} leafId=${leaf.id} id=${id} title=${summary(id, sessions).name} />`,
         });
+    }
+
+    if (isPageTarget(id)) {
+        return html`<${PaneHeader} ...${props} />${pageBody(id, closeActivePage, { inPane: true })}`;
     }
 
     const room = uiOf(id);
@@ -798,6 +862,7 @@ function paneContent(props, scratch) {
 function Pane({ leaf, active, sessions, scratch, picker }) {
     const id = leaf.active;
     const sectionRef = useRef(null);
+    const closeActivePage = useCallback(() => closePaneTab(leaf.id, id), [leaf.id, id]);
     const { dropZone, onDragOver, onTabDragOver, onDragLeave, onDrop } = usePaneDrop(
         leaf,
         sectionRef,
@@ -825,6 +890,7 @@ function Pane({ leaf, active, sessions, scratch, picker }) {
                 active,
                 sessions,
                 picker,
+                closeActivePage,
                 onTabDragOver,
                 onTabDrop: (event) => onDrop(event, "tab"),
             },
@@ -1072,7 +1138,7 @@ function useVisibleRoomWatches(leaves) {
     const key = leaves.map((leaf) => leaf.active).join(",");
 
     useLayoutEffect(() => {
-        const next = new Set(leaves.map((leaf) => leaf.active).filter(Number.isInteger));
+        const next = new Set(leaves.map((leaf) => leaf.active).filter(isSessionTarget));
 
         for (const id of next) {
             if (!watched.current.has(id)) {
@@ -1126,10 +1192,13 @@ function PaneTabs({ leaves, active, sessions }) {
             }}
         />
         ${
-            !targetGroupId(active) &&
+            !isGroupTarget(active) &&
             html`<div class="pane-head-actions">
-                <${PaneActiveActions} botSession=${paneBotSession(current?.chat, sessions)} />
-                <${PaneMenuButton} id=${active} active=${true} />
+                ${
+                    isSessionTarget(active) &&
+                    html`<${PaneActiveActions} botSession=${paneBotSession(current?.chat, sessions)} />
+                        <${PaneMenuButton} id=${active} active=${true} />`
+                }
                 <${ClosePane} leafId=${current.leafId} id=${active} title=${current.label} />
             </div>`
         }
@@ -1144,7 +1213,7 @@ function Mosaic({ rootNode, active, leaves, sessions, scratch }) {
     useVisibleRoomWatches(leaves);
 
     return html`<div class="conversation-panes" data-count=${leaves.length}>
-        ${!targetGroupId(active) && picker}
+        ${!isGroupTarget(active) && picker}
         <div
             class="pane-mosaic"
             id=${multiple ? tabPanelId("session-panes") : undefined}
@@ -1169,7 +1238,11 @@ export function Panes({ layout, children, scratch }) {
     const { active, eligible, rootNode } = layout;
 
     if (!rootNode) {
-        const content = state.groupTarget ? groupBody(active) : children;
+        const content = state.groupTarget
+            ? groupBody(active)
+            : state.pageTarget
+              ? pageBody(active, toSessions, { asRoute: true })
+              : children;
 
         return html`${content}${eligible && html`<${SinglePaneDrop} />`}`;
     }

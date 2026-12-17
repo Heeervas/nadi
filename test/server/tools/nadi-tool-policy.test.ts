@@ -66,48 +66,94 @@ const calls = new Map<string, Parameters<typeof fauxToolCall>>([
         (name): [string, Parameters<typeof fauxToolCall>] => [
             name,
             [
-                "subagent",
-                { action: "spawn", name, agent: "named-review-fixture", message: "hello" },
+                "team",
+                {
+                    action: "start",
+                    mode: "quick",
+                    name,
+                    agent: "named-review-fixture",
+                    message: "hello",
+                },
             ],
         ],
     ),
     ["read workspace marker", ["read", { path: "workspace-marker.txt" }]],
-    ["start unnamed", ["subagent", { action: "spawn", name: "helper", message: "hello child" }]],
+    [
+        "start unnamed",
+        ["team", { action: "start", mode: "quick", name: "helper", message: "hello child" }],
+    ],
     [
         "start old child",
-        ["subagent", { action: "spawn", name: "old", agent: "narrow-child", message: "hello" }],
+        [
+            "team",
+            {
+                action: "start",
+                mode: "quick",
+                name: "old",
+                agent: "narrow-child",
+                message: "hello",
+            },
+        ],
     ],
     [
         "start missing workspace",
-        ["subagent", { action: "spawn", name: "missing", agent: "narrow-child", message: "hello" }],
+        [
+            "team",
+            {
+                action: "start",
+                mode: "quick",
+                name: "missing",
+                agent: "narrow-child",
+                message: "hello",
+            },
+        ],
     ],
     [
         "start child",
         [
-            "subagent",
-            { action: "spawn", name: "reader", agent: "narrow-child", message: "hello child" },
+            "team",
+            {
+                action: "start",
+                mode: "quick",
+                name: "reader",
+                agent: "narrow-child",
+                message: "hello child",
+            },
         ],
     ],
     [
         "start broader host",
         [
-            "subagent",
-            { action: "spawn", name: "broader", agent: "broad-host-target", message: "hello" },
+            "team",
+            {
+                action: "start",
+                mode: "quick",
+                name: "broader",
+                agent: "broad-host-target",
+                message: "hello",
+            },
         ],
     ],
     [
         "start computer target",
         [
-            "subagent",
-            { action: "spawn", name: "remote", agent: "computer-only-target", message: "hello" },
+            "team",
+            {
+                action: "start",
+                mode: "quick",
+                name: "remote",
+                agent: "computer-only-target",
+                message: "hello",
+            },
         ],
     ],
     [
         "start computer target no agents",
         [
-            "subagent",
+            "team",
             {
-                action: "spawn",
+                action: "start",
+                mode: "quick",
                 name: "remote-no-agents",
                 agent: "computer-only-target",
                 includeAgentsMd: false,
@@ -118,9 +164,10 @@ const calls = new Map<string, Parameters<typeof fauxToolCall>>([
     [
         "start computer symlink target",
         [
-            "subagent",
+            "team",
             {
-                action: "spawn",
+                action: "start",
+                mode: "quick",
                 name: "remote-sym",
                 agent: "computer-symlink-target",
                 message: "hello",
@@ -130,9 +177,10 @@ const calls = new Map<string, Parameters<typeof fauxToolCall>>([
     [
         "start computer dir-symlink target",
         [
-            "subagent",
+            "team",
             {
-                action: "spawn",
+                action: "start",
+                mode: "quick",
                 name: "remote-dir-sym",
                 agent: "computer-dir-sym",
                 message: "hello",
@@ -149,7 +197,14 @@ const app = await openApp(
             const args = { agent: "broad-host-target", message: "wait for the round" };
 
             return fauxAssistantMessage(
-                [fauxToolCall("subagent", { action: "spawn", name: "broader", ...args })],
+                [
+                    fauxToolCall("team", {
+                        action: "start",
+                        mode: "quick",
+                        name: "broader",
+                        ...args,
+                    }),
+                ],
                 { stopReason: "toolUse" },
             );
         }
@@ -269,8 +324,8 @@ test("a named tool list and an empty list restrict working tools, not bot mail",
     const a = await sync("work-fixture", `tools: read, bash, edit, write\n${off}`);
     const b = await sync("empty-fixture", `tools: []\n${off}`);
 
-    assert.deepEqual(await tools(a), ["bash", "bot_intercom", "bots", "edit", "read", "write"]);
-    assert.deepEqual(await tools(b), ["bot_intercom", "bots"]);
+    assert.deepEqual(await tools(a), ["bash", "bot_delegate", "edit", "read", "write"]);
+    assert.deepEqual(await tools(b), ["bot_delegate"]);
     const sections = await promptSections(a);
 
     assert.equal(sections.session_tools, undefined);
@@ -301,7 +356,7 @@ test("system capabilities are independent of working tools and honor explicit of
 
     assert.ok(offered.includes("session_read"));
     assert.ok(offered.includes("bot_settings"));
-    assert.ok(!offered.includes("bot_intercom"));
+    assert.ok(!offered.includes("bot_delegate"));
     assert.ok(!offered.includes("read"));
 });
 
@@ -318,7 +373,7 @@ test("bad YAML keeps an existing bot and emits an owner warning", async () => {
         writeFileSync(join(agents, "bad-yaml-fixture.md"), "---\nnull\n---\nFixture.\n");
         await app.bots.syncAgentFiles();
         assert.notEqual(app.sessionMeta(id)?.archived, true);
-        assert.deepEqual(await tools(id), ["bot_intercom", "bots", "read"]);
+        assert.deepEqual(await tools(id), ["bot_delegate", "read"]);
         assert.ok(
             tab.events.some(
                 ({ event, data }) =>
@@ -327,7 +382,7 @@ test("bad YAML keeps an existing bot and emits an owner warning", async () => {
         );
         await sync("bad-yaml-fixture", "tools: [");
         assert.notEqual(app.sessionMeta(id)?.archived, true);
-        assert.deepEqual(await tools(id), ["bot_intercom", "bots", "read"]);
+        assert.deepEqual(await tools(id), ["bot_delegate", "read"]);
     } finally {
         app.detach(tab.client);
     }
@@ -474,73 +529,71 @@ async function assertFreshFileSave(
     assert.equal(policies?.bots[app.sessionMeta(id)!.bot!.id]?.override, undefined);
 }
 
-test("startup renames stored intercom selections in frozen chats only once", async () => {
-    const open = () => openApp(scriptedModel(), join(root, "intercom-migration"));
+test("stored selections naming the retired mail tools load, grant nothing and keep their shape", async () => {
+    const open = () => openApp(scriptedModel(), join(root, "retired-mail-tools"));
     const seed = await open();
-    const anchor = await sync("intercom-migration", "tools: [read]", "---", seed);
+    const anchor = await sync("retired-mail-tools", "tools: [read]", "---", seed);
     const start = (key: string) =>
         startProfileSession(seed, owner(seed), anchor, key, { origin: "delegation" });
     const { id: selected } = await start("selected");
     const { id: removed } = await start("removed");
-    const { id: hidden } = await start("hidden");
-    const bot = seed.sessionMeta(anchor)!.bot!.id;
+    const retired = ["bot_intercom", "bots", "bot_sessions"];
 
     await seed.harness.commit(async (tx) => {
-        (await tx.doc(AgentDoc, selected)).tools = [
-            "read",
-            "bot_message",
-            "write",
-            "bot_intercom",
-            "bot_settings",
-        ];
-        (await tx.doc(AgentDoc, removed)).tools = {
-            remove: ["bot_message", "bot_intercom", "vision_analyze"],
-        };
-        const frozen = await tx.doc(AgentDoc, hidden);
+        const chosen = await tx.doc(AgentDoc, selected);
+        const extensions = chosen.extensions;
 
-        frozen.tools = ["codemode", "bot_intercom"];
-        frozen.modelTools = { remove: ["bot_message"] };
-        const profile = (await tx.doc(SessionsDoc)).items[String(selected)]!.profileSession!;
-
-        profile.tools.override = { codemodeTools: ["bot_message"], tools: ["bot_message"] };
-        const policies = await tx.doc(BotPoliciesDoc);
-
-        policies.derivedTools = { [String(selected)]: ["bot_message"] };
-        policies.bots[bot]!.override = { tools: ["bot_message"], skills: ["bot_message"] };
+        chosen.tools = ["read", ...retired];
+        // Every bot made before stored the retired mail extension's name.
+        chosen.extensions = Array.isArray(extensions)
+            ? [...extensions, "noid-bot-mail"]
+            : { ...extensions, add: [...(extensions?.add ?? []), "noid-bot-mail"] };
+        (await tx.doc(AgentDoc, removed)).tools = { remove: retired };
     }, context);
     await seed.close();
+    const reopened = await open();
 
-    for (let boot = 0; boot < 2; boot++) {
-        const reopened = await open();
+    try {
+        for (const id of [selected, removed]) {
+            const agent = await (await reopened.conversation(id)).agent(context);
+            const allow = await reopened.toolPolicies.allows(id, context);
 
-        try {
-            assert.deepEqual((await reopened.agentState(selected))?.tools, [
-                "read",
-                "bot_intercom",
-                "write",
-                "bot_settings",
-                "chat_search",
-            ]);
-            assert.deepEqual((await reopened.agentState(removed))?.tools, {
-                remove: ["bot_intercom", "vision_analyze"],
-            });
-            assert.deepEqual((await reopened.agentState(hidden))?.modelTools, {
-                remove: ["bot_intercom"],
-            });
-            assert.deepEqual(reopened.sessionMeta(selected)?.profileSession?.tools.override, {
-                codemodeTools: ["bot_intercom"],
-                tools: ["bot_intercom"],
-            });
-            const policies = await reopened.harness.snapshot(BotPoliciesDoc, context);
-
-            assert.deepEqual(policies?.derivedTools?.[String(selected)], ["bot_intercom"]);
-            assert.deepEqual(policies?.bots[bot]?.override, {
-                tools: ["bot_intercom"],
-                skills: ["bot_message"],
-            });
-        } finally {
-            await reopened.close();
+            assert.ok(!agent.tools.some(({ name }) => retired.includes(name)));
+            assert.deepEqual(retired.filter(allow), []);
         }
+
+        const chosen = (await reopened.agentState(selected))?.tools;
+
+        assert.ok(Array.isArray(chosen) && chosen.includes("read"));
+        assert.ok(!Array.isArray((await reopened.agentState(removed))?.tools));
+    } finally {
+        await reopened.close();
+    }
+});
+
+test("a pre-upgrade bot with mail on gets bot_delegate after a restart", async () => {
+    const open = () =>
+        openApp(scriptedModel(), join(root, "mail-upgrade"), undefined, { mainBot: true });
+    const seed = await open();
+    const { id } = await seed.bots.create(owner(seed), {
+        name: "Mail Upgrade",
+        kind: "host",
+        folder: work,
+    });
+
+    await seed.harness.commit(async (tx) => {
+        (await tx.doc(AgentDoc, id)).tools = ["read", "bot_intercom", "bots"];
+    }, context);
+    await seed.close();
+    const reopened = await open();
+
+    try {
+        const agent = await (await reopened.conversation(id)).agent(context);
+
+        assert.ok(agent.tools.some(({ name }) => name === "bot_delegate"));
+        assert.equal((await reopened.toolPolicies.allows(id, context))("bot_delegate"), true);
+    } finally {
+        await reopened.close();
     }
 });
 
@@ -995,7 +1048,7 @@ test("named children use their bot's workspace and tools; helpers and linked ses
         "narrow-child",
         "toolGroups: [named-child-fixture]\nskills: [beta, gamma]",
     );
-    const id = await sync("parent-fixture", "tools: read, edit, subagent\nskills: [alpha, beta]");
+    const id = await sync("parent-fixture", "tools: read, edit, team\nskills: [alpha, beta]");
     const workspacePath = join(work, "saved-workspace");
 
     await send(id, "start old child");
@@ -1050,7 +1103,7 @@ test("named children use their bot's workspace and tools; helpers and linked ses
         "p1-linked",
     );
 
-    assert.deepEqual(await tools(session), ["edit", "read", "subagent"]);
+    assert.deepEqual(await tools(session), ["edit", "read", "team"]);
     await assert.rejects(send(session, "/skill:gamma"), /not on this profile's list/);
 
     unlinkSync(join(workspacePath, "workspace-marker.txt"));
@@ -1068,7 +1121,7 @@ test("named children use their bot's workspace and tools; helpers and linked ses
 test("named children honor the profile override over reload and the current exact file when following it", async () => {
     const name = "named-review-fixture";
     const anchor = await sync(name, "tools: [read, write]");
-    const parent = await sync("named-review-parent", "tools: [read, subagent]");
+    const parent = await sync("named-review-parent", "tools: [read, team]");
 
     const child = async (name: string) => {
         await send(parent, name);
@@ -1091,7 +1144,7 @@ test("named children honor the profile override over reload and the current exac
 });
 
 test("restricted non-main Host bot spawning a named child keeps caller tool ceiling and Host placement", async (t) => {
-    const restricted = await sync("restricted-host-caller", "tools: [read, subagent]");
+    const restricted = await sync("restricted-host-caller", "tools: [read, team]");
 
     await sync("broad-host-target", "tools: [read, write, bash]");
 
@@ -1224,7 +1277,7 @@ test("restricted non-main Host bot spawning a named child keeps caller tool ceil
     const callerFile = join(agents, "restricted-host-caller.md");
     const original = readFileSync(callerFile, "utf8");
 
-    writeFileSync(callerFile, original.replace("read, subagent", "write, subagent"));
+    writeFileSync(callerFile, original.replace("read, team", "write, team"));
 
     try {
         await app.bots.syncAgentFiles();
@@ -1247,12 +1300,12 @@ test("restricted non-main Host bot spawning a named child keeps caller tool ceil
 
 test("a Group's named subagents keep the caller's ceiling on Host and Computer, and their late result is posted once", async () => {
     const me = owner(app);
-    const hostCaller = await sync("group-host-caller", "tools: [read, subagent]");
+    const hostCaller = await sync("group-host-caller", "tools: [read, team]");
 
     await sync("broad-host-target", "tools: [read, write, bash]");
     writeFileSync(
         join(agents, "group-computer-caller.md"),
-        "---\nname: group-computer-caller\ntools: [read, subagent]\n---\nCaller.\n",
+        "---\nname: group-computer-caller\ntools: [read, team]\n---\nCaller.\n",
     );
     await app.bots.syncAgentFiles();
     const callers = [
@@ -1622,34 +1675,21 @@ test("profiles without tool_search or codemode receive granted default-deferred 
     assert.ok(offered.includes("schedule"));
 });
 
-test("a generation offers team and bot_delegate in place of the older tools they cover", async () => {
+test("an agent file's retired subagent grant reads as team, which is offered and callable in its place", async () => {
     const both = await sync("team-and-subagent", "tools: [read, subagent, team]\ndelegates: all");
     const older = await sync("subagent-only", "tools: [read, subagent]");
-    const names = ["subagent", "team", "bot_delegate", "bot_intercom", "bots", "bot_sessions"];
+    const names = ["subagent", "team", "bot_delegate"];
     const inspect = async (id: ConversationId, phase: "tool" | "generation", task: number) =>
         names.map(
             (await app.toolPolicies.inspectTurnTools(id, task as TaskId, phase, names, context))
                 .allowed,
         );
 
-    // Offered: the newer tools only. Callable: every grant as before (team's quick mode reads subagent's).
-    assert.deepEqual(await inspect(both, "generation", 701), [
-        false,
-        true,
-        true,
-        false,
-        false,
-        false,
-    ]);
-    assert.deepEqual(await inspect(both, "tool", 702), [true, true, true, true, true, true]);
-    assert.deepEqual(await inspect(older, "generation", 703), [
-        true,
-        false,
-        false,
-        true,
-        true,
-        false,
-    ]);
+    assert.deepEqual(await inspect(both, "generation", 701), [false, true, true]);
+    assert.deepEqual(await inspect(both, "tool", 702), [false, true, true]);
+    // Bot mail without a list: bot_delegate is for live teammates only, not offered outside their work.
+    assert.deepEqual(await inspect(older, "generation", 703), [false, true, false]);
+    assert.deepEqual(await inspect(older, "tool", 704), [false, true, false]);
 });
 
 test("an agent file's own Session tools read sessions; dispatch stays the main bot's", async () => {
@@ -1672,10 +1712,10 @@ test("routing guidance omits tools the bot was not offered", async () => {
     const mailPrompt = await promptSections(mail);
     const sessionPrompt = await promptSections(sessions);
 
-    // Bot mail's own tool says how to use it; the rules name no retired surface.
+    // Bot mail's own tool (bot_delegate) says how to use it; the rules name no retired surface.
     assert.doesNotMatch(
         mailPrompt.session_tools_rules!,
-        /bot_intercom|bot_delegate|session_(start|send|follow)|Dispatch/,
+        /bot_intercom|bot_sessions|session_(start|send|follow)/,
     );
     assert.doesNotMatch(mailPrompt.guidelines!, /request_secret/);
     assert.match(sessionPrompt.session_tools_rules!, /session_follow to subscribe/);
@@ -1692,10 +1732,7 @@ test("a Computer parent keeps a named Host bot child in the parent's Computer cw
 
     writeFileSync(hostAgentsMd, "HOST_PRIVATE_AGENTS_DO_NOT_LEAK\n");
     t.after(() => unlinkSync(hostAgentsMd));
-    writeFileSync(
-        path,
-        "---\nname: computer-caller\ntools: [read, subagent]\n---\nComputer caller.\n",
-    );
+    writeFileSync(path, "---\nname: computer-caller\ntools: [read, team]\n---\nComputer caller.\n");
     await app.bots.syncAgentFiles();
     const parent = app.bots.list().find(({ bot }) => bot.file === path)!.conversationId;
 
@@ -1711,7 +1748,7 @@ test("a Computer parent keeps a named Host bot child in the parent's Computer cw
     assert.ok(await app.toolPolicies.check(child, "write", context), "the caller has no write");
     assert.equal(await app.toolPolicies.check(child, "read", context), undefined);
     // Read again at each call: what the caller loses, its running child loses.
-    await app.toolPolicies.save(owner(app), parent, { tools: ["subagent"] });
+    await app.toolPolicies.save(owner(app), parent, { tools: ["team"] });
     assert.ok(await app.toolPolicies.check(child, "read", context));
     const childState = await app.harness.snapshot(AgentDoc, child, context);
 
@@ -1821,7 +1858,7 @@ test("a fork keeps its own Codemode exposure when the bot's changes", async () =
 
 test("private Host fork cannot pass a live-revoked tool to a newly spawned named subagent", async (t) => {
     const me = owner(app);
-    const id = await sync("live-fork-named-caller", "tools: [read, write, subagent]");
+    const id = await sync("live-fork-named-caller", "tools: [read, write, team]");
     const { id: fresh } = await startProfileSession(app, me, id, "live-fork-named-src");
 
     await sync("broad-host-target", "tools: [read, write, bash]");
@@ -1834,7 +1871,7 @@ test("private Host fork cannot pass a live-revoked tool to a newly spawned named
     const original = readFileSync(callerFile, "utf8");
 
     // Revoke write in the live-following agent file without re-syncing declarations into the fork.
-    writeFileSync(callerFile, original.replace("read, write, subagent", "read, subagent"));
+    writeFileSync(callerFile, original.replace("read, write, team", "read, team"));
     t.after(() => writeFileSync(callerFile, original));
     await send(fork, "start broader host");
     const child = (await app.harness.snapshot(SubagentsDoc, fork, context))?.agents.broader
@@ -1969,7 +2006,7 @@ test("eval children retain the minimal loadout and share only minimal lease opti
     } satisfies ConversationEnvOptions;
     const bot = { id: "trial", name: "Trial Bot", role: "Worker", kind: "computer" } as const;
     const extensions = ["coding-tools", "pocket-subagents", "noid-evals-trial"];
-    const tools = ["read", "bash", "subagent", "eval_mcp"];
+    const tools = ["read", "bash", "team", "eval_mcp"];
 
     for (const withBot of [false, true]) {
         const source = await fixture.harness.commit(async (tx) => {
@@ -2166,8 +2203,9 @@ function upfrontScriptedModel(capturedRequests: CapturedRequest[]) {
         if (last.role === "user" && last.text.startsWith("spawn-subagent")) {
             return fauxAssistantMessage(
                 [
-                    fauxToolCall("subagent", {
-                        action: "spawn",
+                    fauxToolCall("team", {
+                        action: "start",
+                        mode: "quick",
                         name: "helper",
                         message: "sub-check",
                     }),
@@ -2205,7 +2243,7 @@ async function setupUpfrontToolsFixture(t: TestContext) {
         tools: [
             "read",
             "codemode",
-            "subagent",
+            "team",
             "external_history_search",
             "external_history_read",
             "background",
@@ -2428,4 +2466,62 @@ test("inspectTurnTools memoizes per (id, taskId, phase), probes missing candidat
     await inspect(task1, "tool", ["read"]);
     await inspect(102 as TaskId, "generation", ["read"]);
     assert.equal(allowsSpy.mock.callCount(), 3);
+});
+
+test("a restart upgrades stored subagent grants to team, never where subagent was excluded", async (t) => {
+    const dir = join(root, "retired-subagent-upgrade");
+    let fx = await openApp(scriptedModel(), dir);
+
+    const made = async (name: string) => {
+        const { id } = await fx.bots.create(owner(fx), { name, kind: "host", folder: work });
+
+        await fx.toolPolicies.save(owner(fx), id, { tools: ["read"] });
+
+        return { id, bot: fx.bots.of(id)!.id };
+    };
+
+    const quick = await made("Legacy Quick");
+    const grouped = await made("Legacy Grouped");
+    const { id: plain } = await fx.commands.createSession(owner(fx), { cwd: work });
+
+    // As a server before team ran quick workers stored them.
+    await fx.harness.commit(async (tx) => {
+        const { bots } = await tx.doc(BotPoliciesDoc);
+
+        bots[quick.bot]!.override = { tools: ["read", "subagent"] };
+        bots[grouped.bot]!.override = {
+            tools: ["read"],
+            toolGroups: ["noid-subagent-tools"],
+            excludeTools: ["subagent", "write"],
+        };
+        // A template now grants team where it granted subagent: the override's exclusion keeps it out.
+        bots[grouped.bot]!.templateOverrides = { excludeTools: ["subagent"] };
+        Object.assign(await tx.doc(AgentDoc, plain), {
+            tools: ["read", "subagent"],
+            modelTools: { add: ["subagent"], remove: [] },
+        });
+    }, context);
+    await fx.close();
+    fx = await openApp(scriptedModel(), dir);
+    t.after(() => fx.close());
+    const { bots } = (await fx.harness.snapshot(BotPoliciesDoc, context))!;
+    const state = await fx.harness.snapshot(AgentDoc, plain, context);
+    const lists = [state?.tools as string[], (state?.modelTools as { add: string[] }).add];
+
+    assert.deepEqual(bots[quick.bot]!.override, { tools: ["read", "team"] });
+    assert.deepEqual(bots[grouped.bot]!.override, {
+        tools: ["read"],
+        toolGroups: [],
+        excludeTools: ["write"],
+    });
+    assert.deepEqual(bots[grouped.bot]!.templateOverrides, { excludeTools: ["team"] });
+    assert.equal((await fx.toolPolicies.allows(quick.id, context))("team"), true);
+    assert.equal((await fx.toolPolicies.allows(grouped.id, context))("team"), false);
+    assert.deepEqual(
+        lists.map((names) => [names.includes("team"), names.includes("subagent")]),
+        [
+            [true, false],
+            [true, false],
+        ],
+    );
 });

@@ -48,8 +48,9 @@ const route: FauxResponseStep = (request) => {
     if (text === "orchestrate" || text === "orchestrate gated") {
         return fauxAssistantMessage(
             (text === "orchestrate" ? ["quick", "slow"] : ["gate", "slow"]).map((name) =>
-                fauxToolCall("subagent", {
-                    action: "spawn",
+                fauxToolCall("team", {
+                    action: "start",
+                    mode: "quick",
                     name,
                     message: `Check ${name}, please.`,
                 }),
@@ -60,7 +61,7 @@ const route: FauxResponseStep = (request) => {
 
     if (text === "ask quick again") {
         return fauxAssistantMessage(
-            [fauxToolCall("subagent", { action: "send", name: "quick", message: "Once more." })],
+            [fauxToolCall("team", { action: "send", to: "quick", message: "Once more." })],
             { stopReason: "toolUse" },
         );
     }

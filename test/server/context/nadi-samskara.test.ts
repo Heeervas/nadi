@@ -713,7 +713,7 @@ test("Group correction preserves verified worker memory and stays outside its an
             }
         } else if (text.includes("<group-thread>")) {
             if (peer) {
-                return tool(fauxToolCall("bot_intercom", { action: "send", peer, message }));
+                return tool(fauxToolCall("bot_delegate", { action: "send", peer, message }));
             }
 
             return tool(
@@ -783,8 +783,9 @@ function eligibilityModel(requestsByText: RecordedTurn[]) {
             return fauxAssistantMessage(
                 [
                     // Its own profile: a worker, which reads by default (`worker-context.test.ts`); here, none.
-                    fauxToolCall("subagent", {
-                        action: "spawn",
+                    fauxToolCall("team", {
+                        action: "start",
+                        mode: "quick",
                         name: "helper",
                         agent: "General Purpose",
                         memory: "none",
@@ -798,7 +799,7 @@ function eligibilityModel(requestsByText: RecordedTurn[]) {
         if (role === "user" && ask.includes("TRIGGER_BOTMAIL")) {
             return fauxAssistantMessage(
                 [
-                    fauxToolCall("bot_intercom", {
+                    fauxToolCall("bot_delegate", {
                         action: "send",
                         to: "General Purpose",
                         message: "BOTMAIL_CHECK",
@@ -822,7 +823,7 @@ test("eligibility: delegations and owner bot forks get cards; subagents and link
     clearAgentsDir();
     writeAgentFile(
         "general-purpose.md",
-        `name: General Purpose\ndescription: General bot\ntools: [read, subagent]`,
+        `name: General Purpose\ndescription: General bot\ntools: [read, team]`,
     );
     setFakeMode({ kind: "ok" });
     setFakeCards({ global: CANARY_GLOBAL, profiles: { "general-purpose": CANARY_GP_UPLOAD } });
@@ -859,7 +860,7 @@ test("eligibility: delegations and owner bot forks get cards; subagents and link
 
     const gpChat = (await startProfileSession(app, owner(app), gp.conversationId, "gp-sub")).id;
 
-    await loadTools(app, gpChat, "subagent");
+    await loadTools(app, gpChat, "team");
     await say(app, gpChat, "TRIGGER_SUBAGENT");
     await until(
         () =>
@@ -903,7 +904,7 @@ test("eligibility: delegations and owner bot forks get cards; subagents and link
     assertNoCards(requestsByText.find(({ ask }) => ask.includes("LINKED_TURN_CHECK"))!.req);
 });
 
-test("eligibility: scheduled and bot_intercom inject while external webhooks, invited, mid-flight revoked, and guest-shared turns get nothing", async (t) => {
+test("eligibility: scheduled and bot mail inject while external webhooks, invited, mid-flight revoked, and guest-shared turns get nothing", async (t) => {
     clearAgentsDir();
     writeAgentFile(
         "general-purpose.md",
@@ -952,7 +953,7 @@ test("eligibility: scheduled and bot_intercom inject while external webhooks, in
     assertNoCards(requestsByText.find(({ ask }) => ask.includes("WEBHOOK_TURN_CHECK"))!.req);
 
     await app.toolPolicies.save(owner(app), mainBotId, { system: { intercomDirect: true } });
-    await loadTools(app, mainBotId, "bot_intercom");
+    await loadTools(app, mainBotId, "bot_delegate");
     await say(app, mainBotId, "TRIGGER_BOTMAIL");
     await until(
         () => requestsByText.some(({ ask }) => ask.includes("BOTMAIL_CHECK")),

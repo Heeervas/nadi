@@ -27,7 +27,7 @@ import type { FauxResponseStep } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { AgentDoc, type ConversationId, InboxDoc } from "@earendil-works/pi-durable";
 import { dealtWith } from "../../../../src/server/sessions/submissions/commands.ts";
-import { SubagentsDoc } from "../../../../src/server/storage/docs.ts";
+import { SubagentsDoc, TeamWorkDoc } from "../../../../src/server/storage/docs.ts";
 
 /** What the parent does: the subagents it starts, then how many rounds of `sleep` it works through. */
 let plan = { spawn: [] as string[], rounds: 0, sleep: 0.2 };
@@ -76,8 +76,9 @@ const route: FauxResponseStep = async (request) => {
     if (text === "spawn callable") {
         return fauxAssistantMessage(
             [
-                call("subagent", {
-                    action: "spawn",
+                call("team", {
+                    action: "start",
+                    mode: "quick",
                     name: "reader",
                     message: "Review.",
                     tools: ["read"],
@@ -90,7 +91,12 @@ const route: FauxResponseStep = async (request) => {
     if (text === "orchestrate") {
         return fauxAssistantMessage(
             plan.spawn.map((name) =>
-                call("subagent", { action: "spawn", name, message: `Check ${name}, please.` }),
+                call("team", {
+                    action: "start",
+                    mode: "quick",
+                    name,
+                    message: `Check ${name}, please.`,
+                }),
             ),
             { stopReason: "toolUse" },
         );
@@ -99,7 +105,7 @@ const route: FauxResponseStep = async (request) => {
     const subCall = /^subcall (\{.*\})$/.exec(text);
 
     if (subCall !== null) {
-        return fauxAssistantMessage([call("subagent", JSON.parse(subCall[1]!))], {
+        return fauxAssistantMessage([call("team", JSON.parse(subCall[1]!))], {
             stopReason: "toolUse",
         });
     }
@@ -109,11 +115,11 @@ const route: FauxResponseStep = async (request) => {
     if (nudge !== null) {
         return fauxAssistantMessage(
             [
-                call("subagent", {
+                call("team", {
                     action: "send",
-                    name: nudge[1]!,
+                    to: nudge[1]!,
                     message: "One more thing.",
-                    followUp: true,
+                    steer: false,
                 }),
             ],
             { stopReason: "toolUse" },
@@ -261,13 +267,17 @@ test("a report reaches an idle parent at once, and the parent answers it", async
     assert.match(JSON.stringify(messages.at(-1)), /noted/);
 });
 
-test("reports waiting in the parent's queue across a restart arrive once", async () => {
+test("reports waiting in the parent's queue across a restart arrive once, and team still reaches workers it did not start", async () => {
     const data = join(root, "subagents-restart");
     let first: App | undefined = await openApp(scriptedModel(route), data);
     const id = await orchestrate({ spawn: names(3, "r"), rounds: 1, sleep: 1 }, first);
 
     try {
         await until(async () => (await queued(id, first)) === 1, "the reports waiting");
+        // As workers the retired `subagent` tool started: in SubagentsDoc only, with no team record.
+        await first.harness.commit(async (tx) => {
+            Object.assign(await tx.doc(TeamWorkDoc, id), { operations: {}, calls: {} });
+        }, context);
         await first.close();
         first = undefined;
         // The parent's `sleep` was cut off: it does not run again, and the parent goes on from there. The shared
@@ -280,6 +290,16 @@ test("reports waiting in the parent's queue across a restart arrive once", async
             20_000,
         );
         assert.deepEqual(await delivered(id), { r0: 1, r1: 1, r2: 1 });
+
+        for (const args of [
+            { action: "status", to: "r0" },
+            { action: "send", to: "r0", steer: false, message: "Once more." },
+            { action: "stop", to: "r0" },
+        ]) {
+            const result = await sendSubagentCall(id, args, `legacy-${args.action}`);
+
+            assert.equal(result?.isError, false, JSON.stringify(result));
+        }
     } finally {
         await first?.close();
         // Closed already if the test failed after it stepped aside.
@@ -697,12 +717,12 @@ function spawnGuarded(
 ) {
     return sendSubagentCall(
         id,
-        { action: "spawn", name, message: `Task ${name}`, ...extra },
+        { action: "start", mode: "quick", name, message: `Task ${name}`, ...extra },
         `guard-${step}-${id}`,
     );
 }
 
-test("subagent(spawn) enforces (resourceKey, role) soft-guard, preserves same-worker send, and allows replace: true", async () => {
+test("team quick start enforces (resourceKey, role) soft-guard, preserves same-worker send, and allows replace: true", async () => {
     const holdA = Promise.withResolvers<void>();
 
     gates = { "rev-a": holdA.promise };
@@ -730,7 +750,7 @@ test("subagent(spawn) enforces (resourceKey, role) soft-guard, preserves same-wo
             (
                 await sendSubagentCall(
                     id,
-                    { action: "send", name: "rev-a", message: "One more check", followUp: true },
+                    { action: "send", to: "rev-a", message: "One more check", steer: false },
                     `guard-4-${id}`,
                 )
             )?.isError,
@@ -763,7 +783,7 @@ test("subagent(spawn) enforces (resourceKey, role) soft-guard, preserves same-wo
     }
 });
 
-test("subagent(status) shows delivery states and reads only record.reported.at(-1) on single-name idle queries", async () => {
+test("team status shows delivery states and reads only record.reported.at(-1) on single-name idle queries", async () => {
     const id = await orchestrate({ spawn: ["alpha", "beta"], rounds: 0, sleep: 0 });
     const textOfResult = (res: Awaited<ReturnType<typeof sendSubagentCall>>) =>
         res?.content?.map((part) => part.text ?? "").join("") ?? "";
@@ -788,7 +808,7 @@ test("subagent(status) shows delivery states and reads only record.reported.at(-
     await until(() => !app.isBusy(alphaId), "direct chat finished", 10_000);
 
     const allOut = textOfResult(
-        await sendSubagentCall(id, { action: "status", name: "all" }, `status-all-${id}`),
+        await sendSubagentCall(id, { action: "status", to: "all" }, `status-all-${id}`),
     );
 
     assert.match(allOut, /alpha: idle · answered/);
@@ -796,7 +816,7 @@ test("subagent(status) shows delivery states and reads only record.reported.at(-
     assert.doesNotMatch(allOut, /result of alpha/, '"all" stays compact without verdict bodies');
 
     const singleOut = textOfResult(
-        await sendSubagentCall(id, { action: "status", name: "alpha" }, `status-one-${id}`),
+        await sendSubagentCall(id, { action: "status", to: "alpha" }, `status-one-${id}`),
     );
 
     assert.match(singleOut, /^alpha: idle · answered\nresult of alpha$/);
@@ -811,18 +831,18 @@ test("subagent(status) shows delivery states and reads only record.reported.at(-
     }, context);
 
     const heldOut = textOfResult(
-        await sendSubagentCall(id, { action: "status", name: "beta" }, `status-held-${id}`),
+        await sendSubagentCall(id, { action: "status", to: "beta" }, `status-held-${id}`),
     );
 
     assert.equal(heldOut, "beta: idle · report held");
     const failedOut = textOfResult(
-        await sendSubagentCall(id, { action: "status", name: "alpha" }, `status-failed-${id}`),
+        await sendSubagentCall(id, { action: "status", to: "alpha" }, `status-failed-${id}`),
     );
 
     assert.equal(failedOut, "alpha: idle · failed (rate limit)");
 });
 
-test("subagent supports UI-bot self-delegation via unnamed derivation and rejects non-bot self", async () => {
+test("team quick start supports UI-bot self-delegation via unnamed derivation and rejects non-bot self", async () => {
     const textOfResult = (res: Awaited<ReturnType<typeof sendSubagentCall>>) =>
         res?.content?.map((part) => part.text ?? "").join("") ?? "";
     const activeFolder = join(work, "self-deleg-active");
@@ -838,11 +858,11 @@ test("subagent supports UI-bot self-delegation via unnamed derivation and reject
     await app.commands.configure(uiBot, owner(app), {
         model: { provider: "faux", modelId: "faux-1" },
     });
-    await app.toolPolicies.save(owner(app), uiBot, { tools: ["read", "subagent"] });
+    await app.toolPolicies.save(owner(app), uiBot, { tools: ["read", "team"] });
 
     const selfRes = await sendSubagentCall(
         uiBot,
-        { action: "spawn", name: "ops-self", agent: "self", message: "Check self" },
+        { action: "start", mode: "quick", name: "ops-self", agent: "self", message: "Check self" },
         `self-1-${uiBot}`,
     );
 
@@ -857,7 +877,13 @@ test("subagent supports UI-bot self-delegation via unnamed derivation and reject
         (
             await sendSubagentCall(
                 uiBot,
-                { action: "spawn", name: "ops-own", agent: "ops helper", message: "Check own" },
+                {
+                    action: "start",
+                    mode: "quick",
+                    name: "ops-own",
+                    agent: "ops helper",
+                    message: "Check own",
+                },
                 `self-2-${uiBot}`,
             )
         )?.isError,
@@ -875,13 +901,13 @@ test("subagent supports UI-bot self-delegation via unnamed derivation and reject
     );
 
     assert.ok(childTools.includes("read"));
-    assert.ok(!childTools.includes("subagent"), "depth-1 omit strips subagent");
+    assert.ok(!childTools.includes("team"), "depth-1 omit strips team");
     assert.ok(!childTools.includes("write"), "self-delegation respects parent tool ceiling");
 
     const plain = await newSession(app);
     const plainSelf = await sendSubagentCall(
         plain,
-        { action: "spawn", name: "nope", agent: "self", message: "No bot" },
+        { action: "start", mode: "quick", name: "nope", agent: "self", message: "No bot" },
         `plain-self-${plain}`,
     );
 
@@ -890,7 +916,65 @@ test("subagent supports UI-bot self-delegation via unnamed derivation and reject
     await until(() => !app.isBusy(uiBot) && !app.isBusy(childId) && !app.isBusy(plain), "settled");
 });
 
-test("subagent resolves unambiguous Markdown file stems alongside display names", async () => {
+test("an explicit tools: [] gives a quick worker no tools, and a session worker it cannot narrow is refused", async () => {
+    const textOfResult = (res: Awaited<ReturnType<typeof sendSubagentCall>>) =>
+        res?.content?.map((part) => part.text ?? "").join("") ?? "";
+    const id = await newSession(app);
+    const none = await sendSubagentCall(
+        id,
+        { action: "start", mode: "quick", name: "bare", message: "Task bare", tools: [] },
+        `no-tools-${id}`,
+    );
+
+    assert.equal(none?.isError, false, textOfResult(none));
+    const child = (await app.harness.snapshot(SubagentsDoc, id, context))!.agents.bare!
+        .conversationId;
+
+    // Only what every real conversation has: its own history's search.
+    const own = ["chat_search"];
+
+    assert.deepEqual((await app.harness.snapshot(AgentDoc, child, context))?.tools, own);
+    assert.deepEqual(
+        (await (await app.conversation(child)).agent(context)).tools
+            .map(({ name }) => name)
+            .filter((name) => !own.includes(name)),
+        [],
+    );
+
+    const session = await sendSubagentCall(
+        id,
+        { action: "start", mode: "session", message: "Task session", tools: [] },
+        `no-tools-session-${id}`,
+    );
+
+    assert.equal(session?.isError, true);
+    assert.match(textOfResult(session), /tools narrows quick workers and named agents only/);
+
+    // A named agent's session keeps the empty ceiling too.
+    mkdirSync(join(home, ".agents", "agents"), { recursive: true });
+    writeFileSync(
+        join(home, ".agents", "agents", "empty-ceiling.md"),
+        `---\nname: Empty Ceiling\nnoidFolder: ${work}\ntools: [read, write]\n---\nHi.\n`,
+    );
+    await app.bots.syncAgentFiles();
+    const named = { mode: "session", agent: "Empty Ceiling", tools: [] };
+    const ran = await sendSubagentCall(
+        id,
+        { action: "start", ...named, message: "Task named" },
+        `no-tools-named-${id}`,
+    );
+    const worker = app.sessions().find(({ linkedFrom }) => linkedFrom?.id === Number(id))!;
+    const tools = (await app.agentState(worker.id as never))?.tools;
+
+    assert.equal(ran?.isError, false, textOfResult(ran));
+    assert.deepEqual(
+        (tools as string[]).filter((name) => ["read", "write"].includes(name)),
+        [],
+    );
+    await until(() => !app.isBusy(id) && !app.isBusy(child), "settled");
+});
+
+test("team quick start resolves unambiguous Markdown file stems alongside display names", async () => {
     const activeFolder = join(work, "stem-deleg-active");
     const agentDir = join(home, ".agents", "agents");
     const stemFile = join(agentDir, "dev-coordinator.md");
@@ -907,7 +991,13 @@ test("subagent resolves unambiguous Markdown file stems alongside display names"
         const caller = await newSession(app);
         const stemRes = await sendSubagentCall(
             caller,
-            { action: "spawn", name: "stem-coord", agent: "dev-coordinator", message: "Check" },
+            {
+                action: "start",
+                mode: "quick",
+                name: "stem-coord",
+                agent: "dev-coordinator",
+                message: "Check",
+            },
             `stem-1-${caller}`,
         );
 

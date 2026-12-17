@@ -28,7 +28,16 @@ import { dueNow } from "../../../src/server/triggers/schedule-timing.ts";
 
 const sent: string[] = [];
 const model = scriptedModel((request) => {
-    sent.push(lastText(request as never).text);
+    const text = lastText(request as never).text;
+
+    sent.push(text);
+
+    if (text.includes("Report held-quota.")) {
+        return fauxAssistantMessage([], {
+            stopReason: "error",
+            errorMessage: "Monthly usage limit reached. Try again in 3 hours.",
+        });
+    }
 
     return fauxAssistantMessage([fauxText("done")]);
 });
@@ -90,6 +99,23 @@ const task = async (home: ConversationId) =>
     app.harness.getTask((await scheduleOf(home)).taskId, context);
 
 const reports = (attemptId: string) => sent.filter((text) => text.includes(`Report ${attemptId}.`));
+const submissionOf = (chat: ConversationId, requestId: string) =>
+    app.harness.commit((tx) => tx.submissionByRequest(chat, requestId), context);
+const runChatOf = (home: ConversationId, run: { chat?: number }) =>
+    (run.chat as ConversationId | undefined) ?? home;
+
+async function assertAdmittedOnce(home: ConversationId, attemptId: string) {
+    await until(() => reports(attemptId).length === 1, `${attemptId} report once`);
+    const item = await scheduleOf(home);
+    const run = item.history?.[0];
+
+    assert.equal(item.history?.length, 1, "one admitted sending remembered");
+    assert.match(run!.requestId, new RegExp(`schedule-${String(item.taskId)}-0$`));
+    assert.notEqual(await submissionOf(runChatOf(home, run!), run!.requestId), undefined);
+    assert.equal(reports(attemptId).length, 1, "report delivered exactly once");
+
+    return { item, run: run! };
+}
 
 /** Move the clock just past `at` and let due tasks run. */
 async function passTime(at: number) {
@@ -141,6 +167,8 @@ test("pause lets due times pass without sending; resume sends the next one; skip
     await until(async () => (await scheduleOf(home)).next > first, "the paused time to pass");
     assert.equal((await scheduleOf(home)).runs, 0);
     assert.equal((await scheduleOf(home)).skipped, undefined, "not a queue skip");
+    assert.equal((await scheduleOf(home)).history, undefined, "paused tick recorded no sending");
+    assert.equal(reports("pause").length, 0);
 
     await app.schedules.setPaused(home, id, false);
     const second = (await scheduleOf(home)).next;
@@ -150,10 +178,41 @@ test("pause lets due times pass without sending; resume sends the next one; skip
     await passTime(second);
     await until(async () => (await scheduleOf(home)).next === third, "the skipped time to pass");
     assert.equal((await scheduleOf(home)).ownerSkips, undefined, "a passed skip is pruned");
+    assert.equal((await scheduleOf(home)).history, undefined, "skipped tick recorded no sending");
     assert.equal(reports("pause").length, 0);
 
     await passTime(third);
     await until(async () => (await scheduleOf(home)).runs === 1, "the next time to send");
+    await assertAdmittedOnce(home, "pause");
+});
+
+test("a quota-held tick advances runs without admitting a second delivery or history entry", async () => {
+    const { home } = await newRoutine("held-quota", "every 20m");
+    const sessionCount = async () =>
+        Object.keys((await app.harness.snapshot(SessionsDoc, context))!.items).length;
+
+    await passTime((await scheduleOf(home)).next);
+    await until(
+        async () => (await scheduleOf(home)).runs === 1 && !app.isBusy(home),
+        "first tick settled with quota error",
+    );
+    const { item: first, run } = await assertAdmittedOnce(home, "held-quota");
+    const before = await sessionCount();
+
+    // Inside the 3-hour quota hold: runs increments with sends: false, without admitting delivery.
+    await passTime(first.next);
+    await until(async () => (await scheduleOf(home)).runs === 2, "the quota-held tick to settle");
+    const held = await scheduleOf(home);
+
+    assert.deepEqual(
+        [reports("held-quota").length, held.history?.length, held.history?.[0]?.requestId],
+        [1, 1, run.requestId],
+    );
+    assert.equal(await sessionCount(), before, "held tick created no new run chat");
+    assert.equal(
+        await submissionOf(runChatOf(home, run), run.requestId.replace(/-0$/, "-1")),
+        undefined,
+    );
 });
 
 test("a pause that lands while its time is being sent: nothing goes out and the routine keeps its times", async () => {
@@ -177,12 +236,14 @@ test("a pause that lands while its time is being sent: nothing goes out and the 
     await until(async () => (await scheduleOf(home)).next > first, "the paused time to pass");
     app.sessionMeta = sessionMeta;
     assert.equal((await task(home))?.state.status, "sleeping", "not faulted");
+    assert.equal((await scheduleOf(home)).history, undefined, "paused tick recorded no sending");
     assert.equal(reports("race").length, 0);
 
     // Resumed at its next time, it sends.
     await app.schedules.setPaused(home, id, false);
     await passTime((await scheduleOf(home)).next);
     await until(async () => (await scheduleOf(home)).runs === 1, "the next time to send");
+    await assertAdmittedOnce(home, "race");
 });
 
 test("a hold cannot overwrite a time moved while the task was checking the bot", async (t) => {

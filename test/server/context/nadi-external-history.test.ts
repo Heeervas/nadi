@@ -1733,10 +1733,10 @@ test("FORKS-1: qualified owner-private bot forks keep external history while ine
     const { id: anchor, bot } = await hostBot(app, "Fork History Bot");
 
     await app.toolPolicies.save(owner(app), anchor, {
-        tools: ["read", "subagent", SEARCH, READ],
+        tools: ["read", "team", SEARCH, READ],
         toolGroups: [],
     });
-    await loadTools(app, anchor, SEARCH, READ, "subagent");
+    await loadTools(app, anchor, SEARCH, READ, "team");
     grantSources(app.config, bot.id, ["pi"]);
 
     const forkAtLatest = async (sourceId: ConversationId) => {
@@ -1746,7 +1746,7 @@ test("FORKS-1: qualified owner-private bot forks keep external history while ine
             entryId: entries.at(-1)!.id,
         });
 
-        await loadTools(app, id, SEARCH, READ, "subagent");
+        await loadTools(app, id, SEARCH, READ, "team");
 
         return id;
     };
@@ -1773,7 +1773,12 @@ test("FORKS-1: qualified owner-private bot forks keep external history while ine
 
     // 2. Subagent of a qualified fork is denied (rootOf(child) !== child).
     outputs.set("spawn checker", [
-        fauxToolCall("subagent", { action: "spawn", name: "checker", message: "say hello" }),
+        fauxToolCall("team", {
+            action: "start",
+            mode: "quick",
+            name: "checker",
+            message: "say hello",
+        }),
     ]);
     await say(app, qualified, "spawn checker");
     await app.harness.waitForIdle(context);

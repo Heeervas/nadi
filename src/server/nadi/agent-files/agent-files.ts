@@ -1,8 +1,8 @@
 /**
  * Agent files: a Markdown file per agent, as Claude Code, pi-web-desktop, and others keep them, with a `name` and a
  * `description` in its frontmatter and its instructions as the body. Nadi makes each one a bot (`Bots.syncAgentFiles`):
- * people talk to it in its thread, and Pi hands it work with `bot_intercom`, or starts a subagent with its instructions
- * (`subagent` with `agent`). The file stays where it is said what the bot is: edit it, and the bot changes; delete it,
+ * people talk to it in its thread, and Pi hands it work with `bot_intercom`, or starts a team worker with its instructions
+ * (`team` with `agent`). The file stays where it is said what the bot is: edit it, and the bot changes; delete it,
  * and the bot goes to the archive.
  *
  * Looked for in, the first of each name winning: `~/.agents/agents/`, Pi's `agents/` (`~/.pi/agent/agents/`), and
@@ -48,7 +48,7 @@ import {
 } from "../tools/tool-templates.ts";
 import { parseSkillsField } from "../skills/skill-policy.ts";
 
-/** A bot's longest name (`bots.ts`): a file's name is cut to it, so its bot and `subagent` answer to the same one. */
+/** A bot's longest name (`bots.ts`): a file's name is cut to it, so its bot and `team` answer to the same one. */
 export const MAX_AGENT_NAME = 40;
 export const MAX_AGENT_FILE_BYTES = 32 * 1024;
 

@@ -41,6 +41,8 @@ const model = scriptedModel((request) => {
           });
 });
 const pick = { provider: "faux", modelId: "faux-1" };
+/** A call every bot with mail can make, whatever its list: its live peers. */
+const LIST = 'call bot_delegate {"action":"list"}';
 const data = join(root, "turn-origin");
 let app: App;
 let main: ConversationId;
@@ -192,7 +194,7 @@ function watchFacts(t: TestContext) {
 test("one target chat, every origin: only proven owner work gets owner authority", async (t) => {
     const { last } = watchFacts(t);
     const me = owner(app).id;
-    const call = "call bots {}";
+    const call = LIST;
 
     for (const [requestId, expected] of [
         [ownRequest(me, "direct"), ["direct-owner", true]],
@@ -256,8 +258,8 @@ test("an unproven input in the batch never upgrades the turn", async (t) => {
         [ownRequest(me, "also-mine"), ["direct-owner", true]],
     ] as const) {
         for (const start of [
-            () => admit(id, "call bots {}", ownRequest(me, `first-${requestId}`)),
-            () => delegate(id, "call bots {}"),
+            () => admit(id, LIST, ownRequest(me, `first-${requestId}`)),
+            () => delegate(id, LIST),
         ]) {
             const alone = start.toString().includes("delegate(");
 
@@ -266,7 +268,7 @@ test("an unproven input in the batch never upgrades the turn", async (t) => {
                     (tx) =>
                         conversation.admit(tx, {
                             type: "input",
-                            content: "call bots {}",
+                            content: LIST,
                             whenBusy: "steer",
                             requestId: alone ? `${requestId}-2` : requestId,
                         }),
@@ -546,7 +548,7 @@ async function recovered(
     const entered = Promise.withResolvers<void>();
 
     t.mock.method(app.toolPolicies, "atEffect", (...args: Parameters<typeof check>) => {
-        if (args[0] === "subagent") {
+        if (args[0] === "team") {
             return check(...args);
         }
 
@@ -605,7 +607,7 @@ for (const revoke of [false, true]) {
 
     for (const [kind, call, off, ran] of [
         ["host", ls, { tools: ["write"] }, /guarded\.txt/],
-        ["computer", "call bots {}", { system: { mail: false } }, /the main bot\):/],
+        ["computer", LIST, { system: { mail: false } }, /peer IDs/],
     ] as const) {
         test(name(`${kind} bot`), async (t) => {
             const id = await bot(`Recover ${kind} ${String(revoke)}`, kind);
@@ -646,14 +648,14 @@ for (const revoke of [false, true]) {
 
     test(name("named Computer child"), async (t) => {
         const id = await bot(`Parent ${String(revoke)}`, "computer");
-        const spawn = { action: "spawn", name: "kid", agent: "ceiling" };
+        const spawn = { action: "start", mode: "quick", name: "kid", agent: "ceiling" };
 
         await recovered(
             t,
             async () =>
                 (await app.harness.snapshot(SubagentsDoc, id, context))!.agents.kid!.conversationId,
-            () => said(id, `call subagent ${JSON.stringify({ ...spawn, message: ls })}`),
-            () => app.toolPolicies.save(owner(app), id, { tools: ["subagent"] }),
+            () => said(id, `call team ${JSON.stringify({ ...spawn, message: ls })}`),
+            () => app.toolPolicies.save(owner(app), id, { tools: ["team"] }),
             // There is no Docker here: past the check, the tool itself looks for the Computer.
             [/Could not make .* on the shared computer/, OFF],
             { revoke, detached: true },
@@ -686,7 +688,7 @@ test("same-receipt inputs and an earlier private wake use one current root, not 
                     type: "input",
                     requestId: requestFor(owner(app).id, "background-batch-" + mode),
                     whenBusy: "steer",
-                    content: "call bots {}",
+                    content: LIST,
                 });
 
                 if (mode === "same") {
@@ -705,7 +707,7 @@ test("same-receipt inputs and an earlier private wake use one current root, not 
                     delete items["old-" + mode]!.submission;
                 }
             }, context);
-        const last = await delegate(id, "call bots {}");
+        const last = await delegate(id, LIST);
 
         assert.equal(watch.inputs(), 2, mode + last);
 
@@ -742,11 +744,11 @@ test("Continúa with an accredited private report is direct; the late report alo
                     type: "input",
                     requestId: ownRequest(me, "continue"),
                     whenBusy: "steer",
-                    content: "Continúa: call bots {}",
+                    content: `Continúa: ${LIST}`,
                 }),
             context,
         );
-    await admit(id, "call bots {}", request);
+    await admit(id, LIST, request);
     assert.equal(watch.inputs(), 2);
     assert.deepEqual(watch.last(), ["direct-owner", true]);
     await app.harness.commit(async (tx) => {
@@ -754,7 +756,7 @@ test("Continúa with an accredited private report is direct; the late report alo
 
         state.wakes!["subagent-reports:123:2"] = state.wakes![request]!;
     }, context);
-    await admit(id, "call bots {}", "subagent-reports:123:2");
+    await admit(id, LIST, "subagent-reports:123:2");
     assert.deepEqual(watch.last(), ["external-or-guest", true]);
 });
 
@@ -794,13 +796,13 @@ test("a closed certified wake and Continúa keep only the current delegated owne
                     type: "input",
                     requestId: ownRequest(owner(app).id, "continue"),
                     whenBusy: "steer",
-                    content: "Continúa: call bots {}",
+                    content: `Continúa: ${LIST}`,
                 }),
             context,
         );
     };
 
-    await delegate(id, "call bots {}");
+    await delegate(id, LIST);
     assert.equal(watch.inputs(), 3);
     assert.deepEqual(watch.receipts(), [key]);
     assert.deepEqual(watch.roots(), [main, undefined]);
@@ -830,7 +832,7 @@ test("owner wake followed by a human delegates from the human input", async (t) 
                 }),
             context,
         );
-    await admit(main, "call bots {}", requestFor(owner(app).id, "owner-background-batch-human"));
+    await admit(main, LIST, requestFor(owner(app).id, "owner-background-batch-human"));
     const human = await app.harness.commit(
         (tx) => tx.submissionByRequest(main, requestId),
         context,
@@ -867,13 +869,13 @@ test("Computer owner chats mark their own and delegated wakes clean, so a wake i
         await check.apply(app.toolPolicies, args);
     });
     assert.equal(app.onHost(id), false);
-    await admit(id, "call bots {}", ownRequest(me, "remote-direct"));
+    await admit(id, LIST, ownRequest(me, "remote-direct"));
     assert.equal(
         producers.at(-1)?.[0],
         true,
         "an owner turn's background work wakes as the owner's",
     );
-    await delegate(id, "call bots {}");
+    await delegate(id, LIST);
     assert.deepEqual(producers.at(-1), [
         false,
         { delegation: watch.receipts()![0], cleanDelegationWake: true },
@@ -900,11 +902,11 @@ test("Computer owner chats mark their own and delegated wakes clean, so a wake i
                         type: "input",
                         requestId: ownRequest(me, `remote-continue-${String(clean)}`),
                         whenBusy: "steer",
-                        content: "Continúa: call bots {}",
+                        content: `Continúa: ${LIST}`,
                     }),
                 context,
             );
-        await admit(id, "call bots {}", request);
+        await admit(id, LIST, request);
         assert.equal(watch.inputs(), 2, request);
         assert.deepEqual(
             watch.last(),
@@ -940,10 +942,10 @@ test("on Computer, a clean wake from an open hand-off's subagent keeps it owner-
                     type: "input",
                     requestId: request,
                     whenBusy: "steer",
-                    content: "call bots {}",
+                    content: LIST,
                 });
             }, context);
-        await delegate(id, "call bots {}");
+        await delegate(id, LIST);
         assert.equal(watch.inputs(), 2, request);
         assert.deepEqual(
             watch.last(),

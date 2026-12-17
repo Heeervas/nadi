@@ -39,7 +39,7 @@ The guidelines every session gets from Nadi itself, before a bot's instructions 
 _Avoid_: system prompt, default prompt
 
 **Subagent**:
-A short-lived helper that a session starts for one job inside its own run. Its report comes back to that session. `team`'s quick mode starts one; the older `subagent` tool still does.
+A short-lived helper that a session starts for one job inside its own run. Its report comes back to that session. `team`'s quick mode starts one (the older `subagent` tool is retired; a stored grant of it now grants `team`).
 _Avoid_: worker, child bot
 
 ### Sessions
@@ -91,7 +91,7 @@ _Avoid_: unarchive (for bots), revive
 ### Work between bots
 
 **Orchestration tools**:
-The two tools a bot uses to hand out work, sharing the verbs `start`, `send`, `ask`, `reply`, `list`, `status`, `stop` and `read`. `team` runs workers in the caller's own folder and permissions (quick subagents or linked sessions, plus `accept` for worktrees). `bot_delegate` works with the owner's other bots: delegations, bot messages, and listing bots and their chats. Each verb keeps the permission it had before: a bot message needs Bot mail (`bot_intercom`), a delegation the delegates list. `bot_intercom`, `bots` and `bot_sessions` stay callable for older chats but are not offered beside `bot_delegate`, nor `subagent` beside `team`. `session_start` and `session_send` belong to the main bot and bot-less owner sessions; Session tools give other bots the rest (`sessions`, `session_read`, ...), however granted.
+The two tools a bot uses to hand out work, sharing the verbs `start`, `send`, `ask`, `reply`, `list`, `status`, `stop` and `read`. `team` runs workers in the caller's own folder and permissions (quick subagents or linked sessions, plus `accept` for worktrees). `bot_delegate` works with the owner's other bots: delegations, bot messages, and listing bots and their chats. Bot mail grants `bot_delegate`; the delegates list unlocks `start`, `status`, `read`, `stop` and listing bots and chats. With mail but no delegates, a bot inside live delegated work may only `list` live peers, `send` or `ask` a `peer`, and `reply`. `bot_intercom`, `bots` and `bot_sessions` are retired. `subagent` is retired too: `team` runs quick workers. `session_start` and `session_send` belong to the main bot and bot-less owner sessions; Session tools give other bots the rest (`sessions`, `session_read`, ...), however granted.
 _Avoid_: four surfaces, intercom tool (in prose)
 
 **Delegation**:
@@ -119,7 +119,7 @@ A bot can start up to 20 delegations in automatic turns until the owner messages
 _Avoid_: hand-off cap, budget
 
 **Bot message**:
-A one-off message one bot sends to another bot's session, with no result tracked: `bot_delegate` `send`, `ask` or `reply` (formerly `bot_intercom`). Sending by bot name needs the separate direct intercom permission.
+A one-off message one bot sends to another bot's session, with no result tracked: `bot_delegate` `send`, `ask` or `reply` (formerly `bot_intercom`). Sending by bot name needs the separate direct intercom permission and reaches only the bots in Can delegate to, plus the main bot.
 _Avoid_: mail, correo, botmail, DM
 
 **Group**:

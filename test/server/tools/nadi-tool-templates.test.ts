@@ -9,6 +9,8 @@ import { BotPoliciesDoc, McpCatalogDoc, McpServersDoc } from "../../../src/serve
 import { liveHostDevelopment } from "../../../src/server/nadi/computer/host-cutover.ts";
 import { startProfileSession } from "../../../src/server/nadi/bots/coordination/profile-sessions.ts";
 import {
+    inheritedSelection,
+    parseTemplatesSource,
     TEMPLATES_FILE,
     type TemplateOverrides,
 } from "../../../src/server/nadi/tools/tool-templates.ts";
@@ -652,7 +654,7 @@ test("diagnosis reports confirmed blockers and authorizes before lookup", async 
 
     assert.equal(groupSummary.initial, true);
     assert.match(
-        groupSummary.capabilities.find(({ tool }: { tool: string }) => tool === "bot_intercom")
+        groupSummary.capabilities.find(({ tool }: { tool: string }) => tool === "bot_delegate")
             .reason,
         /Group/,
     );
@@ -1081,4 +1083,52 @@ test("Kits persist skills/excludeSkills, apply them preserving preloads, and POS
 
     assert.deepEqual(clonedDoc?.bots[cloned.bot.id]?.file?.skills, ["alpha-skill", "beta-skill"]);
     assert.equal((await allows(app, cloned.id))("read"), true);
+});
+
+test("a template or file override that excluded subagent never grants team, across restart", async (t) => {
+    const retired = { ...recipe, toolGroups: ["nadi-subagent-tools"], tools: [], mcp: [] };
+    const parsed = parseTemplatesSource(
+        `templates:\n    old: ${JSON.stringify({ ...retired, excludeTools: ["subagent"] })}\n    kept: ${JSON.stringify(retired)}\n`,
+    );
+
+    assert.deepEqual(inheritedSelection(parsed.get("old")!, () => []).selection.tools, []);
+    assert.deepEqual(inheritedSelection(parsed.get("kept")!, () => []).selection.tools, ["team"]);
+
+    const crew = { ...recipe, tools: ["read", "team"], mcp: [] };
+
+    writeFileSync(templates, `templates:\n    crew: ${JSON.stringify(crew)}\n`);
+
+    const follower = (name: string, overrides: string) => {
+        const path = join(agents, `${name}.md`);
+
+        writeFileSync(
+            path,
+            `---\nname: ${name}\nnoidFolder: ${work}\ntools: [read]\nnadi: {template: crew, templateMode: follow${overrides}}\n---\nCrew.\n`,
+        );
+
+        return path;
+    };
+
+    const excluded = follower("crew-excluded", ", templateOverrides: {excludeTools: [subagent]}");
+    const plain = follower("crew-plain", "");
+    const data = join(root, "template-retired-exclusion");
+    let app = await openApp(model, data, undefined, { mainBot: true });
+
+    t.after(() => app.close());
+
+    for (const restarted of [false, true]) {
+        if (restarted) {
+            await app.close();
+            app = await openApp(model, data, undefined, { mainBot: true });
+        }
+
+        assert.deepEqual(await grants(app, conversation(app, excluded), ["read", "team"]), {
+            read: true,
+            team: false,
+        });
+        assert.deepEqual(await grants(app, conversation(app, plain), ["read", "team"]), {
+            read: true,
+            team: true,
+        });
+    }
 });

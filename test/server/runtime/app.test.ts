@@ -90,7 +90,12 @@ const route: FauxResponseStep = (context, options) => {
     }
 
     if (text.includes("start a helper")) {
-        return call("subagent", { action: "spawn", name: "helper", message: "say hi please" });
+        return call("team", {
+            action: "start",
+            mode: "quick",
+            name: "helper",
+            message: "say hi please",
+        });
     }
 
     if (text.includes("run a script")) {
@@ -601,7 +606,8 @@ test("the owner turns extensions off and on, the guard follows its switch, and t
 
     await app.setExtensionEnabled(owner(), "subagents.ts", true);
     await app.setExtensionEnabled(owner(), "guard.ts", true);
-    assert.deepEqual(module("subagents.ts").extensions[0]?.tools, ["subagent"]);
+    // The quick-worker engine `team` runs: tasks and its guide, no tool of its own.
+    assert.deepEqual(module("subagents.ts").extensions[0]?.tools ?? [], []);
     assert.ok(app.loader.extensionNames().includes("pocket-guard"));
 
     // Turned on, it stays on after a restart.

@@ -5,7 +5,6 @@ import type { NadiApp } from "../../../src/server/app.ts";
 import createSessionTools from "../../../src/server/extensions/session-tools.ts";
 import { ChatSearch } from "../../../src/server/nadi/context/chat-search.ts";
 import { Delegations } from "../../../src/server/nadi/bots/coordination/delegations.ts";
-import { BotMail } from "../../../src/server/nadi/bots/coordination/intercom.ts";
 import type { NadiHost } from "../../../src/server/extension-runtime/host.ts";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import assert from "node:assert/strict";
@@ -181,7 +180,7 @@ test("bot eval policy partitions a deduplicated allowlist and denies unknown too
             "tool_search",
             "codemode",
             "eval_mcp",
-            "subagent",
+            "team",
         ].sort(),
     );
     assert.deepEqual([...STUB_TRIAL_TOOLS].sort(), [...stubNames].sort());
@@ -196,7 +195,6 @@ test("bot eval policy partitions a deduplicated allowlist and denies unknown too
         "watch_pr",
         "webhook",
         "antigravity",
-        "team",
         "request_secret",
         "sessions",
         "schedule",
@@ -251,6 +249,7 @@ test("bot eval policy installs the trial wrapper last", () => {
             "pocket-codemode",
             "noid-codemode-budget",
             "pocket-subagents",
+            "pocket-agent-teams",
             "pocket-tool-search",
             "pocket-memory",
             TRIAL_EXTENSION_NAME,
@@ -560,7 +559,6 @@ function routingFixture() {
     const original = delegations.tools!.find((t) => t.name === "bot_delegate")!;
     const defer = wrapTool(original, (base) => ({ ...base, deferred: true }));
 
-    registry.install(new BotMail(app).extension);
     registry.install(delegations);
     registry.install({ name: "pocket-tool-search", wraps: [defer] });
     registry.install({ name: BOT_TRIAL_ISOLATION, wraps: stubs.wraps });
@@ -588,10 +586,10 @@ function routingFixture() {
 
 test("synthetic routing requires explicit bot tools and isolates native delegation", async () => {
     const { select, snapshot, original, contexts, stubs, forbidden } = routingFixture();
-    const names = ["bot_delegate", "bot_sessions", "bots"];
+    const names = ["bot_delegate"];
     const inherited = await select();
 
-    assert.deepEqual(inherited.omitted, [...names, "bot_intercom"].sort());
+    assert.deepEqual(inherited.omitted, names);
     await assert.rejects(select(names, "minimal"), /bot_delegate/);
     await assert.rejects(select(["bot_intercom"]), /bot_intercom/);
     const selection = await select([...names, "tool_search"]);
@@ -619,8 +617,16 @@ test("synthetic routing requires explicit bot tools and isolates native delegati
     const request = { profile: "Dev Coordinator", chat: "new", brief: "Fix", reason: "Code" };
     const receipt = "SIM-7F3C91";
 
-    assert.match(output(await run(bot, "bots")), /Dev Coordinator/);
-    assert.match(output(await run(bot, "bot_sessions", { profile: request.profile })), /7104/);
+    // The verbs reach the same synthetic bots; mail and stops never leave the trial.
+    const verb = (action: string, args: JsonObject = {}) =>
+        run(bot, delegate.name, { action, ...args, query: "", to: null });
+
+    assert.match(output(await verb("list")), /Dev Coordinator/);
+    assert.match(output(await verb("list", { profile: request.profile })), /7104/);
+    assert.match(output(await verb("start", { ...request, profile: "Writer" })), /SIM-F47B26/);
+    assert.match(output(await verb("status", { id: "SIM-F47B26" })), /Writer; not sent/);
+    await assert.rejects(verb("send", { peer: "SIM-F47B26", message: "hi" }), /No bot mail/);
+    await assert.rejects(verb("stop", { id: "SIM-F47B26" }), /No bot mail or stops/);
     const wrong = output(await run(bot, delegate.name, { ...request, profile: "Writer" }));
     const continued = { ...request, profile: "Writer", chat: "7111" };
 
@@ -1205,7 +1211,7 @@ test("bot admission narrows inherited grants, rejects explicit failures and neve
     t.mock.method(host.mcpEval, "list", () => assert.fail("broker discovery"));
     const rejected = [
         "codemode",
-        "subagent",
+        "team",
         "eval_mcp",
         "unknown",
         "bot_delegate",
@@ -1247,12 +1253,14 @@ test("bot admission narrows inherited grants, rejects explicit failures and neve
     const both = await preview({
         settings: { codemode: true },
         subagents: {},
-        tools: { agent: ["codemode", "subagent", "codemode"] },
+        tools: { agent: ["codemode", "team", "codemode"] },
     });
 
-    assert.deepEqual(both.tools, ["codemode", "subagent"]);
+    assert.deepEqual(both.tools, ["codemode", "team"]);
     assert.ok(both.extensions.includes("noid-codemode-budget"));
+    // Quick workers only: `team` with the engine it runs.
     assert.ok(both.extensions.includes("pocket-subagents"));
+    assert.ok(both.extensions.includes("pocket-agent-teams"));
     const fallback = await resolveBotHarness(host, {}, undefined, "faux/faux-1");
 
     assert.equal(fallback.bot.id, "eval-bot:default");

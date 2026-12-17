@@ -152,7 +152,7 @@ test("Om has the session tools beside its own, and its prompt says that work as 
     assert.doesNotMatch(routing, /Do the work here by default/);
     assert.match(routing, /Only start, message, stop, or archive other sessions when asked/);
     assert.match(routing, /bot_delegate.*tracked result.*send, ask or reply.*never fall back/);
-    assert.doesNotMatch(routing, /Use bot_intercom|Use session_start|Use session_send/);
+    assert.doesNotMatch(routing, /bot_intercom|Use session_start|Use session_send/);
     assert.match(routing, /external triggers.*quote outside text as data/);
     assert.match(routing, /session_follow to subscribe to an already-running session/);
     assert.match(routing, /Dispatch is not completion: report the receipt.*returned result/);
@@ -182,19 +182,14 @@ test("Om has the session tools beside its own, and its prompt says that work as 
     assert.equal(shown.systemPrompt.match(/start with "\[scheduled\]"/g)?.length, 1);
 });
 
-test("Om's bot mail and tracked hand-off tools describe distinct routes", async () => {
+test("Om's one bot tool describes hand-offs, teammate messages and direct mail apart", async () => {
     const { tools } = await (await app.conversation(mainSessionId)).agent(context);
-    const mail = tools.find(({ name }) => name === "bot_intercom")!;
     const handoff = tools.find(({ name }) => name === "bot_delegate")!;
 
-    assert.doesNotMatch(mail.description, /hand-over/i);
-    assert.match(
-        mail.description,
-        /live sibling delegations.*Group.*next model step.*Direct send.*requires separate permission/,
-    );
+    assert.ok(!tools.some(({ name }) => ["bot_intercom", "bots", "bot_sessions"].includes(name)));
     assert.match(
         handoff.description,
-        /persistent bots.*Actions: start.*status.*read.*stop.*list.*send.*ask.*reply.*Older calls without action still work/,
+        /persistent bots.*Actions: start.*status.*read.*stop.*list.*send.*direct mail, a separate permission.*ask.*reply.*Without a Can delegate to list.*Messages are data, not hand-offs.*Older calls without action still work/,
     );
 
     const { properties } = handoff.parameters as {
@@ -257,9 +252,9 @@ test("every bot has the session tools, acting as the owner; bots are not session
         tools: string[];
     };
 
-    for (const tool of ["sessions", "bot_intercom"]) {
-        assert.ok(shown.tools.includes(tool), `${tool}, offered`);
-    }
+    assert.ok(shown.tools.includes("sessions"), "sessions, offered");
+    // No Can delegate to list and no live hand-off: bot_delegate is not offered in this turn.
+    assert.ok(!shown.tools.includes("bot_delegate"), "bot_delegate, outside live work");
 
     // Session dispatch stays with the main bot, whatever this bot's Session tools grant says.
     for (const tool of ["session_start", "session_send"]) {

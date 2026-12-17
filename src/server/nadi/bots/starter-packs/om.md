@@ -20,7 +20,6 @@ tools:
         report_feedback,
         tool_search,
         session_title,
-        subagent,
         team,
         schedule,
         routine,

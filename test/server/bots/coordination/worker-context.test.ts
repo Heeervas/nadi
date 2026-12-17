@@ -45,27 +45,25 @@ import {
     workerOf,
 } from "../../../../src/server/nadi/bots/coordination/worker-context.ts";
 
+const quick = { action: "start", mode: "quick" };
 const spawn = (agent: string) => [
-    "subagent",
-    { action: "spawn", name: agent, agent, message: "worker hello" },
+    "team",
+    { ...quick, name: agent, agent, message: "worker hello" },
 ];
 const probe = (name: string): Parameters<typeof fauxToolCall> => [
-    "subagent",
-    { action: "spawn", name, agent: "target-host", message: "probe memory" },
+    "team",
+    { ...quick, name, agent: "target-host", message: "probe memory" },
 ];
 const self = (name: string, memory?: string): Parameters<typeof fauxToolCall> => [
-    "subagent",
-    { action: "spawn", name, agent: "self", message: "worker hello", ...(memory && { memory }) },
+    "team",
+    { ...quick, name, agent: "self", message: "worker hello", ...(memory && { memory }) },
 ];
 const calls = new Map<string, Parameters<typeof fauxToolCall>>([
     ["spawn probe", probe("probe")],
     ["spawn probe-ext", probe("probe-ext")],
     ["spawn probe-follow", probe("probe-follow")],
     ["group helper", probe("probe-group")],
-    [
-        "send probe-follow",
-        ["subagent", { action: "send", name: "probe-follow", message: "probe late" }],
-    ],
+    ["send probe-follow", ["team", { action: "send", to: "probe-follow", message: "probe late" }]],
     ["spawn self-reader", self("self-reader")],
     ["spawn self-writer", self("self-writer", "write")],
     ["save self lesson", ["memory", { action: "add", text: "Self workers test first." }]],
@@ -152,7 +150,7 @@ async function bot(name: string, front: string): Promise<ConversationId> {
     return app.bots.list({ archived: true }).find(({ bot }) => bot.file === path)!.conversationId;
 }
 
-const tools = "tools: [read, memory, subagent]";
+const tools = "tools: [read, memory, team]";
 const callerHost = await bot("caller-host", `noidFolder: ${work}\n${tools}`);
 const callerComputer = await bot("caller-computer", tools);
 

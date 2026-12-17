@@ -5,12 +5,13 @@ import { posix } from "node:path";
 import { parseArgs } from "node:util";
 import { Minimatch } from "minimatch";
 import { checkNodeVersion, checkTmpdir } from "../tmpdir-check.ts";
+import { isPrivateCheckout } from "./private-checkout.ts";
 
 type Policy = {
     baseline: string[];
     critical: string[];
     full: string[];
-    /** Tests of owner-only tooling: registered, but absent from the public export. */
+    /** Tests of owner-only tooling: registered, but absent from the public export (required in the private checkout). */
     ownerOnly?: string[];
     groups: Record<string, { paths: string[]; tests: string[]; additive?: boolean }>;
 };
@@ -153,7 +154,7 @@ function printSelection(
 
     for (const file of reasons.keys()) {
         if (!available.has(file) && !deleted(file)) {
-            if (ownerOnly.includes(file)) {
+            if (ownerOnly.includes(file) && !isPrivateCheckout()) {
                 console.log(`Owner-only test not in this tree (skipped): ${file}`);
                 continue;
             }

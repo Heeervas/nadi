@@ -1,4 +1,4 @@
-import { validTarget } from "../target.js";
+import { isSessionTarget, validTarget } from "../target.js";
 
 export const MAX_PANES = 4;
 export const MIN_RATIO = 0.2;
@@ -6,7 +6,6 @@ export const MAX_RATIO = 0.8;
 export const KEY_V1 = "nadi.panes.v1";
 export const KEY_V2 = "nadi.panes.v2";
 
-const validSession = (id) => Number.isInteger(id) && id > 0;
 const validRatio = (ratio) => typeof ratio === "number" && !Number.isNaN(ratio);
 const clampRatio = (ratio) => Math.min(MAX_RATIO, Math.max(MIN_RATIO, ratio));
 const leaf = (id, active) => ({ kind: "leaf", id, tabs: [active], active });
@@ -236,7 +235,7 @@ function sanitize(root) {
 function migrate(raw) {
     const ids = Array.isArray(raw) ? [...new Set(raw)] : [];
 
-    const eligible = ids.every(validSession) ? ids.slice(0, MAX_PANES) : [];
+    const eligible = ids.every(isSessionTarget) ? ids.slice(0, MAX_PANES) : [];
     const [a, b, c, d] = eligible.map((id, i) => leaf(`p${i + 1}`, id));
     const top = b ? split("p5", "row", a, b) : (a ?? null);
     const bottom = d ? split("p6", "row", c, d) : c;
@@ -260,4 +259,4 @@ export const serializeLayout = (root) => (root ? { version: 2, root } : null);
 export const toV1Ids = (root) =>
     collectLeaves(root)
         .map((node) => node.active)
-        .filter(validSession);
+        .filter(isSessionTarget);

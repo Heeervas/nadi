@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Minimatch } from "minimatch";
+import { isPrivateCheckout } from "../../scripts/validation/private-checkout.ts";
 import { testCommand } from "../../scripts/validation/run-tests.ts";
 
 const script = fileURLToPath(new URL("../../scripts/validation/test-select.ts", import.meta.url));
@@ -27,7 +28,8 @@ test("every suite file is reachable from a group, baseline, or critical list", (
         ownerOnly: string[];
         groups: Record<string, { tests: string[]; additive?: boolean }>;
     };
-    // Tests of owner-only tooling are registered but are not in the public export.
+    // Tests of owner-only tooling are registered but are not in the public export; the private checkout needs them all.
+    const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
     const registered = new Set(
         [
             ...baseline,
@@ -37,7 +39,9 @@ test("every suite file is reachable from a group, baseline, or critical list", (
                 .flatMap((group) => group.tests),
         ].filter(
             (file) =>
-                !ownerOnly.includes(file) || existsSync(new URL(`../../${file}`, import.meta.url)),
+                !ownerOnly.includes(file) ||
+                isPrivateCheckout(repoRoot) ||
+                existsSync(new URL(`../../${file}`, import.meta.url)),
         ),
     );
     const files = readdirSync(new URL("../", import.meta.url), {
@@ -150,6 +154,145 @@ test("the CLI selects both sides of a rename, adds new tests, and falls back on 
         /^test\/unrelated\.test\.ts\tfull:src\/server\/extensions\/hypothetical\.ts$/m,
     );
     assert.match(fallback, /^test\/web\.test\.ts\t.*group:tool-group-coverage/m);
+});
+
+test("a missing owner-only test is skipped only in the public export, never in the private checkout", (t) => {
+    const fixture = (privateCheckout: boolean, present: boolean) => {
+        const cwd = mkdtempSync(join(tmpdir(), "nadi-owner-only-"));
+
+        const put = (file: string, text = "") => {
+            mkdirSync(dirname(join(cwd, file)), { recursive: true });
+            writeFileSync(join(cwd, file), text);
+        };
+
+        t.after(() => rmSync(cwd, { recursive: true, force: true }));
+        put(
+            ".agents/test-groups.json",
+            JSON.stringify({
+                baseline: ["test/smoke.test.ts", "test/owner.test.ts"],
+                critical: [],
+                full: [],
+                ownerOnly: ["test/owner.test.ts"],
+                groups: {},
+            }),
+        );
+        put("test/smoke.test.ts");
+
+        if (present) {
+            put("test/owner.test.ts");
+        }
+
+        if (privateCheckout) {
+            put("wheelsdown.toml");
+        }
+
+        execFileSync("git", ["init", "-q", "--template="], { cwd });
+        execFileSync("git", ["add", "."], { cwd });
+        execFileSync(
+            "git",
+            ["-c", "user.name=F", "-c", "user.email=f@localhost", "commit", "-qm", "base"],
+            { cwd },
+        );
+
+        return spawnSync(process.execPath, [script, "--base", "HEAD"], { cwd, encoding: "utf8" });
+    };
+
+    const exported = fixture(false, false);
+    const deleted = fixture(true, false);
+    const kept = fixture(true, true);
+
+    assert.equal(exported.status, 0, exported.stderr);
+    assert.match(
+        exported.stdout,
+        /^Owner-only test not in this tree \(skipped\): test\/owner\.test\.ts$/m,
+    );
+    assert.notEqual(deleted.status, 0);
+    assert.match(deleted.stderr, /Selected test not found: test\/owner\.test\.ts/);
+    assert.equal(kept.status, 0, kept.stderr);
+    assert.match(kept.stdout, /^test\/owner\.test\.ts\tbaseline$/m);
+});
+
+test("real test-groups policy closes the four A1 blind spots without triggering full or leaking into unrelated files", (t) => {
+    const cwd = mkdtempSync(join(tmpdir(), "nadi-test-select-a1-"));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
+
+    const put = (file: string, text = "") => {
+        mkdirSync(dirname(join(cwd, file)), { recursive: true });
+        writeFileSync(join(cwd, file), text);
+    };
+
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    git("init", "--template=");
+    put(".agents/test-groups.json", read(".agents/test-groups.json"));
+    repoFiles().forEach((f) => f.startsWith("test/") && f.endsWith(".test.ts") && put(f));
+
+    const groups: Array<[string[], string, string]> = [
+        [
+            ["src/server/nadi/tools/tool-policy.ts"],
+            "test/server/sessions/runs/nadi-session-history.test.ts",
+            "group:session-tools",
+        ],
+        [
+            ["src/server/models/providers/endpoint-catalog.ts"],
+            "test/server/models/functions/classify.test.ts",
+            "group:function-models",
+        ],
+        [
+            ["group-sheets", "groups", "bot-model"].map((f) => `web/bots/settings/${f}.js`),
+            "test/e2e/sessions/fast-selector-ui.test.ts",
+            "group:fast-selector-ui",
+        ],
+        [
+            ["web/sessions/tabs/tabs.js"],
+            "test/e2e/bots/nadi-samskara-ui.test.ts",
+            "group:mobile-chat-tabs",
+        ],
+    ];
+    const controls: Array<[string, string]> = [
+        ["docs/product/routines.md", "test/server/extension-runtime/docs-examples.test.ts"],
+        ["web/sessions/settings/artifact-target.js", "test/web/sessions/artifact-target.test.ts"],
+    ];
+
+    for (const source of [...groups.flatMap(([s]) => s), ...controls.map(([s]) => s)]) {
+        put(source, "// base\n");
+    }
+
+    git("add", ".");
+    git("-c", "user.name=F", "-c", "user.email=t@l", "commit", "--no-gpg-sign", "-m", "base");
+
+    const selectFor = (source: string) => {
+        put(source, "// changed\n");
+
+        try {
+            const out = execFileSync(process.execPath, [script, "--base", "HEAD"], {
+                cwd,
+                encoding: "utf8",
+            });
+
+            assert.doesNotMatch(out, /\tfull:/, `${source} must stay scoped`);
+            const rows = out.trim().split("\n");
+
+            return new Map(rows.map((line) => line.split("\t") as [string, string]));
+        } finally {
+            git("checkout", "--", source);
+        }
+    };
+
+    for (const [sources, expectedTest, expectedGroup] of groups) {
+        for (const source of sources) {
+            assert.ok(selectFor(source).get(expectedTest)?.includes(expectedGroup), source);
+        }
+    }
+
+    const targets = groups.map(([, testFile]) => testFile);
+
+    for (const [source, ownTest] of controls) {
+        const picked = selectFor(source);
+        const leaked = targets.filter((target) => picked.has(target));
+
+        assert.ok(picked.has(ownTest), `${source} selects ${ownTest}`);
+        assert.deepEqual(leaked, [], `${source} must not select A1 targets`);
+    }
 });
 
 test("tiered runner starts the larger file first and returns its failure", (t) => {

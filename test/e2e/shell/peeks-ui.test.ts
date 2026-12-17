@@ -30,8 +30,9 @@ const route: FauxResponseStep = (request) => {
         return fauxAssistantMessage(
             [
                 fauxText("Starting a helper."),
-                fauxToolCall("subagent", {
-                    action: "spawn",
+                fauxToolCall("team", {
+                    action: "start",
+                    mode: "quick",
                     name: "helper",
                     message: "work slowly please",
                 }),

@@ -13,6 +13,7 @@ import {
     scriptedModel,
     until,
 } from "../../helpers.ts";
+
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -52,7 +53,7 @@ const route: FauxResponseStep = (request) => {
 
     if (text.endsWith("start a helper")) {
         return fauxAssistantMessage(
-            [fauxToolCall("subagent", { action: "spawn", name: "helper", message: "look around" })],
+            [fauxToolCall("team", { ...QUICK_HELPER, message: "look around" })],
             { stopReason: "toolUse" },
         );
     }
@@ -60,6 +61,7 @@ const route: FauxResponseStep = (request) => {
     return fauxAssistantMessage([fauxText(`echo: ${text}`)]);
 };
 
+const QUICK_HELPER = { action: "start", mode: "quick", name: "helper" };
 let app: App;
 const repo = join(root, "repo");
 const gitIn = (cwd: string, ...args: string[]) =>

@@ -58,7 +58,14 @@ const model = scriptedModel(async (request) => {
 
     if (spawn !== null) {
         return fauxAssistantMessage(
-            [fauxToolCall("subagent", { action: "spawn", name: spawn[1]!, message: "Look." })],
+            [
+                fauxToolCall("team", {
+                    action: "start",
+                    mode: "quick",
+                    name: spawn[1]!,
+                    message: "Look.",
+                }),
+            ],
             { stopReason: "toolUse" },
         );
     }

@@ -61,7 +61,6 @@ export const CLEAN_RESULTS = new Set([
     "schedule",
     "goal",
     "sessions",
-    "bots",
     "session_start",
     "session_send",
     "session_follow",

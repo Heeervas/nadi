@@ -48,10 +48,30 @@ export const BASIC_PACK_GROUPS = [
     "nadi-tool-helpers",
     "reminders",
     "media",
-    "nadi-subagent-tools",
     "nadi-chat-tools",
     "nadi-scheduling-tools",
 ] as const;
+
+/** Picked by name beside the groups: team workers (quick helpers and linked sessions). */
+export const BASIC_PACK_TOOLS = ["team"] as const;
+
+/** The basic pack: its groups (or every default tool when none is installed), plus `team` when installed. */
+function basicPackTools(
+    groupMembers: ReadonlyMap<string, readonly string[]>,
+    defaultEligibleTools: readonly string[],
+    templateTools: ReadonlySet<string>,
+): Set<string> {
+    const picked = new Set(
+        BASIC_PACK_GROUPS.flatMap((groupId) => [...(groupMembers.get(groupId) ?? [])]),
+    );
+    const base = picked.size === 0 ? new Set(defaultEligibleTools) : picked;
+
+    for (const name of BASIC_PACK_TOOLS.filter((each) => templateTools.has(each))) {
+        base.add(name);
+    }
+
+    return base;
+}
 
 const BASIC_PACK_SYSTEM: Partial<BotSystemCapabilities> = {
     mail: true,
@@ -661,20 +681,7 @@ export async function resolveBotCreateSelection(
             recipeMcpSpecs = [...assistant.mcp];
         } else {
             templateTag = "basic-pack";
-            effectiveSet = new Set<string>();
-
-            for (const groupId of BASIC_PACK_GROUPS) {
-                for (const member of groupMembers.get(groupId) ?? []) {
-                    effectiveSet.add(member);
-                }
-            }
-
-            if (effectiveSet.size === 0) {
-                for (const name of defaultEligibleTools) {
-                    effectiveSet.add(name);
-                }
-            }
-
+            effectiveSet = basicPackTools(groupMembers, defaultEligibleTools, templateTools);
             baseSystem = { ...BASIC_PACK_SYSTEM };
         }
     }

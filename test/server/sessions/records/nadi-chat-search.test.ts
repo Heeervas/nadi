@@ -54,9 +54,10 @@ const model = scriptedModel(
         if (role === "user" && (text === "start helper" || text === "resume helper")) {
             return fauxAssistantMessage(
                 [
-                    fauxToolCall("subagent", {
-                        action: text === "start helper" ? "spawn" : "send",
-                        name: "helper",
+                    fauxToolCall("team", {
+                        ...(text === "start helper"
+                            ? { action: "start", mode: "quick", name: "helper" }
+                            : { action: "send", to: "helper", steer: false }),
                         message:
                             text === "start helper" ? "child recall marker" : "resume assignment",
                     }),
@@ -227,7 +228,7 @@ test("old masked choices gain recall on restart without widening restricted bots
     const query = "reset-recall-marker";
 
     await app.toolPolicies.save(owner(app), id, {
-        tools: ["subagent"],
+        tools: ["team"],
         system: { mail: false, botSettings: false, sessionTools: false, chatSearch: false },
     });
     await say(app, id, query);
@@ -276,7 +277,7 @@ test("old masked choices gain recall on restart without widening restricted bots
     for (const chat of [id, fork]) {
         assert.equal(await call(chat, { query }), "Nothing matches.");
         assert.deepEqual((await page(chat, { mode: "search", query })).hits, []);
-        assert.deepEqual([...offered].sort(), ["chat_search", "subagent"]);
+        assert.deepEqual([...offered].sort(), ["chat_search", "team"]);
     }
 });
 

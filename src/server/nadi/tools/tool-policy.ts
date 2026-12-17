@@ -41,7 +41,6 @@ import {
     BotPoliciesDoc,
     type SessionMeta,
     SessionsDoc,
-    SubagentsDoc,
     TurnGrantsDoc,
     type TurnGrantState,
     McpCatalogDoc,
@@ -93,6 +92,10 @@ import {
     parseLocalTools,
     parseToolsField,
     renameSavedGroups,
+    dropRetiredTools,
+    upgradeTemplateOverrides,
+    upgradeRetiredGrants,
+    upgradeRetiredSelection,
     snapshotGroups,
     usesGroups,
     type LocalToolSelection,
@@ -106,6 +109,7 @@ import {
 import { namedWorker } from "../bots/coordination/worker-context.ts";
 import {
     delegateCovers,
+    asksNoTools,
     NO_WORKER_MCP,
     permits,
     profileExclusions,
@@ -200,7 +204,6 @@ const IMAGE_EXTENSION = "noid-image";
 const botExtensions = new Set([
     PROGRAM_EXTENSION,
     IMAGE_EXTENSION,
-    "noid-bot-mail",
     "noid-overseer",
     "noid-delegations",
     "noid-bot-settings",
@@ -280,7 +283,6 @@ const hostTools: ReadonlySet<string> = new Set([
     "background",
     "antigravity",
     "session_start",
-    "subagent",
     "write_dotenv",
     "set_env",
 ]);
@@ -323,7 +325,7 @@ const unchangedHostTools = new Set([
 /** A subagent of a bot's chat keeps `request_capability` when its caller and its spawn's list both have it. */
 const botWorker = (worker: boolean | undefined, origin: { bot?: unknown } | undefined) =>
     worker === true && origin?.bot !== undefined;
-const EVAL_CHILD_OMIT_TOOLS = ["subagent", "eval_mcp", CAPABILITY_REQUEST_TOOL];
+const EVAL_CHILD_OMIT_TOOLS = ["team", "eval_mcp", CAPABILITY_REQUEST_TOOL];
 const MINIMAL_EXTENSIONS = new Set([
     "coding-tools",
     "pocket-subagents",
@@ -543,6 +545,14 @@ function projectImageExtension(state: AgentState) {
     if (Array.isArray(state.tools) && state.tools.includes("image")) {
         addBotExtension(state, IMAGE_EXTENSION);
     }
+}
+
+/**
+ * `bot_delegate` comes with bot mail: whether the bot may start work (its "Can delegate to" list) is checked each turn
+ * (`Delegations.offeredIn`) and on each call, so a mail-only worker can still answer its live teammates.
+ */
+function delegateToolOn(policy: BotToolPolicy) {
+    return capabilityOf(policy, "mail") !== false;
 }
 
 function projectDelegationTools(state: AgentState, enabled: boolean) {
@@ -1217,54 +1227,57 @@ type NamedChild = NonNullable<Policies["namedChildren"]>[string];
 /** A named worker's caller and target bot as they stand now. */
 type NamedLive = { source: ConversationId; bot: BotProfile; policy: BotToolPolicy };
 
-function selectedToolNames(selection: AgentState["tools"]) {
-    return Array.isArray(selection) ? selection : selection?.remove;
-}
-
-function renameIntercomList(names: string[] | null | undefined) {
-    if (names?.includes("bot_message")) {
-        const renamed = names.map((name) => (name === "bot_message" ? "bot_intercom" : name));
-
-        names.splice(0, names.length, ...new Set(renamed));
+/** A stored tool list's grants and removals: a retired tool granted becomes its successor, one removed goes. */
+function upgradeRetiredTools(selection: AgentState["tools"] | AgentState["modelTools"]) {
+    if (Array.isArray(selection)) {
+        upgradeRetiredGrants(selection);
+    } else if (selection != null) {
+        upgradeRetiredGrants((selection as { add?: string[] }).add);
+        dropRetiredTools(selection.remove);
     }
 }
 
-function agentIntercomLists({ tools, modelTools }: AgentState) {
-    const modelLists = Array.isArray(modelTools)
-        ? [modelTools]
-        : [modelTools?.add, modelTools?.remove];
+/** Whether a chat's stored tool lists still name the retired `subagent`. */
+const retiredIn = ({ tools, modelTools }: AgentState) =>
+    [tools, modelTools].some((list) =>
+        (Array.isArray(list)
+            ? list
+            : [...(list?.remove ?? []), ...((list as { add?: string[] } | undefined)?.add ?? [])]
+        ).includes("subagent"),
+    );
 
-    return [selectedToolNames(tools), ...modelLists];
-}
-
-function renameIntercomPolicies(policies: Policies, sessions: Record<string, SessionMeta>) {
+/** Stored `subagent` grants become `team`, which runs quick workers too; exclusions of it go. */
+function upgradeRetiredPolicies(policies: Policies, sessions: Record<string, SessionMeta>) {
     const frozen = Object.values(sessions).flatMap(({ profileSession }) =>
         profileSession === undefined ? [] : [profileSession.tools],
     );
 
-    for (const group of [
-        Object.values(policies.bots),
-        Object.values(policies.sessionFile ?? {}),
-        frozen,
+    for (const policy of [
+        ...Object.values(policies.bots),
+        ...Object.values(policies.sessionFile ?? {}),
+        ...frozen,
     ]) {
-        for (const policy of group) {
-            for (const selection of [policy.file, policy.override, policy.templateOverrides]) {
-                renameIntercomList(selection?.tools);
-                renameIntercomList(selection?.excludeTools);
+        for (const selection of [policy.file, policy.override]) {
+            if (selection !== undefined) {
+                upgradeRetiredSelection(selection);
+                upgradeRetiredGrants(selection.codemodeTools);
             }
-
-            renameIntercomList(policy.file?.codemodeTools);
-            renameIntercomList(policy.override?.codemodeTools);
-            renameIntercomList(policy.projectedTools);
         }
+
+        // Template overrides take unset picks from their recipe: a retired group there is upgraded as they merge.
+        if (policy.templateOverrides !== undefined) {
+            upgradeTemplateOverrides(policy.templateOverrides);
+        }
+
+        upgradeRetiredGrants(policy.projectedTools);
     }
 
     for (const selection of Object.values(policies.derivedTools ?? {})) {
-        renameIntercomList(selectedToolNames(selection));
+        upgradeRetiredTools(selection);
     }
 
     for (const child of Object.values(policies.namedChildren ?? {})) {
-        renameIntercomList(selectedToolNames(child.tools));
+        upgradeRetiredTools(child.tools);
     }
 }
 
@@ -2466,8 +2479,8 @@ function chatToolRows(
 }
 
 const SYSTEM_EXTENSIONS: Readonly<Record<keyof BotSystemCapabilities, string>> = {
-    mail: "noid-bot-mail",
-    intercomDirect: "noid-bot-mail",
+    mail: "noid-delegations",
+    intercomDirect: "noid-delegations",
     chatSearch: "noid-chat-search",
     botSettings: "noid-bot-settings",
     sessionHistory: "noid-sessions",
@@ -2505,11 +2518,7 @@ export class ToolPolicies {
         const { bot } = origin;
         const current = this.#currentPolicy(origin, policies);
 
-        if (
-            !permits(tools, "bot_intercom") ||
-            !permits(tools, "bot_delegate") ||
-            !mailCapability(bot, current, false)
-        ) {
+        if (!permits(tools, "bot_delegate") || !mailCapability(bot, current, false)) {
             return undefined;
         }
 
@@ -2523,7 +2532,7 @@ export class ToolPolicies {
             const policy = this.#liveChatPolicy(origin, await tx.doc(BotPoliciesDoc));
 
             return (
-                this.#app.ownerForkAllowsTool(id, "bot_intercom") &&
+                this.#app.ownerForkAllowsTool(id, "bot_delegate") &&
                 capabilityOf(policy, "intercomDirect") === true &&
                 capabilityOf(policy, "mail") !== false
             );
@@ -3389,16 +3398,16 @@ export class ToolPolicies {
             const policies = await tx.doc(BotPoliciesDoc);
 
             renameSavedGroups(policies);
-            renameIntercomPolicies(policies, (await tx.doc(SessionsDoc)).items);
+            upgradeRetiredPolicies(policies, (await tx.doc(SessionsDoc)).items);
 
             // Recovery already loaded every AgentDoc, including frozen chats that declaration sync skips.
             for (const [id, agent] of agents) {
-                if (agentIntercomLists(agent).some((names) => names?.includes("bot_message"))) {
+                // Trials keep their frozen lists.
+                if (retiredIn(agent) && !this.#isEvalSource(id, agent)) {
                     const draft = await tx.doc(AgentDoc, id);
 
-                    for (const names of agentIntercomLists(draft)) {
-                        renameIntercomList(names);
-                    }
+                    upgradeRetiredTools(draft.tools);
+                    upgradeRetiredTools(draft.modelTools);
                 }
 
                 // Unlike catalogue-based sync, this also reaches native task-owned conversations.
@@ -3534,7 +3543,7 @@ export class ToolPolicies {
         const policy = freezePolicy(bot, this.#freshBase(bot, doc, file));
         const state = await tx.doc(AgentDoc, id);
 
-        const delegation = this.#delegationEnabled(bot, policy, doc.bots[bot.id]);
+        const delegation = delegateToolOn(policy);
         const { filter } = resolveToolProjection(bot, policy, false, false, delegation);
 
         state.tools = filter;
@@ -3636,7 +3645,7 @@ export class ToolPolicies {
 
                 if (
                     (fork !== undefined && !app.ownerForkAllowsTool(id, "bot_delegate")) ||
-                    (only === undefined ? bot.file === undefined : bot.id !== only)
+                    (only !== undefined && bot.id !== only)
                 ) {
                     continue;
                 }
@@ -3648,17 +3657,19 @@ export class ToolPolicies {
                 }
 
                 const delegates = recipients.get(bot.id);
-                const enabled =
-                    capabilityOf(this.#currentPolicy(origin, policies), "mail") !== false &&
-                    hasDelegates(forkDelegates(delegates, meta));
+                const enabled = delegateToolOn(this.#currentPolicy(origin, policies));
+                // A scan reads files: a bot without one keeps its list, and its own saves project its tools.
+                const scanned = only === undefined && bot.file === undefined;
 
-                if (meta.bot !== undefined && bot.main !== true) {
+                if (meta.bot !== undefined && bot.main !== true && !scanned) {
                     saveDelegates(live?.file, delegates);
                 }
 
-                const state = await tx.doc(AgentDoc, id);
-
-                projectDelegationTools(state, enabled);
+                // The scan only brings `bot_delegate` to such a bot with bot mail (chats from before it came with
+                // mail); it never takes the tool away, so a stale list leaves the live check to refuse.
+                if (!scanned || enabled) {
+                    projectDelegationTools(await tx.doc(AgentDoc, id), enabled);
+                }
             }
         }, context);
     }
@@ -3682,7 +3693,7 @@ export class ToolPolicies {
         policy.reloadedFromFile = true;
         const state = await tx.doc(AgentDoc, id);
 
-        const delegation = this.#delegationEnabled(bot, policy, doc.bots[bot.id]);
+        const delegation = delegateToolOn(policy);
         const { filter } = resolveToolProjection(bot, policy, false, fresh, delegation);
 
         state.tools = filter;
@@ -3748,7 +3759,7 @@ export class ToolPolicies {
             binding.templateMode === "follow"
                 ? { ...this.#followedPolicy(bot, raw, binding, recipes), live: raw.live }
                 : raw;
-        const delegation = this.#delegationEnabled(bot, defaults, raw);
+        const delegation = delegateToolOn(defaults);
         const projection = resolveToolProjection(bot, defaults, false, false, delegation);
         const installed = this.#installedLocal();
         const profileDefaults = this.#profileDefaults(bot, defaults, installed);
@@ -4082,13 +4093,13 @@ export class ToolPolicies {
             const off = app.loader.disabledToolModule(tool) !== undefined;
             const blocker = decision.reasons[0];
             const unavailable = decision.exposure === "unavailable";
-            const roomIntercom = group && tool === "bot_intercom";
-            const turnNote = roomIntercom
-                ? "Group: list and send corrections to your own live tasks by receipt only. No direct mail."
-                : "Turn eligibility is checked when called.";
+            const turnNote =
+                group && tool === "bot_delegate"
+                    ? "Group: new chats only; list and send corrections to your own live tasks by receipt only. No direct mail."
+                    : "Turn eligibility is checked when called.";
 
             return {
-                label: roomIntercom ? "Bot intercom" : label,
+                label,
                 tool,
                 status:
                     blocker || off || unavailable ? "Blocked" : exposureLabel(decision.exposure),
@@ -4124,7 +4135,7 @@ export class ToolPolicies {
                     turnGuarded: (name) =>
                         (this.#movedHostOrigin(id) && hostTools.has(name)) ||
                         (app.onHost(id) && name === VISION_TOOL) ||
-                        (group && name === "bot_intercom"),
+                        (group && name === "bot_delegate"),
                     blocked: (name) => roomCapabilityBlock(name, app.onHost(id)),
                     ...extra,
                 },
@@ -5261,7 +5272,7 @@ export class ToolPolicies {
             id,
             bot,
             liveFreshGrants(bot, grants, frozen),
-            this.#delegationEnabled(bot, grants, saved),
+            delegateToolOn(grants),
             saved,
         );
 
@@ -5277,7 +5288,7 @@ export class ToolPolicies {
 
             if (resolved === undefined) {
                 const grants = this.#liveBotGrants(anchor, bot, policies);
-                const hasDelegation = this.#delegationEnabled(bot, grants, policies.bots[bot.id]);
+                const hasDelegation = delegateToolOn(grants);
 
                 resolved = { grants, hasDelegation };
                 live.set(anchor, resolved);
@@ -5469,7 +5480,7 @@ export class ToolPolicies {
         previous: BotToolPolicy,
     ) {
         const state = await tx.doc(AgentDoc, id);
-        const delegation = this.#delegationEnabled(bot, policy, policy);
+        const delegation = delegateToolOn(policy);
         const { filter } = resolveToolProjection(bot, policy, false, false, delegation);
 
         state.tools = filter;
@@ -6576,10 +6587,9 @@ export class ToolPolicies {
         const flags = await this.#probeTurnTools(entry, { id, taskId, phase }, unique, base, ctx);
         const turnOk = buildTurnToolFilter(flags);
         const shown = (name: string) => base(name) && turnOk(name);
-        const covered = phase === "generation" ? supersededBy(unique, shown) : () => false;
 
         return {
-            allowed: (name: string) => shown(name) && !covered(name),
+            allowed: shown,
             withheld: unique.filter((name) => base(name) && !turnOk(name)).sort(),
         };
     }
@@ -6604,7 +6614,9 @@ export class ToolPolicies {
             flag(has("background"), "backgroundOk", () =>
                 app.background.canUseInTurn(id, taskId, phase),
             ),
-            flag(has("bot_delegate"), "delegateOk", () => app.bots.delegations.canActFrom(id)),
+            flag(has("bot_delegate"), "delegateOk", () =>
+                app.bots.delegations.offeredIn(id, taskId, phase),
+            ),
             flag(has("report_feedback"), "feedbackOk", () =>
                 app.authorizeFeedbackTurn(id, taskId, phase),
             ),
@@ -6875,9 +6887,7 @@ export class ToolPolicies {
 
         return (name: string) => {
             if (DELEGATION_TOOLS.includes(name) && own) {
-                const forkMeta = fork ? this.#app.sessionMeta(id) : undefined;
-
-                return this.#delegationEnabled(bot, policy, live, forkMeta);
+                return delegateToolOn(policy);
             }
 
             if (name === "bot_settings" && (fork || (own && fresh && bot.file !== undefined))) {
@@ -6913,7 +6923,7 @@ export class ToolPolicies {
         projectImageExtension(state);
         this.#projectVision(state, bot, policy, filter);
         selectTools(state, ["bot_settings"], forkSettingsAllowed(bot, policy, live));
-        projectDelegationTools(state, this.#delegationEnabled(bot, policy, live, delegateMeta));
+        projectDelegationTools(state, delegateToolOn(policy));
 
         return policy;
     }
@@ -7175,6 +7185,7 @@ export class ToolPolicies {
             cwd,
             ...(crossSide ? { callerLocal: true as const } : {}),
             tools,
+            ...(asksNoTools(named.requestedTools) ? { noTools: true as const } : {}),
             composition: WORKER_COMPOSITION,
             ...namedWorker(
                 this.#app,
@@ -7208,9 +7219,17 @@ export class ToolPolicies {
         const delegated = !crossSide && this.#mayDelegateTo(live.source, live.bot, policies);
         const { filter } = resolveToolProjection(live.bot, live.policy, true);
         const caller = delegated ? [] : this.#callerFilters(live.source, parent, policies);
-        const callerMcp = await this.#callerMcp(live.source, context, policies);
         const targetMcp = mcpOf(live.policy);
-        const mcp = await workerMcp(this.#app, callerMcp, targetMcp, delegated, context);
+        const noTools = asksNoTools(named.requestedTools);
+        const mcp = noTools
+            ? NO_WORKER_MCP
+            : await workerMcp(
+                  this.#app,
+                  await this.#callerMcp(live.source, context, policies),
+                  targetMcp,
+                  delegated,
+                  context,
+              );
 
         state.tools = intersectTools([filter, named.requestedTools, ...caller]);
         selectTools(state, [CAPABILITY_REQUEST_TOOL], true);
@@ -7227,10 +7246,11 @@ export class ToolPolicies {
 
         projectMcpSelection(
             state,
-            workerMcpSelection(this.#app, mcp, [
-                this.#callerMcpEntries(live.source, policies),
-                targetMcp,
-            ]),
+            workerMcpSelection(
+                this.#app,
+                mcp,
+                noTools ? [] : [this.#callerMcpEntries(live.source, policies), targetMcp],
+            ),
         );
 
         return local;
@@ -7345,15 +7365,17 @@ export class ToolPolicies {
             named.callerLocal !== true &&
             this.#mayDelegateTo(live.source, live.bot, policies);
         const targetMcp = mcpOf(live.policy);
-        const mcp = composed
-            ? await workerMcp(
-                  this.#app,
-                  await this.#callerMcp(live.source, ctx, policies),
-                  targetMcp,
-                  delegated,
-                  ctx,
-              )
-            : NO_WORKER_MCP;
+        // A spawn that asked for no tools (`tools: []`) gets no MCP either, across restarts.
+        const mcp =
+            composed && named.noTools !== true
+                ? await workerMcp(
+                      this.#app,
+                      await this.#callerMcp(live.source, ctx, policies),
+                      targetMcp,
+                      delegated,
+                      ctx,
+                  )
+                : NO_WORKER_MCP;
 
         return workerAllows({
             stored: named.tools,
@@ -7552,61 +7574,11 @@ export class ToolPolicies {
         return "This Host tool needs an eligible private owner turn in Om's configured Host workspace.";
     }
 
-    async #guardSubagentCall(args: unknown, api: ToolExecutionApi, ctx: Context): Promise<void> {
-        const { action, name: subagentName } =
-            (args as { action?: unknown; name?: unknown } | undefined) ?? {};
-
-        if (action === "spawn" && this.#app.parentOf(api.conversationId) !== undefined) {
-            throw new Error("Subagents cannot spawn nested subagents.");
-        }
-
-        if (action === "status" || action === "stop") {
-            return;
-        }
-
-        if (action === "send") {
-            const key = typeof subagentName === "string" ? subagentName.trim() : "";
-            const agents =
-                key === ""
-                    ? undefined
-                    : (await api.snapshot(SubagentsDoc, api.conversationId, ctx))?.agents;
-            const existing =
-                agents !== undefined && Object.hasOwn(agents, key) ? agents[key] : undefined;
-
-            if (
-                existing !== undefined &&
-                this.#app.onHost(api.conversationId) !== this.#app.onHost(existing.conversationId)
-            ) {
-                throw new Error(
-                    this.#movedHostOrigin(api.conversationId) &&
-                        !this.#app.onHost(existing.conversationId)
-                        ? "The main bot's Host pilot cannot send work to a Computer subagent."
-                        : "Cannot send work to a subagent in another environment.",
-                );
-            }
-        }
-
-        if (this.#movedHostOrigin(api.conversationId)) {
-            if (!(await this.#app.canDevelopOnHost(api.conversationId, api.taskId))) {
-                throw new Error(this.#hostAccessDenial(api.conversationId));
-            }
-
-            return;
-        }
-
-        if (
-            this.#app.onHost(api.conversationId) &&
-            this.#app.bots.of(api.conversationId) !== undefined &&
-            !(await this.#app.isPrivateWorkTurn(api.conversationId, api.taskId))
-        ) {
-            throw new Error("Host bot subagents require a private owner turn.");
-        }
-    }
-
     async #guardTeamCall(args: unknown, api: ToolExecutionApi): Promise<void> {
         const { action } = (args as { action?: unknown } | undefined) ?? {};
 
-        if (action === "list" || action === "status" || action === "read") {
+        // Stopping its own workers stays the lead's; `team-router.ts` checks a session worker's stop itself.
+        if (action === "list" || action === "status" || action === "read" || action === "stop") {
             return;
         }
 
@@ -7636,10 +7608,6 @@ export class ToolPolicies {
     ): Promise<void> {
         if (this.#computerBotOnHost(api.conversationId)) {
             throw new Error("This Computer bot cannot run tools on Host.");
-        }
-
-        if (name === "subagent") {
-            return this.#guardSubagentCall(args, api, ctx);
         }
 
         if (name === "team") {
@@ -8047,25 +8015,6 @@ function memoSlot<K extends keyof TurnToolsSlots>(
     return ((entry[key] = p as TurnToolsMemoEntry[K]), p);
 }
 
-/**
- * Older tools a two-verb surface now offers in their place: still granted and callable (replay, in-flight messages,
- * the grant `team`'s quick mode reads), only not offered to the model in a generation that offers the newer tool.
- */
-const SUPERSEDED_BY: Readonly<Record<string, string>> = {
-    bot_intercom: "bot_delegate",
-    bots: "bot_delegate",
-    bot_sessions: "bot_delegate",
-    subagent: "team",
-};
-
-function supersededBy(candidates: readonly string[], shown: (name: string) => boolean) {
-    return (name: string) => {
-        const newer = Object.hasOwn(SUPERSEDED_BY, name) ? SUPERSEDED_BY[name]! : undefined;
-
-        return newer !== undefined && candidates.includes(newer) && shown(newer);
-    };
-}
-
 function buildTurnToolFilter(
     flags: Omit<TurnToolsSlots, "base" | "samskara"> & { samskara?: TurnToolsSlots["samskara"] },
 ): (name: string) => boolean {
@@ -8146,8 +8095,7 @@ const ROOM_CAPABILITIES = [
     ["Browser", "browser"],
     ["Desktop", "desktop"],
     ["Antigravity", "antigravity"],
-    ["New delegation", "bot_delegate"],
-    ["Bot mail", "bot_intercom"],
+    ["Bot delegation", "bot_delegate"],
     ["Chat search", "chat_search"],
     ["Bot settings", "bot_settings"],
     ["Session tools", "sessions"],

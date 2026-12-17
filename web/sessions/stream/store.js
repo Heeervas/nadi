@@ -7,7 +7,16 @@ import { cutWhole } from "../transcript/cut.js";
 import { fingerprint } from "../../text-hash.js";
 import * as disk from "../list/session-cache.js";
 import { defaultSidebarLayout } from "../list/sidebar-layout.js";
-import { groupTarget, listedGroup, ownsGroups, targetGroupId } from "../target.js";
+import {
+    groupTarget,
+    isSessionTarget,
+    listedGroup,
+    ownsGroups,
+    pageTarget,
+    parsePageTarget,
+    queryPageTarget,
+    targetGroupId,
+} from "../target.js";
 import { SidebarSync } from "../list/sidebar-sync.js";
 
 /** A random id. crypto.randomUUID only exists on https and localhost pages; plain-http network addresses lack it. */
@@ -2385,13 +2394,13 @@ export function closeSignIn(flowId) {
 
 function readRoute() {
     const draft = /^\/s\/draft\/(\d+)$/.exec(location.pathname);
+    const params = location.pathname === "/" ? new URLSearchParams(location.search) : null;
+    const page = params ? queryPageTarget(params) : null;
 
     return {
         conversationId: routeConversation(),
-        groupTarget:
-            location.pathname === "/"
-                ? groupTarget(new URLSearchParams(location.search).get("group"))
-                : null,
+        groupTarget: params ? groupTarget(params.get("group")) : null,
+        pageTarget: page ? pageTarget(page.module, page.id) : null,
         profileDraft: draft ? { anchor: Number(draft[1]) } : null,
     };
 }
@@ -2401,13 +2410,28 @@ export function openProfileDraft(anchor) {
 }
 
 export function navigate(conversationId, options) {
-    if (typeof conversationId === "string") {
-        const id = targetGroupId(conversationId);
+    const groupId = targetGroupId(conversationId);
 
-        if (id && ownsGroups(store.state.me)) {
-            visitRoute(`/?group=${id}`, null, { ...options, groupTarget: conversationId });
+    if (groupId !== null) {
+        if (ownsGroups(store.state.me)) {
+            visitRoute(`/?group=${groupId}`, null, { ...options, groupTarget: conversationId });
         }
 
+        return;
+    }
+
+    const page = parsePageTarget(conversationId);
+
+    if (page !== null) {
+        visitRoute(`/?page=${page.module}:${page.id}`, null, {
+            ...options,
+            pageTarget: conversationId,
+        });
+
+        return;
+    }
+
+    if (conversationId !== null && !isSessionTarget(conversationId)) {
         return;
     }
 
@@ -2426,18 +2450,28 @@ function updateHistory(path, sameView, { replace, back }) {
     }
 }
 
-function sameRoute(state, { conversationId, groupTarget, profileDraft }) {
+function sameRoute(state, { conversationId, groupTarget, pageTarget, profileDraft }) {
     return (
         state.conversationId === conversationId &&
         state.groupTarget === groupTarget &&
+        state.pageTarget === pageTarget &&
         state.profileDraft?.anchor === profileDraft?.anchor
     );
 }
 
+function routeFromOptions(conversationId, options) {
+    return {
+        conversationId,
+        profileDraft: options.profileDraft ?? null,
+        groupTarget: options.groupTarget ?? null,
+        pageTarget: options.pageTarget ?? null,
+    };
+}
+
 function visitRoute(path, conversationId, options = {}) {
-    const { sheet = null, profileDraft = null, groupTarget = null } = options;
+    const sheet = options.sheet ?? null;
     const state = store.state;
-    const route = { conversationId, profileDraft, groupTarget };
+    const route = routeFromOptions(conversationId, options);
     const sameView = sameRoute(state, route);
 
     updateHistory(path, sameView, options);
@@ -2454,7 +2488,7 @@ function visitRoute(path, conversationId, options = {}) {
     // Its row tapped again counts too.
     opened(conversationId);
 
-    if (sameView && !profileDraft && source) {
+    if (sameView && !route.profileDraft && source) {
         if (state.board || state.page || state.tool) {
             store.set(dismiss);
         }
@@ -2483,7 +2517,7 @@ function handoffRooms(state, next) {
     return rooms;
 }
 
-function changeRoute({ conversationId, profileDraft, groupTarget }, overlay) {
+function changeRoute({ conversationId, profileDraft, groupTarget, pageTarget }, overlay) {
     const state = store.state;
     const room = state.rooms[conversationId];
     const live =
@@ -2500,6 +2534,7 @@ function changeRoute({ conversationId, profileDraft, groupTarget }, overlay) {
         conversationId,
         profileDraft,
         groupTarget,
+        pageTarget,
         filesTarget: null,
         rooms: handoffRooms(state, conversationId),
         view: live ? room.view : kept,

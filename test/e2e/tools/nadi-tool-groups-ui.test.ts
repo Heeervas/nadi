@@ -1784,7 +1784,7 @@ test(
         assert.ok(await page.waitFor({ selector: list }));
         assert.match(
             await page.evaluate(`document.querySelector('${list}').innerText`),
-            /New delegation[\s\S]*Bot intercom[\s\S]*own live tasks by receipt only. No direct mail/,
+            /Bot delegation[\s\S]*own live tasks by receipt only. No direct mail/,
         );
         await waitPastTapGuard();
         await page.click({ label: "Edit bot tools" });

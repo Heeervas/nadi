@@ -38,7 +38,14 @@ const route: FauxResponseStep = (request) => {
 
     if (role === "user" && text.endsWith("start a helper")) {
         return fauxAssistantMessage(
-            [fauxToolCall("subagent", { action: "spawn", name: "flaky", message: "look around" })],
+            [
+                fauxToolCall("team", {
+                    action: "start",
+                    mode: "quick",
+                    name: "flaky",
+                    message: "look around",
+                }),
+            ],
             { stopReason: "toolUse" },
         );
     }

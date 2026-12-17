@@ -49,10 +49,15 @@
         "fast-selector-ui": {
             "paths": [
                 "web/models/{fast,model,model-picker,thinking-effort}.js",
+                "web/bots/settings/{bot-model,group-sheets,groups}.js",
                 "web/sessions/composer/{commands,composer}.js",
                 "web/style.css"
             ],
             "tests": ["test/e2e/sessions/fast-selector-ui.test.ts"]
+        },
+        "solo-pins-ui": {
+            "paths": ["web/shell/sheets/menu.js", "web/sessions/transcript/chat.js"],
+            "tests": ["test/e2e/sessions/solo-pins-ui.test.ts"]
         },
         "optional-args": {
             "paths": [
@@ -74,6 +79,7 @@
         "validation": {
             "paths": [
                 "scripts/validation/test-select.ts",
+                "scripts/validation/private-checkout.ts",
                 "scripts/validation/test-health.ts",
                 "scripts/validation/run-tiered.mjs",
                 "scripts/validation/run-ordered.mjs",
@@ -111,6 +117,10 @@
                 "test/validation/owner-scripts.test.ts",
                 "test/export-public.test.ts"
             ]
+        },
+        "tsx-pipeline": {
+            "paths": ["scripts/build-tsx.mjs", "web-src/**", "src/server/extensions/**/*.tsx"],
+            "tests": ["test/validation/tsx-pipeline.test.ts"]
         },
         "land-format": {
             "paths": ["scripts/validation/land-format.*"],
@@ -513,7 +523,10 @@
                 "web/sessions/transcript/transcript.js",
                 "web/sessions/list/{session-kind,session-state}.js"
             ],
-            "tests": ["test/e2e/sessions/mobile-tabs-ui.test.ts"]
+            "tests": [
+                "test/e2e/sessions/mobile-tabs-ui.test.ts",
+                "test/e2e/bots/nadi-samskara-ui.test.ts"
+            ]
         },
         "desktop-split-tree": {
             "paths": ["web/sessions/panes/split-tree.js", "web/sessions/target.js"],
@@ -540,6 +553,16 @@
                 "web/sessions/transcript/transcript.js"
             ],
             "tests": ["test/e2e/sessions/desktop-panes-ui.test.ts"]
+        },
+        "page-panes": {
+            "paths": [
+                "web/{app,launcher}.js",
+                "web/style.css",
+                "web/extensions/extension-ui.js",
+                "web/shell/back.js",
+                "web/sessions/{target,tabs/tabs,panes/panes,panes/split-tree,stream/store}.js"
+            ],
+            "tests": ["test/e2e/sessions/page-panes-ui.test.ts"]
         },
         "session-links": {
             "paths": [
@@ -1291,8 +1314,7 @@
                 "src/server/nadi/context/chat-search.ts",
                 "src/server/extensions/{codemode,goals,session-tools,tool-search}.ts",
                 "src/server/nadi/context/compaction.ts",
-                "src/server/nadi/tools/codemode-budget.ts",
-                "src/server/nadi/tools/resource-signals.ts"
+                "src/server/nadi/tools/{codemode-budget,resource-signals,tool-policy}.ts"
             ],
             "tests": [
                 "test/server/work/changes.test.ts",
@@ -1402,6 +1424,10 @@
                 "test/e2e/sessions/subagents-ui.test.ts",
                 "test/server/sessions/subagents/subagents.test.ts"
             ]
+        },
+        "watch-diff": {
+            "paths": ["src/server/triggers/watch-diff.ts"],
+            "tests": ["test/server/triggers/watch-diff.test.ts"]
         },
         "routine-calendar": {
             "paths": [
@@ -1555,7 +1581,7 @@
         "function-models": {
             "paths": [
                 "src/server/runtime/optional-args.ts",
-                "src/server/models/providers/{models,providers}.ts",
+                "src/server/models/providers/{endpoint-catalog,models,providers}.ts",
                 "src/server/local-classifier.ts",
                 "src/server/models/functions/{onnx-runtime,tool-vision}.ts",
                 "src/server/local-classifier/**",

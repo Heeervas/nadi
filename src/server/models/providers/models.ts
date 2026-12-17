@@ -25,7 +25,7 @@ const LEVELS: Record<ModelThinkingLevel, true> = {
     max: true,
 };
 
-/** Every thinking level, lowest first: what a session's model picker, the default model, and the subagent tool take. */
+/** Every thinking level, lowest first: what a session's model picker, the default model, and `team` take. */
 export const THINKING_LEVELS: readonly ModelThinkingLevel[] = Object.freeze(
     Object.keys(LEVELS) as ModelThinkingLevel[],
 );

@@ -256,6 +256,8 @@ export type BotPolicies = {
             cwd: string;
             callerLocal?: true;
             tools: string[] | { remove: string[] };
+            /** The spawn asked for no tools (`tools: []`): no MCP either (`worker-policy.ts`). */
+            noTools?: true;
             skills?: string[];
             excludeSkills?: string[];
             preloadSkills?: string[];

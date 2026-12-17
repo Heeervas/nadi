@@ -5,14 +5,14 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/ho
 import { browserAvailable, toggleBrowser } from "./browser/browser.js";
 import { folderColor } from "./bots/avatar.js";
 import { schedulesAvailable } from "./sessions/composer/commands.js";
-import { extensionLauncherItems } from "./extensions/extension-ui.js";
+import { extensionLauncherItems, extensionPages } from "./extensions/extension-ui.js";
 import { filesAvailable, toggleFiles } from "./files/files-panel.js";
 import { togglePeeks } from "./shell/peeks.js";
 import { modelRefreshAvailable, refreshModels } from "./shell/model-refresh.js";
 import { groupsLauncherAction, mainBot, toMainBot } from "./extensions/nadi.js";
 import { toggleBoard } from "./sessions/list/sessions.js";
 import { groupKey } from "./sessions/list/sidebar-layout.js";
-import { ownsGroups } from "./sessions/target.js";
+import { ownsGroups, routeTarget } from "./sessions/target.js";
 import { GroupTabFaces, tabStatus } from "./sessions/tabs/tabs.js";
 import { canPaneSession, DESKTOP_PANES, openBeside } from "./sessions/panes/panes.js";
 import {
@@ -392,7 +392,29 @@ function destinationGlyph(item) {
         return html`<${GroupTabFaces} group=${item.group} />`;
     }
 
+    if (item.iconPath) {
+        return html`<${Icon} path=${item.iconPath} size=${16} />`;
+    }
+
     return html`<span class="launcher-folder" style=${`--folder:${item.folder}`}></span>`;
+}
+
+function pageItems(beside) {
+    if (!beside) {
+        return [];
+    }
+
+    return extensionPages().map((page) => ({
+        kind: "session",
+        key: page.key,
+        iconPath: page.iconPath,
+        label: page.title,
+        detail: page.detail,
+        text: `${page.title} ${page.detail} ${page.module} ${page.id}`,
+        status: page.key === store.state.pageTarget ? "Current" : undefined,
+        tone: "quiet",
+        run: (event) => openLauncherTarget(page.key, event, beside),
+    }));
 }
 
 function groupItems(beside) {
@@ -453,7 +475,7 @@ function sessionItems() {
         };
     });
 
-    return chats.concat(groupItems(beside));
+    return chats.concat(groupItems(beside), pageItems(beside));
 }
 
 /** Theme folders that change the look, as launcher items: no preview (their stylesheets load when chosen). */
@@ -637,7 +659,7 @@ export function Launcher({ leaving, returnTo, beside = false }) {
         prefix,
         sessions,
         store.state.groups,
-        store.state.groupTarget,
+        routeTarget(store.state),
         view.conversation,
         view.agent?.cwd,
         view.branch,

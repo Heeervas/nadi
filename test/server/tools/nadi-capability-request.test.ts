@@ -280,6 +280,44 @@ test("request_capability: This turn only activates same-turn tool, enforces unsc
     assert.equal((await app.toolPolicies.allows(id, context))("write"), false);
 });
 
+test("request_capability: a Bot mail grant brings a working bot_delegate that reaches only the bot's list", async () => {
+    const me = owner(app);
+    const made = async (name: string, more: object = {}) =>
+        (
+            await app.bots.create(
+                me,
+                { name, role: "Mail", kind: "host", folder: work },
+                undefined,
+                {
+                    tools: ["read", "request_capability"],
+                    ...more,
+                },
+            )
+        ).id;
+
+    await made("Mail Listed");
+    await made("Mail Unlisted");
+    const id = await made("Mail Asker", { delegates: ["mail listed"], system: { mail: false } });
+
+    await configureFaux(id);
+    const ask = { kind: "system", name: "mail", reason: "Reach my team" };
+    const turn = send(
+        id,
+        `chain request_capability ${JSON.stringify(ask)} THEN bot_delegate {"action":"list"}`,
+    );
+
+    await until(() => app.approvals.forConversation(id).length > 0, "mail card");
+    const card = app.approvals.forConversation(id)[0]!;
+
+    assert.match(card.form!.text ?? "", /bot_delegate/);
+    await app.answerApproval(card.id, true, me, false, { decision: "This turn only" });
+    await turn;
+    const reply = await lastReply(id);
+
+    assert.match(reply, /Bots:[\s\S]*Mail Listed/);
+    assert.doesNotMatch(reply, /Mail Unlisted|is off in this bot's tool list/);
+});
+
 test("request_capability: 3rd temporary request highlights Pin to <Bot> (used 3×) and persists permanently", async () => {
     const me = owner(app);
     const { id, bot } = await app.bots.create(

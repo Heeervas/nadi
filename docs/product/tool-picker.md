@@ -105,14 +105,15 @@ Permission rows describe `mail`, `intercomDirect`, `botSettings`, `sessionTools`
 | `core-coding`           | `read`, `write`, `edit`, `bash`                                                                        |
 | `research-web`          | `browser`                                                                                              |
 | `nadi-chat-tools`       | `ask`, `session_title`, `report_feedback`, `request_secret`, `list_secrets`, `write_dotenv`, `set_env` |
-| `nadi-subagent-tools`   | `subagent` (the grant for `team`'s quick mode; `team` itself is picked explicitly)                     |
 | `nadi-memory-tools`     | `memory`                                                                                               |
 | `nadi-scheduling-tools` | `schedule`, `watch_pr`                                                                                 |
 | `nadi-artifact-tools`   | `artifact`                                                                                             |
 | `nadi-tool-helpers`     | `codemode`, `tool_search`                                                                              |
 
 A tool can appear in both a built-in group and a plugin group; picking both adds it only once.
-Groups do not enable extensions. Only installed members are available; for example, `team` requires Agent Teams, and `session_title` is contributed by its own module.
+Groups do not enable extensions. Only installed members are available; for example, `session_title` is contributed by its own module.
+
+`team` is picked by name (Edit bot → Extensions → Agent teams) and runs both quick workers and linked sessions. The older `subagent` tool and its `nadi-subagent-tools` group are retired: a saved selection, template or agent file that still lists either now grants `team`, unless it also excluded `subagent`: then it gets no `team` from it, and a template override, or a selection with a tool group (an owner definition may have listed `subagent`), that excluded `subagent` excludes `team` unless it names `team` itself.
 
 Together, the local groups and the Evals row cover all bundled working tools. System tools and discovered MCP tools have separate rows.
 

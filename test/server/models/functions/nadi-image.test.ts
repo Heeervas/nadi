@@ -64,8 +64,9 @@ function fakeModel(
     if (role === "user" && text.includes("START-IMAGE-WORKER")) {
         return fauxAssistantMessage(
             [
-                fauxToolCall("subagent", {
-                    action: "spawn",
+                fauxToolCall("team", {
+                    action: "start",
+                    mode: "quick",
                     name: "Artist",
                     message: 'IMAGE {"prompt":"worker image"}',
                 }),
@@ -244,7 +245,7 @@ const ask = (app: App, id: ConversationId, prompt: string, ...sources: string[])
     say(app, id, `IMAGE ${JSON.stringify({ prompt, sources })}`);
 
 async function imageGrant(app: App, id: ConversationId) {
-    await app.toolPolicies.save(owner(app), id, { tools: ["image", "subagent"] });
+    await app.toolPolicies.save(owner(app), id, { tools: ["image", "team"] });
 }
 
 async function checkImageEndpoint(

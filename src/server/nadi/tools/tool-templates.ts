@@ -19,7 +19,9 @@ import { parseSkillsField } from "../skills/skill-policy.ts";
 import {
     groupId,
     parseGroupList,
-    parseToolsField,
+    parseToolNames,
+    upgradeRetiredSelection,
+    upgradeTemplateOverrides,
     type LocalToolSelection,
 } from "./tool-groups.ts";
 import type { NadiApp } from "../../app.ts";
@@ -48,33 +50,33 @@ templates:
         system: {mail: true, chatSearch: true, botSettings: true, sessionTools: true, desktop: true, sessionHistory: true, sessionHistoryPi: true}
     dev:
         label: Dev
-        description: Coding, file search, team workers and subagents, browser QA, delivery, memory, routines, reminders, media and image generation.
-        toolGroups: [core-coding, research-web, delivery, nadi-memory-tools, nadi-tool-helpers, reminders, media, nadi-subagent-tools, nadi-chat-tools, nadi-scheduling-tools]
+        description: Coding, file search, team workers (quick helpers and linked sessions), browser QA, delivery, memory, routines, reminders, media and image generation.
+        toolGroups: [core-coding, research-web, delivery, nadi-memory-tools, nadi-tool-helpers, reminders, media, nadi-chat-tools, nadi-scheduling-tools]
         tools: [image, team]
         excludeTools: []
         mcp: []
         system: {mail: false, chatSearch: true, botSettings: false, sessionTools: false, desktop: false, sessionHistory: true, sessionHistoryPi: false}
     dev-review:
         label: Review
-        description: Code review with read/search, subagents, shell checks, browser QA, delivery, memory and media; no file edits.
-        toolGroups: [core-coding, research-web, delivery, nadi-memory-tools, nadi-tool-helpers, media, nadi-subagent-tools, nadi-chat-tools]
-        tools: []
+        description: Code review with read/search, team workers, shell checks, browser QA, delivery, memory and media; no file edits.
+        toolGroups: [core-coding, research-web, delivery, nadi-memory-tools, nadi-tool-helpers, media, nadi-chat-tools]
+        tools: [team]
         excludeTools: [write, edit]
         mcp: []
         system: {mail: false, chatSearch: true, botSettings: false, sessionTools: false, desktop: false, sessionHistory: true, sessionHistoryPi: false}
     research:
         label: Research
-        description: Web browser, subagents, file read/search, delivery, memory, reminders and media; no shell or edits.
-        toolGroups: [code-read, research-web, delivery, nadi-memory-tools, nadi-tool-helpers, reminders, media, nadi-subagent-tools]
-        tools: []
+        description: Web browser, team workers, file read/search, delivery, memory, reminders and media; no shell or edits.
+        toolGroups: [code-read, research-web, delivery, nadi-memory-tools, nadi-tool-helpers, reminders, media]
+        tools: [team]
         excludeTools: []
         mcp: []
         system: {mail: false, chatSearch: true, botSettings: false, sessionTools: false, desktop: false, sessionHistory: true, sessionHistoryPi: false}
     assistant:
         label: Assistant
-        description: Everyday assistant with files, browser, subagents, delegation/mail, delivery, memory, routines, reminders, media and image generation.
-        toolGroups: [core-coding, research-web, delivery, nadi-memory-tools, nadi-tool-helpers, reminders, media, nadi-subagent-tools, nadi-chat-tools, nadi-scheduling-tools]
-        tools: [image]
+        description: Everyday assistant with files, browser, team workers, delegation/mail, delivery, memory, routines, reminders, media and image generation.
+        toolGroups: [core-coding, research-web, delivery, nadi-memory-tools, nadi-tool-helpers, reminders, media, nadi-chat-tools, nadi-scheduling-tools]
+        tools: [image, team]
         excludeTools: []
         mcp: []
         system: {mail: true, chatSearch: true, botSettings: false, sessionTools: false, desktop: false, sessionHistory: true, sessionHistoryPi: false}
@@ -175,10 +177,10 @@ export function parseTemplateOverrides(value: unknown): TemplateOverrides {
         );
     }
 
-    return {
+    const overrides: TemplateOverrides = {
         ...(value.tools === undefined
             ? {}
-            : { tools: value.tools === null ? null : parseToolsField(value.tools) }),
+            : { tools: value.tools === null ? null : parseToolNames(value.tools, "tools") }),
         ...(value.toolGroups === undefined ? {} : { toolGroups: parseGroupList(value.toolGroups) }),
         ...(value.excludeTools === undefined
             ? {}
@@ -188,6 +190,11 @@ export function parseTemplateOverrides(value: unknown): TemplateOverrides {
             ? {}
             : { capabilities: parseSystemField(value.capabilities) }),
     };
+
+    // Read from the agent file at every sync: retired picks settle with its exclusions each time.
+    upgradeTemplateOverrides(overrides);
+
+    return overrides;
 }
 
 export function inheritedSelection(
@@ -228,7 +235,12 @@ function overriddenLocalSelection(
     const { tools = fallback?.tools, toolGroups = fallback?.toolGroups ?? [] } = overrides;
 
     if (tools !== null) {
-        return { tools: tools ?? [], toolGroups, excludeTools };
+        // Saved overrides keep a retired group as written: only here are the picks it joins known.
+        const local = { tools: [...(tools ?? [])], toolGroups: [...toolGroups] };
+
+        upgradeRetiredSelection(local);
+
+        return { ...local, excludeTools };
     }
 
     if (toolGroups.length > 0 && !recipe.allTools) {
@@ -341,7 +353,7 @@ export function parseRecipe(value: unknown) {
             throw new HttpError(400, "List tools, or use null for default working tools.");
         }
 
-        return item === null ? null : parseToolsField(item);
+        return item === null ? null : parseToolNames(item, "tools");
     });
     const excludeTools = field("excludeTools", list(parseExcluded, []));
     const mcp = field("mcp", list(parseMcpEntries, []));
@@ -371,13 +383,18 @@ export function parseRecipe(value: unknown) {
         return { errors, notices };
     }
 
+    // Picks and exclusions settle together: an excluded retired tool's group grants no successor.
+    const picks = { tools: tools!, toolGroups: toolGroups!, excludeTools: excludeTools! };
+
+    upgradeRetiredSelection(picks);
+
     const recipe: TemplateRecipe = {
         ...(label ? { label } : {}),
         description: description!,
         ...(allTools ? { allTools } : {}),
-        toolGroups: toolGroups!,
-        tools: tools!,
-        excludeTools: excludeTools!,
+        toolGroups: picks.toolGroups,
+        tools: picks.tools,
+        excludeTools: picks.excludeTools,
         mcp: mcp!,
         system: system!,
         ...(skills !== undefined ? { skills } : {}),
@@ -386,6 +403,9 @@ export function parseRecipe(value: unknown) {
 
     return { recipe, errors, notices };
 }
+
+/** Exclusions as written: retired ones settle with the picks they sit beside. */
+const parseExcluded = (value: unknown) => parseToolNames(value, "excludeTools");
 
 function parseAllTools(value: unknown): true | undefined {
     if (value === undefined || value === false) {
@@ -397,10 +417,6 @@ function parseAllTools(value: unknown): true | undefined {
     }
 
     return true;
-}
-
-function parseExcluded(value: unknown) {
-    return parseToolsField(value, "excludeTools");
 }
 
 /** The whole file, strictly: a bad file lists no templates rather than part of them. */

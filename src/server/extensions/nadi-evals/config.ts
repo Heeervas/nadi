@@ -348,8 +348,8 @@ function freezeSubagentProfiles(host: NadiHost, config: TrialConfiguration) {
         return { frozen: {}, effective: {}, paths: [] as string[] };
     }
 
-    if (!host.hasExtension("pocket-subagents")) {
-        evalError("Enable Subagents before previewing this eval.");
+    if (!host.hasExtension("pocket-subagents") || !host.hasExtension("pocket-agent-teams")) {
+        evalError("Enable Subagents and Agent Teams before previewing this eval.");
     }
 
     const files = (config.subagents.profiles ?? []).map((name) => resolveProfile(host, name)!);

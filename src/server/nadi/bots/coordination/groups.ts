@@ -2331,22 +2331,23 @@ export class Groups {
         ) {
             const pending = group.pendingWakes ?? [];
 
-            if (pending.length < MAX_PENDING_WAKES) {
-                group.pendingWakes = [
-                    ...pending,
-                    {
-                        room: wake.origin.originRoom,
-                        botId: wake.botId,
-                        origin: wake.origin,
-                        requestId: wake.requestId,
-                        content: wake.content,
-                        kind: wake.kind,
-                        ...(wake.fallbackPost === undefined
-                            ? {}
-                            : { fallbackPost: wake.fallbackPost }),
-                    },
-                ];
+            // A full queue posts the short receipt now: callers mark the result told, so it is never dropped unseen.
+            if (pending.length >= MAX_PENDING_WAKES) {
+                return this.#postFallback(tx, group, wake);
             }
+
+            group.pendingWakes = [
+                ...pending,
+                {
+                    room: wake.origin.originRoom,
+                    botId: wake.botId,
+                    origin: wake.origin,
+                    requestId: wake.requestId,
+                    content: wake.content,
+                    kind: wake.kind,
+                    ...(wake.fallbackPost === undefined ? {} : { fallbackPost: wake.fallbackPost }),
+                },
+            ];
 
             return {};
         }
@@ -2363,29 +2364,7 @@ export class Groups {
         const reserved = this.#reserveFollowUp(group, wake.origin.messageId, wake.botId);
 
         if (!reserved.allowed) {
-            if (
-                wake.fallbackPost !== undefined &&
-                !group.settledFallbacks?.includes(wake.requestId)
-            ) {
-                const name = this.#bot(wake.botId)?.bot.name ?? "A bot";
-                const text = clip(wake.fallbackPost, this.#app.config.limit("groupReplyChars"));
-                const groupName = await this.postResult(tx, wake.origin, {
-                    from: wake.botId,
-                    name,
-                    text,
-                });
-
-                group.settledFallbacks = [...(group.settledFallbacks ?? []), wake.requestId].slice(
-                    -MAX_FOLLOWUP_KEYS,
-                );
-
-                return {
-                    changedGroupId: group.id,
-                    postedFallback: { groupId: group.id, groupName, name, text },
-                };
-            }
-
-            return {};
+            return this.#postFallback(tx, group, wake);
         }
 
         await admitWake(this.#app, tx, roomHandle, {
@@ -2405,6 +2384,26 @@ export class Groups {
         };
 
         return { changedGroupId: group.id };
+    }
+
+    /** Post a wake's short receipt in the bot's name instead of a follow-up turn, once per request. */
+    async #postFallback(tx: Tx, group: Group, wake: GroupWakeInput): Promise<GroupWakeOutcome> {
+        if (wake.fallbackPost === undefined || group.settledFallbacks?.includes(wake.requestId)) {
+            return {};
+        }
+
+        const name = this.#bot(wake.botId)?.bot.name ?? "A bot";
+        const text = clip(wake.fallbackPost, this.#app.config.limit("groupReplyChars"));
+        const groupName = await this.postResult(tx, wake.origin, { from: wake.botId, name, text });
+
+        group.settledFallbacks = [...(group.settledFallbacks ?? []), wake.requestId].slice(
+            -MAX_FOLLOWUP_KEYS,
+        );
+
+        return {
+            changedGroupId: group.id,
+            postedFallback: { groupId: group.id, groupName, name, text },
+        };
     }
 
     /** Whether the Group, room, join-aware audience, and originating message are still live and unchanged. */

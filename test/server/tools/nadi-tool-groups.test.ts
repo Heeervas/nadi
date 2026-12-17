@@ -26,10 +26,15 @@ import { startProfileSession } from "../../../src/server/nadi/bots/coordination/
 import {
     EXPLICIT_ONLY_TOOLS,
     groupId,
+    parseLocalTools,
     parseToolGroups,
+    parseToolsField,
     renameSavedGroups,
+    upgradeRetiredSelection,
+    upgradeTemplateOverrides,
 } from "../../../src/server/nadi/tools/tool-groups.ts";
 import {
+    inheritedSelection,
     parseTemplatesSource,
     seedStarterTemplates,
     STARTER_TEMPLATES_YAML,
@@ -688,7 +693,7 @@ test("enabled Samskara memory contributes to unified Memory and keeps its own sa
     assert.ok(!recommended.some(({ id }) => /^plugin:.*samskara/.test(id)));
 });
 
-test("built-in delivery, reminders, media groups and subagent-only group expose expected members", async (t) => {
+test("built-in delivery, reminders and media groups expose expected members; the retired quick-worker group is gone", async (t) => {
     const app = await openApp(scriptedModel(), join(root, "picker-new-built-ins"));
 
     t.after(() => app.close());
@@ -707,11 +712,106 @@ test("built-in delivery, reminders, media groups and subagent-only group expose 
         byId.get("media")?.tools.map(({ name }) => name),
         ["transcribe", "vision_analyze"],
     );
-    assert.deepEqual(
-        byId.get("nadi-subagent-tools")?.tools.map(({ name }) => name),
-        ["subagent"],
-    );
+    assert.equal(byId.get("nadi-subagent-tools"), undefined);
     assert.ok("team" in EXPLICIT_ONLY_TOOLS);
+});
+
+test("stored subagent grants and quick-worker group picks read as team, unless subagent was excluded", () => {
+    assert.deepEqual(parseToolsField(["read", "subagent", "team"]), ["read", "team"]);
+    assert.deepEqual(parseToolsField("subagent, bash", "codemodeTools"), ["team", "bash"]);
+    assert.deepEqual(parseToolsField(["subagent", "write"], "excludeTools"), ["write"]);
+    assert.deepEqual(
+        parseLocalTools({ toolGroups: ["core-coding", "noid-subagent-tools"], tools: ["image"] }),
+        { tools: ["image", "team"], toolGroups: ["core-coding"] },
+    );
+    assert.deepEqual(parseLocalTools({ toolGroups: ["nadi-subagent-tools"] }), {
+        tools: ["team"],
+        toolGroups: [],
+    });
+    assert.deepEqual(
+        parseLocalTools({ toolGroups: ["nadi-subagent-tools"], excludeTools: ["subagent"] }),
+        { toolGroups: [], excludeTools: [] },
+    );
+    // A custom group may have listed subagent (read as team): its exclusion keeps team out, unless picked by name.
+    assert.deepEqual(parseLocalTools({ toolGroups: ["helpers"], excludeTools: ["subagent"] }), {
+        toolGroups: ["helpers"],
+        excludeTools: ["team"],
+    });
+    assert.deepEqual(
+        parseLocalTools({ toolGroups: ["helpers"], tools: ["team"], excludeTools: ["subagent"] }),
+        { tools: ["team"], toolGroups: ["helpers"], excludeTools: [] },
+    );
+    const overrides = { tools: ["read"], excludeTools: ["subagent"] };
+    const both = { tools: ["subagent"], excludeTools: ["subagent"] };
+
+    assert.equal(upgradeTemplateOverrides(overrides), true);
+    assert.deepEqual(overrides.excludeTools, ["team"]);
+    assert.equal(upgradeTemplateOverrides(both), true);
+    assert.deepEqual(
+        both,
+        { tools: [], excludeTools: ["team"] },
+        "an excluded pick grants nothing",
+    );
+    assert.deepEqual(parseToolGroups({ helpers: { tools: ["subagent", "read"] } }).helpers, {
+        label: undefined,
+        description: undefined,
+        tools: ["team", "read"],
+    });
+
+    // A template override's groups inherit unset picks from its recipe: they upgrade only as they merge.
+    const recipe = parseTemplatesSource(
+        "templates:\n  dev:\n    description: Dev\n    toolGroups: [nadi-subagent-tools, core-coding]\n    tools: [image]\n    excludeTools: []\n    mcp: []\n    system: {mail: false, chatSearch: true, botSettings: false, sessionTools: false, desktop: false, sessionHistory: true, sessionHistoryPi: false}\n",
+    ).get("dev")!;
+
+    assert.deepEqual([recipe.toolGroups, recipe.tools], [["core-coding"], ["image", "team"]]);
+    const merged = inheritedSelection(recipe, () => [], {
+        toolGroups: ["nadi-subagent-tools", "reminders"],
+    }).selection;
+
+    assert.deepEqual([merged.toolGroups, merged.tools], [["reminders"], ["image", "team"]]);
+
+    const saved = { tools: null, toolGroups: [], excludeTools: ["subagent"] };
+
+    assert.equal(upgradeRetiredSelection(saved), true);
+    assert.deepEqual(saved, { tools: null, toolGroups: [], excludeTools: [] });
+});
+
+test("a custom group that listed subagent grants team, but not where subagent was excluded", async (t) => {
+    const app = await openApp(scriptedModel(), join(root, "retired-custom-group"));
+
+    t.after(() => app.close());
+    app.config.editToolGroup("helpers", {
+        definition: { tools: ["subagent", "read"] },
+        create: true,
+    });
+    // An owner definition adds to a built-in group too.
+    app.config.editToolGroup("delivery", { definition: { tools: ["subagent"] }, create: true });
+
+    const grants = async (name: string, fields: string) => {
+        const allows = await app.toolPolicies.allows(await bot(app, name, fields), context);
+
+        return { read: allows("read"), team: allows("team") };
+    };
+
+    assert.deepEqual(await grants("helpers-only", "toolGroups: [helpers]"), {
+        read: true,
+        team: true,
+    });
+    assert.deepEqual(
+        await grants("helpers-excluded", "toolGroups: [helpers]\nexcludeTools: [subagent]"),
+        { read: true, team: false },
+    );
+    assert.deepEqual(
+        await grants(
+            "helpers-picked",
+            "toolGroups: [helpers]\ntools: [team]\nexcludeTools: [subagent]",
+        ),
+        { read: true, team: true },
+    );
+    assert.deepEqual(
+        await grants("delivery-excluded", "toolGroups: [delivery]\nexcludeTools: [subagent]"),
+        { read: false, team: false },
+    );
 });
 
 test("picker presents Evals once and system capabilities only as permission choices", async (t) => {
@@ -895,10 +995,11 @@ test("profile picks, chat exposure, live recipients, and guarded file edits are 
     assert.equal(row("artifact").provenance, "explicit");
     assert.deepEqual(row("write"), { name: "write", state: "unavailable", provenance: "excluded" });
     assert.equal(row("schedule").state, "deferred");
+    // bot_delegate comes with bot mail; the list says whom it may start work with.
     assert.deepEqual(view.delegationReadiness, {
         delegates: ["builder"],
         mail: true,
-        botDelegate: "unavailable",
+        botDelegate: "direct",
     });
 
     await app.bots.syncAgentFiles();
@@ -1398,10 +1499,10 @@ test("starter templates parse cleanly, seed atomically without overwriting, and 
         [...parsed.keys()],
         ["full", "dev", "dev-review", "research", "assistant", "limited"],
     );
-    // Only the coding coordinator template grants `team`; the creation default and limited roles do not.
+    // Working templates grant `team` (quick helpers and linked sessions); the creation default and limited roles do not.
     assert.deepEqual(
         [...parsed].filter(([, recipe]) => recipe.tools?.includes("team")).map(([id]) => id),
-        ["dev"],
+        ["dev", "dev-review", "research", "assistant"],
     );
 
     const seedHome = mkdtempSync(join(root, "seed-home-"));
