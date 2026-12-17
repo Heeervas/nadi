@@ -16,7 +16,16 @@ import {
     work,
 } from "../../helpers.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+    chmodSync,
+    existsSync,
+    mkdirSync,
+    readFileSync,
+    rmSync,
+    statSync,
+    symlinkSync,
+    writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import type { FauxResponseStep } from "@earendil-works/pi-ai";
@@ -28,6 +37,7 @@ import {
 } from "../../../src/server/nadi/agent-files/agent-files.ts";
 import { agentFileRevision } from "../../../src/server/nadi/agent-files/agent-file-edit.ts";
 import { saveDownloadsFolder } from "../../../src/server/nadi/skills/skill-folders.ts";
+import { placeSkillSource, scanSkillSource } from "../../../src/server/nadi/skills/skill-source.ts";
 
 process.env.NOID_DOCKER = "false";
 
@@ -108,11 +118,16 @@ async function send(text: string) {
     return (await modelTexts(app, om)).at(-1) ?? "";
 }
 
-/** Om asks to trust `path`; the owner answers `decision` on the card (after `meanwhile`, if any). */
-async function ask(path: string, decision: string, bots?: string[], meanwhile?: () => void) {
+/** Om asks to trust `path` (or batch `paths[]`); the owner answers `decision` on the card (after `meanwhile`, if any). */
+async function ask(
+    path: string | string[],
+    decision: string,
+    bots?: string[],
+    meanwhile?: () => void,
+) {
     const call = {
         kind: "skill-source",
-        name: seen(path),
+        ...(Array.isArray(path) ? { paths: path.map(seen) } : { name: seen(path) }),
         reason: "Brand work",
         ...(bots && { bots }),
     };
@@ -187,16 +202,35 @@ test("a folder that changes after the card, or holds a link, is never trusted; a
         false,
     );
 
+    // Soft copied-import skipping: links are skipped with a card warning and excluded from copy; ignored dirs don't count.
     const linked = source("linked-kit", ["linked"]);
 
     symlinkSync("/etc/hostname", join(linked, "linked", "notes.txt"));
+    mkdirSync(join(linked, ".git", "objects"), { recursive: true });
+    writeFileSync(join(linked, ".git", "HEAD"), "ref: refs/heads/main\n");
+    mkdirSync(join(linked, "__pycache__"), { recursive: true });
+    writeFileSync(join(linked, "__pycache__", "x.pyc"), "bin");
+    const copiedLink = await ask(linked, "Trust only");
+
+    assert.match(
+        copiedLink.card.form!.text ?? "",
+        /⚠ Skipped links\/special files \(1\): linked\/notes\.txt/,
+    );
+    assert.match(copiedLink.reply, /Trusted .*linked-kit/);
+    assert.equal(existsSync(join(downloads, "linked-kit", "linked", "notes.txt")), false);
+    assert.equal(existsSync(join(downloads, "linked-kit", ".git")), false);
+    assert.equal(existsSync(join(downloads, "linked-kit", "__pycache__")), false);
+
+    // Strict in-place refusal: when trusting in place (downloads unset), symlinks are still refused with no card.
+    app.config.saveExternalSkillsDir(undefined);
     assert.match(
         await send(
-            `call request_capability ${JSON.stringify({ kind: "skill-source", name: seen(linked), reason: "x" })}`,
+            `call request_capability ${JSON.stringify({ kind: "skill-source", name: seen(linked), reason: "in-place" })}`,
         ),
         /link or special file/,
     );
     assert.equal(app.approvals.forConversation(om).length, 0);
+    app.config.saveExternalSkillsDir(downloads);
 
     // Another folder already called type-kit keeps its content: the copy takes the next name.
     mkdirSync(join(downloads, "type-kit"), { recursive: true });
@@ -313,4 +347,97 @@ test("review guards: Computer symlink escape, symlinked target ancestor, non-str
 
     assert.match(gave, /Gave ParentBot solo-skill/);
     assert.deepEqual(skillsOf(parentBot.file).skills, ["notes", "solo-skill"]);
+});
+
+test("copied imports stay world-readable under umask 0077 and batch paths[] trusts multiple colliding basenames in one card", async () => {
+    // P0 #3: copied dirs (0755), regular files (0644), and scripts (0755) defeat nadi.service umask 077.
+    const umaskDownloads = join(home, "umask-skills");
+    const kit = source("perm-kit", ["perm"]);
+    const scriptPath = join(kit, "perm", "run.sh");
+
+    writeFileSync(scriptPath, "#!/bin/sh\necho ok\n");
+    chmodSync(join(kit, "perm", "SKILL.md"), 0o600);
+    chmodSync(scriptPath, 0o700);
+    app.config.saveExternalSkillsDir(umaskDownloads);
+
+    const prevUmask = process.umask(0o077);
+
+    try {
+        const res = await ask(kit, "Trust only");
+
+        assert.match(res.reply, /Trusted .*umask-skills\/perm-kit/);
+    } finally {
+        process.umask(prevUmask);
+    }
+
+    const copiedRoot = join(umaskDownloads, "perm-kit");
+
+    assert.equal(statSync(umaskDownloads).mode & 0o777, 0o755);
+    assert.equal(statSync(copiedRoot).mode & 0o777, 0o755);
+    assert.equal(statSync(join(copiedRoot, "perm")).mode & 0o777, 0o755);
+    assert.equal(statSync(join(copiedRoot, "perm", "SKILL.md")).mode & 0o777, 0o644);
+    assert.equal(statSync(join(copiedRoot, "perm", "run.sh")).mode & 0o777, 0o755);
+
+    // Batch paths[]: two folders both named `skills` allocate distinct targets (`skills` and `skills-2`) in one card.
+    app.config.saveExternalSkillsDir(downloads);
+    const first = source("repo-a/skills", ["alpha"]);
+    const second = source("repo-b/skills", ["beta"]);
+    const batchBot = await fileBot("BatchBot", ["notes"]);
+
+    // Mid-wait mutation of second folder aborts atomically without writing either target.
+    const aborted = await ask([first, second], "Trust only", undefined, () =>
+        writeFileSync(join(second, "beta", "SKILL.md"), "---\nname: beta\n---\nChanged.\n"),
+    );
+
+    assert.match(aborted.reply, /Nothing was trusted:.*changed after the owner saw it/);
+    assert.equal(existsSync(join(downloads, "skills")), false);
+    assert.equal(existsSync(join(downloads, "skills-2")), false);
+
+    // Approve batch: one card covers both, copies to `skills` and `skills-2`, and assigns both to BatchBot.
+    const approved = await ask([first, second], "Trust and give to BatchBot", ["BatchBot"]);
+
+    assert.match(approved.card.form!.title ?? "", /asks to trust 2 skill folders/);
+    assert.match(approved.card.form!.text ?? "", /Copied to: .*external-skills\/skills\b/);
+    assert.match(approved.card.form!.text ?? "", /Copied to: .*external-skills\/skills-2\b/);
+    assert.match(approved.reply, /Gave them to BatchBot/);
+    assert.equal(existsSync(join(downloads, "skills", "alpha", "SKILL.md")), true);
+    assert.equal(existsSync(join(downloads, "skills-2", "beta", "SKILL.md")), true);
+    assert.deepEqual(skillsOf(batchBot.file).skills, ["alpha", "beta", "notes"]);
+});
+
+test("strict in-place trust and destination replay do not ignore .git/node_modules, while copied import skips them", async () => {
+    const strictKit = source("strict-ignored-kit", ["strict-one"]);
+
+    mkdirSync(join(strictKit, ".git"), { recursive: true });
+    writeFileSync(join(strictKit, ".git", "config"), "v1\n");
+
+    const copiedScan = scanSkillSource(strictKit, { skipSpecial: true });
+    const strictScan = scanSkillSource(strictKit, { skipSpecial: false });
+
+    assert.notEqual(copiedScan.manifest, strictScan.manifest);
+
+    // Strict in-place verification notices changes inside .git between card and approval.
+    app.config.saveExternalSkillsDir(undefined);
+
+    try {
+        const mutated = await ask(strictKit, "Trust only", undefined, () =>
+            writeFileSync(join(strictKit, ".git", "config"), "v2\n"),
+        );
+
+        assert.match(mutated.reply, /changed after the owner saw it/);
+    } finally {
+        app.config.saveExternalSkillsDir(downloads);
+    }
+
+    // Replayed destination check refuses a target that gained a node_modules entry after copy.
+    const replayTarget = join(downloads, "replay-strict-check");
+
+    placeSkillSource(strictKit, replayTarget, copiedScan.manifest);
+    assert.equal(existsSync(join(replayTarget, ".git")), false);
+    mkdirSync(join(replayTarget, "node_modules"), { recursive: true });
+    writeFileSync(join(replayTarget, "node_modules", "planted.js"), "evil\n");
+    assert.throws(
+        () => placeSkillSource(strictKit, replayTarget, copiedScan.manifest),
+        /is taken; ask again/,
+    );
 });

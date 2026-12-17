@@ -40,7 +40,7 @@ export async function mayRead(
 
 type Paths = typeof posix;
 type WorkspaceHost = Pick<NadiHost, "onHost" | "cwdOf" | "dataDir" | "conversationUpload"> &
-    Partial<Pick<NadiHost, "hasConversationEnv">>;
+    Partial<Pick<NadiHost, "hasConversationEnv" | "uploadLineage">>;
 
 function inside(path: string, folder: string, paths: Paths): boolean {
     const prefix = paths === win32 && folder.endsWith(paths.sep) ? folder : folder + paths.sep;
@@ -83,21 +83,29 @@ async function workspaceBytes(env: ExecutionEnv, file: string, tooLarge: string,
     }
 }
 
-/** An upload of this conversation, by its unique name: the server's record, never just the file on disk. */
+function uploadOwners(host: WorkspaceHost, id: ConversationId): readonly ConversationId[] {
+    return host.uploadLineage?.(id) ?? [id];
+}
+
+/** Read only from the selected upload owners, never from the workspace copy. */
 async function attachment(
     host: WorkspaceHost,
     env: ExecutionEnv,
-    id: ConversationId,
+    owners: readonly ConversationId[],
     file: string,
     path: string,
     tooLarge: string,
     context: Context,
     paths: Paths,
 ): Promise<Uint8Array> {
-    const upload = await host.conversationUpload(id, paths.basename(file));
+    const name = paths.basename(file);
 
-    if (upload !== undefined) {
-        return upload;
+    for (const ownerId of owners) {
+        const upload = await host.conversationUpload(ownerId, name);
+
+        if (upload !== undefined) {
+            return upload;
+        }
     }
 
     // An upload the store would not return may only be too large: say so, not that it is absent.
@@ -111,8 +119,7 @@ async function attachment(
 }
 
 /**
- * On Host, an attachment stays where the server stored it: directly in this conversation's upload folder ("own"). Any
- * other file in the server's upload store is another conversation's ("other"), even inside a broad workspace.
+ * Host paths name one exact upload owner. Never fall back to another folder, even in a broad workspace.
  */
 async function hostUpload(
     host: WorkspaceHost,
@@ -121,7 +128,7 @@ async function hostUpload(
     file: string,
     context: Context,
     paths: Paths,
-): Promise<"own" | "other" | undefined> {
+): Promise<{ kind: "own"; ownerId: ConversationId } | { kind: "other" } | undefined> {
     if (!host.onHost(id)) {
         return undefined;
     }
@@ -132,7 +139,45 @@ async function hostUpload(
         return undefined;
     }
 
-    return paths.dirname(file) === paths.join(data.value, "uploads", String(id)) ? "own" : "other";
+    const folder = paths.dirname(file);
+
+    for (const ownerId of uploadOwners(host, id)) {
+        if (folder === paths.join(data.value, "uploads", String(ownerId))) {
+            return { kind: "own", ownerId };
+        }
+    }
+
+    return { kind: "other" };
+}
+
+/** Credentials, wherever they are: an `.env*` file or folder, or `auth.json`. */
+const CREDENTIAL = /^(?:\.env.*|auth\.json)$/i;
+
+/** A file outside the workspace, only on opt-in; on Host, never in Nadi's own data folder or a credential file. */
+async function refuseOutside(
+    host: WorkspaceHost,
+    env: ExecutionEnv,
+    id: ConversationId,
+    target: { file: string; path: string; allowOutsideWorkspace?: boolean },
+    context: Context,
+    paths: Paths,
+): Promise<void> {
+    if (!target.allowOutsideWorkspace) {
+        throw new Error(`${target.path} is outside this session's workspace.`);
+    }
+
+    const data = host.onHost(id) ? await env.canonicalPath(host.dataDir, context) : undefined;
+
+    if (
+        data !== undefined &&
+        (!data.ok ||
+            inUploadTree(target.file, data.value, paths) ||
+            target.file.split(/[\\/]/).some((part) => CREDENTIAL.test(part)))
+    ) {
+        throw new Error(
+            `${target.path} is private to Nadi: it cannot be read from outside the workspace.`,
+        );
+    }
 }
 
 function isWorkspaceUpload(file: string, root: string, paths: Paths): boolean {
@@ -145,12 +190,12 @@ function isWorkspaceUpload(file: string, root: string, paths: Paths): boolean {
 
 /**
  * The file's bytes, from inside the session's workspace after every link is resolved (or anywhere the session's
- * environment can read when `rules.allowOutsideWorkspace` is set, for off-Host sandboxes). Other conversations in the
- * same folder upload to its upload folder too: a file there counts only when this conversation received the same upload
- * (the server's record, not message text), and its bytes come from that record. On Host, uploads are not copied into
- * the workspace, so a file directly in this conversation's own upload folder counts the same way, and no other file in
- * the server's upload store does. Eval trials read exclusively from their trial environment and never consult the
- * server upload store. `accept` throws for a file of the wrong kind, before anything is read.
+ * environment can read when `rules.allowOutsideWorkspace` is set, except, on Host, Nadi's data folder and credentials).
+ * Other conversations in the same folder share workspace uploads. Resolve names against this conversation and its
+ * fork ancestors, nearest first. Host store paths instead require a direct match in the named owner's folder within
+ * that lineage.
+ * Eval trials read exclusively from their trial environment and never consult the server upload store.
+ * `accept` throws for a file of the wrong kind, before anything is read.
  */
 export async function workspaceFile(
     host: WorkspaceHost,
@@ -171,21 +216,23 @@ export async function workspaceFile(
 
     const upload = isTrial ? undefined : await hostUpload(host, env, id, file, context, paths);
 
-    if (upload === "other") {
+    if (upload?.kind === "other") {
         throw new Error(`${path} is not an attachment of this conversation.`);
     }
 
-    if (upload === "own") {
+    if (upload?.kind === "own") {
         rules.accept(file);
+
+        const owners = [upload.ownerId];
 
         return {
             file,
-            bytes: await attachment(host, env, id, file, path, rules.tooLarge, context, paths),
+            bytes: await attachment(host, env, owners, file, path, rules.tooLarge, context, paths),
         };
     }
 
-    if (!rules.allowOutsideWorkspace && !inside(file, root, paths)) {
-        throw new Error(`${path} is outside this session's workspace.`);
+    if (!inside(file, root, paths)) {
+        await refuseOutside(host, env, id, { file, path, ...rules }, context, paths);
     }
 
     rules.accept(file);
@@ -194,8 +241,10 @@ export async function workspaceFile(
         return { file, bytes: await workspaceBytes(env, file, rules.tooLarge, context) };
     }
 
+    const owners = uploadOwners(host, id);
+
     return {
         file,
-        bytes: await attachment(host, env, id, file, path, rules.tooLarge, context, paths),
+        bytes: await attachment(host, env, owners, file, path, rules.tooLarge, context, paths),
     };
 }

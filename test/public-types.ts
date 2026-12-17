@@ -97,16 +97,19 @@ type Internal =
     | "hasExtension"
     | "mcpEval"
     | "inspectToolSearch"
+    | "inspectTurnTools"
     | "whenReady"
     | "requestFor"
     | "authorizeFeedbackTurn"
     | "externalHistory"
     | "recentConversationEntries"
     | "canReadVisionOnHost"
+    | "isPrivateOwnerAutomationTurn"
     | "analyzeImage"
     | "makeImage"
     | "classify"
     | "conversationUpload"
+    | "uploadLineage"
     | "transcription"
     | "samskara"
     | "isLinkedSession"
@@ -119,7 +122,12 @@ type Internal =
     | "secrets"
     | "sessionCleanup"
     | "computerApps"
-    | "essentialsSummary";
+    | "essentialsSummary"
+    | "selfSubagent"
+    | "bindSelfWorker"
+    | "team"
+    | "registerQuickEngine"
+    | "escalationRoute";
 
 type PublicHost = Pick<NadiHost, keyof Host>;
 

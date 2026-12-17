@@ -7,6 +7,7 @@ import {
     advanceOnboarding,
     closeOnboardingDone,
     connectHistory,
+    connectSkillFolders,
     finishOnboardingLater,
     initOnboarding,
     isUnrestrictedOwner,
@@ -317,33 +318,59 @@ function useFunctionModels(selection, models, server) {
     };
 }
 
-function usePriorChats(active) {
+function useDetected(active, endpoint) {
     const [data, setData] = useState(null);
     const [choices, setChoices] = useState({});
-    const [connected, setConnected] = useState(false);
 
     useEffect(() => {
-        if (active) {
-            const controller = new AbortController();
+        if (!active) {
+            setData(null);
 
-            api("external-history/detect", undefined, { signal: controller.signal })
-                .then(setData)
-                .catch(() => {}); // Older servers have no discovery endpoint.
-
-            return () => controller.abort();
+            return;
         }
 
-        setData(null);
-    }, [active]);
+        const controller = new AbortController();
+
+        api(endpoint, undefined, { signal: controller.signal })
+            .then(setData)
+            .catch(() => {}); // Older servers have no discovery endpoint.
+
+        return () => controller.abort();
+    }, [active, endpoint]);
 
     const candidates = (data?.candidates ?? []).map((c) => ({
         ...c,
         checked: choices[c.path] ?? false,
     }));
-    const toggle = (path, checked) => setChoices({ ...choices, [path]: checked });
-    const save = async () => setConnected((await connectHistory(candidates)) || connected);
 
-    return { data, candidates, toggle, save, connected };
+    return {
+        data,
+        candidates,
+        toggle: (path, checked) => setChoices({ ...choices, [path]: checked }),
+    };
+}
+
+function usePriorChats(active) {
+    const detected = useDetected(active, "external-history/detect");
+    const [connected, setConnected] = useState(false);
+
+    return {
+        ...detected,
+        save: async () => setConnected((await connectHistory(detected.candidates)) || connected),
+        connected,
+    };
+}
+
+function togglePack(prev, id) {
+    const next = new Set(prev);
+
+    if (next.has(id)) {
+        next.delete(id);
+    } else {
+        next.add(id);
+    }
+
+    return next;
 }
 
 function OnboardingWizard() {
@@ -403,6 +430,7 @@ function OnboardingWizard() {
     const [packsTouched, setPacksTouched] = useState(false);
     const [skippedPacks, setSkippedPacks] = useState(false);
     const [packReceipt, setPackReceipt] = useState(null);
+    const detectedSkills = useDetected(currentStepId === "om", "skill-folders/detect");
 
     // Focus the dialog on mount.
     useEffect(() => {
@@ -837,6 +865,7 @@ function OnboardingWizard() {
                     setupOm: true,
                 });
 
+                await connectSkillFolders(detectedSkills.candidates).catch(() => {});
                 setPackReceipt(receipt);
                 setPacksTouched(true);
                 setSelectedPacks(new Set());
@@ -1028,17 +1057,7 @@ function OnboardingWizard() {
                     selectedPacks=${selectedPacks}
                     onTogglePack=${(id) => {
                         setPacksTouched(true);
-                        setSelectedPacks((prev) => {
-                            const next = new Set(prev);
-
-                            if (next.has(id)) {
-                                next.delete(id);
-                            } else {
-                                next.add(id);
-                            }
-
-                            return next;
-                        });
+                        setSelectedPacks((prev) => togglePack(prev, id));
                         setSkippedPacks(false);
                     }}
                     skippedPacks=${skippedPacks}
@@ -1058,6 +1077,7 @@ function OnboardingWizard() {
                     onStartCamofox=${startCamofoxInline}
                     onEnableCamofox=${enableCamofoxInline}
                     packReceipt=${packReceipt}
+                    detectedSkills=${detectedSkills}
                 />`;
 
             case "phone":

@@ -1,4 +1,5 @@
 // Changes: Pi's edits from its tool calls, and a repository's uncommitted changes with their diffs.
+import { HOST_GIT } from "../../../src/server/work/code/git.ts";
 import {
     type App,
     cleanUp,
@@ -227,8 +228,13 @@ test("someone invited to one session sees the changes in its folder, not the res
     const id = await newSession(app, join(shared, "public"));
     const guest = app.config.addUser("Scoped", "guest", [String(id)]).user;
 
+    const [full, scoped] = await Promise.all([
+        app.workspace.changes(id, owner(app)),
+        app.workspace.changes(id, guest),
+    ]);
+
     assert.deepEqual(
-        (await app.workspace.changes(id, guest)).files.map((file) => file.path),
+        scoped.files.map((file) => file.path),
         ["public/page.txt"],
     );
     assert.match(await app.workspace.changeDiff(id, guest, "public/page.txt"), /^\+hello again$/m);
@@ -237,7 +243,7 @@ test("someone invited to one session sees the changes in its folder, not the res
         message: /no uncommitted changes/,
     });
     assert.deepEqual(
-        (await app.workspace.changes(id, owner(app))).files.map((file) => file.path),
+        full.files.map((file) => file.path),
         ["public/page.txt", "private/secret.txt"],
         "the owner sees them all",
     );
@@ -258,7 +264,7 @@ test("a renamed file's diff is what changed in it, under both its names", async 
     assert.doesNotMatch(diff, /^\+one$/m, "not the whole file as new");
 });
 
-test("each look finds Pi's edits since the last one, in a fork too", async () => {
+test("each look finds Pi's edits since the last one, in a fork too", async (t) => {
     const folder = repository("looks", { "keep.txt": "a\nb\n" });
     const id = await newSession(app, folder);
 
@@ -272,7 +278,13 @@ test("each look finds Pi's edits since the last one, in a fork too", async () =>
     };
 
     await say(app, id, "edit it");
-    assert.deepEqual(await byPi(id), ["keep.txt"]);
+    const other = await newSession(app, folder);
+    const git = t.mock.method(HOST_GIT, "git");
+
+    assert.deepEqual(await Promise.all([byPi(id), byPi(other)]), [["keep.txt"], []]);
+    const scans = git.mock.calls.filter(({ arguments: [, args] }) => args[0] === "status");
+
+    assert.equal(scans.length, 1, "same folder shares git, not edits");
     await say(app, id, "write notes");
     assert.deepEqual(await byPi(id), ["keep.txt", "notes/todo.md"]);
 

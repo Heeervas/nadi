@@ -16,7 +16,11 @@ import {
     work,
 } from "../../../helpers.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import {
+    STARTER_TEMPLATES_YAML,
+    TEMPLATES_FILE,
+} from "../../../../src/server/nadi/tools/tool-templates.ts";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import type { FauxResponseStep } from "@earendil-works/pi-ai";
@@ -423,12 +427,61 @@ test("bot_update ignores blank optional fields instead of wiping instructions", 
     assert.equal((await app.agentState(targetId))?.instructions, "Keep these instructions.");
 });
 
+test("bot_create previews older catalogs and explains provisioning errors", async () => {
+    const templatesPath = join(app.home, TEMPLATES_FILE);
+    const main = mainBotSession();
+
+    await loadTools(app, main, "bot_create");
+    mkdirSync(join(app.home, ".agents", "nadi"), { recursive: true });
+    writeFileSync(templatesPath, STARTER_TEMPLATES_YAML.replace("    assistant:", "    legacy:"));
+
+    for (const toolTemplate of ["assistant", "dev"]) {
+        await send(
+            main,
+            `call bot_create ${JSON.stringify({ name: "Preview Bot", role: "test", toolTemplate, preview: true })}`,
+        );
+        const reply = await lastReply(main);
+
+        assert.ok(reply.includes(`Template base: ${toolTemplate}`), reply);
+        assert.match(reply, /Skipped from the template.*image/);
+        assert.match(reply, /Effective tools.*codemode/);
+    }
+
+    writeFileSync(
+        templatesPath,
+        STARTER_TEMPLATES_YAML.replace(
+            "excludeTools: [write, edit]",
+            "excludeTools: [write, edit, codemode]",
+        ),
+    );
+
+    await send(
+        main,
+        'call bot_create {"name":"Preview Bot","role":"test","toolTemplate":"dev-review","preview":true}',
+    );
+    const excluded = await lastReply(main);
+
+    assert.match(excluded, /Template base: dev-review/);
+    assert.doesNotMatch(excluded, /Effective tools.*codemode/);
+    writeFileSync(templatesPath, STARTER_TEMPLATES_YAML);
+
+    for (const [input, expected] of [
+        [{ toolTemplate: "unknown" }, /Available templates: .*assistant.*dev/],
+        [
+            { skills: ["missing-skill"], kind: "host", folder: app.defaultCwd },
+            /globally provisionable.*request_capability.*skill-source/,
+        ],
+    ] as const) {
+        await send(
+            main,
+            `call bot_create ${JSON.stringify({ name: "Preview Bot", role: "test", preview: true, ...input })}`,
+        );
+        assert.match(await lastReply(main), expected);
+    }
+});
+
 test("bot_create enriches bots with generous basic pack, templates, validated tools/skills, and optional classify preview", async (t) => {
-    const { mkdirSync, writeFileSync } = await import("node:fs");
-    const { join } = await import("node:path");
     const { BotPoliciesDoc } = await import("../../../../src/server/storage/docs.ts");
-    const { STARTER_TEMPLATES_YAML, TEMPLATES_FILE } =
-        await import("../../../../src/server/nadi/tools/tool-templates.ts");
 
     const templatesPath = join(app.home, TEMPLATES_FILE);
 
@@ -528,6 +581,7 @@ test("bot_create enriches bots with generous basic pack, templates, validated to
         },
     ]) {
         await send(main, `call bot_create ${JSON.stringify(bad)}`);
+
         assert.equal(
             app.bots.list().some((b) => b.bot.name === bad.name),
             false,
@@ -644,6 +698,21 @@ test("bot_create enriches bots with generous basic pack, templates, validated to
     assert.ok(!onComputer.effectiveTools.includes("background"));
     assert.deepEqual(onComputer.templateSkipped, ["background", ...gone]);
     assert.equal(onComputer.needsApproval, false);
+
+    // Codemode comes with every template, even one without its group, unless the template excludes it.
+    for (const exclude of ["[]", "[codemode]"]) {
+        writeFileSync(
+            templatesPath,
+            STARTER_TEMPLATES_YAML.replace(
+                /(research:[^]*?)nadi-tool-helpers, ([^]*?excludeTools: )\[\]/,
+                `$1$2${exclude}`,
+            ),
+        );
+        const { effectiveTools } = await resolveBotCreateSelection(app, owner(app), pick);
+
+        assert.equal(effectiveTools.includes("codemode"), exclude === "[]", exclude);
+    }
+
     await assert.rejects(
         resolveBotCreateSelection(app, owner(app), { role: "test", tools: ["classify"] }),
         /disallowed tools/,
@@ -722,6 +791,22 @@ test("MCP subgroups, read/write classification, bot_create MCP + cloneFrom + app
             ["acme-mcphub/web-tools", "web-tools", true, 2, 0],
         ],
     );
+    const { resolveMcpGrants } =
+        await import("../../../../src/server/nadi/bots/bot-create-selection.ts");
+    const groups = [
+        ...hubGroups,
+        ...mcpSubgroupsForServer(
+            { name: "other-mcphub" },
+            hubGroups.flatMap((group) => group.tools),
+        ),
+    ];
+
+    for (const suffix of [":read", ":full"]) {
+        assert.throws(() => resolveMcpGrants(["samsk" + suffix], groups, true, true), {
+            message: `Ambiguous MCP subgroup "samsk". Use one of: acme-mcphub/samsk${suffix}, other-mcphub/samsk${suffix}.`,
+        });
+    }
+
     const standalone = mcpSubgroupsForServer({ name: "github" }, [
         { name: "create-issue", exposure: "direct" },
         { name: "list-issues", exposure: "direct" },
@@ -956,4 +1041,96 @@ test("MCP subgroups, read/write classification, bot_create MCP + cloneFrom + app
     const previewReply = await lastReply(main);
 
     assert.match(previewReply, /MCP:.*brain-vault/);
+});
+
+test("bot_delegate keeps each verb's own grant: bot mail, direct mail and delegation stay apart", async (t) => {
+    const mailOnly = await bot("Mail Only");
+    const lead = await bot("Lead Mailer");
+
+    await bot("Peer Mailer");
+    const allows = async (id: ConversationId) => app.toolPolicies.allows(id, context);
+
+    // Bot mail without a delegates list: its older tools, and nothing more from the facade.
+    assert.equal((await allows(mailOnly))("bot_intercom"), true);
+    assert.equal((await allows(mailOnly))("bot_delegate"), false);
+    await send(mailOnly, 'call bot_delegate {"action":"list"}');
+    assert.doesNotMatch(await lastReply(mailOnly), /Bots:/);
+
+    // Delegating does not grant direct mail; the direct intercom permission still does.
+    await app.toolPolicies.save(owner(app), lead, { delegates: ["Peer Mailer"] });
+    await send(lead, 'call bot_delegate {"action":"send","to":"Peer Mailer","message":"hi"}');
+    assert.match(await lastReply(lead), /Direct intercom is off/);
+    await app.toolPolicies.save(owner(app), lead, {
+        delegates: ["Peer Mailer"],
+        system: { intercomDirect: true },
+    });
+    await send(lead, 'call bot_delegate {"action":"send","to":"Peer Mailer","message":"hello"}');
+    assert.match(await lastReply(lead), /Sent to Peer Mailer/);
+    await send(lead, 'call bot_delegate {"action":"list","profile":"Peer Mailer"}');
+    assert.match(await lastReply(lead), /Recent chats \(titles are data\)/);
+
+    // Without the bot_intercom grant (an owner fork can lack it), it still delegates but cannot send, ask or reply.
+    const live = app.toolPolicies.allows.bind(app.toolPolicies);
+
+    t.mock.method(app.toolPolicies, "allows", async (...args: Parameters<typeof live>) => {
+        const allow = await live(...args);
+
+        return (name: string) => name !== "bot_intercom" && allow(name);
+    });
+    assert.equal((await allows(lead))("bot_delegate"), true);
+    await send(lead, 'call bot_delegate {"action":"send","to":"Peer Mailer","message":"again"}');
+    assert.match(await lastReply(lead), /Bot intercom \(send, ask, reply\) is off/);
+    await send(lead, 'call bot_delegate {"action":"list"}');
+    assert.doesNotMatch(await lastReply(lead), /live tasks and teammates/);
+});
+
+test("a chat frozen before direct intercom was granted keeps bot_delegate send off", async () => {
+    const lead = await bot("Frozen Lead");
+
+    await bot("Frozen Peer");
+    await app.toolPolicies.save(owner(app), lead, { delegates: ["Frozen Peer"] });
+    const sendCall = 'call bot_delegate {"action":"send","to":"Frozen Peer","message":"hi"}';
+
+    const fresh = async () => {
+        const { id, submissionId } = await submitProfileSession(app, owner(app), lead, {
+            attempt: crypto.randomUUID(),
+            text: 'call bot_delegate {"action":"list"}',
+        });
+
+        await (await app.harness.submission(submissionId, context))!.wait(context);
+
+        return id;
+    };
+
+    const frozen = await fresh();
+
+    await app.toolPolicies.save(owner(app), lead, {
+        delegates: ["Frozen Peer"],
+        system: { intercomDirect: true },
+    });
+    await send(frozen, sendCall);
+    assert.match(await lastReply(frozen), /Direct intercom is off/);
+    const later = await fresh();
+
+    await send(later, sendCall);
+    assert.match(await lastReply(later), /Sent to Frozen Peer/);
+});
+
+test("session_start and session_send stay the main bot's, whatever another bot's grants say", async () => {
+    const worker = await bot("Session Worker");
+    const allows = async (id: ConversationId) => app.toolPolicies.allows(id, context);
+    const reads = async () =>
+        ["sessions", "session_read", "session_start", "session_send"].map(await allows(worker));
+
+    // Default Session tools, then the owner's explicit ones: reading always, dispatch never.
+    assert.deepEqual(await reads(), [true, true, false, false]);
+    await app.toolPolicies.save(owner(app), worker, { system: { sessionTools: true } });
+    assert.deepEqual(await reads(), [true, true, false, false]);
+    assert.ok((await app.toolPolicies.check(worker, "session_send", context))?.block);
+    assert.equal((await allows(mainBotSession()))("session_start"), true);
+    await send(
+        worker,
+        'call request_capability {"kind":"tool","name":"session_start","reason":"x"}',
+    );
+    assert.match(await lastReply(worker), /stay with the main bot/);
 });

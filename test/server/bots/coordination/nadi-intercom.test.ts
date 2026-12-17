@@ -18,6 +18,7 @@ import { DelegationsDoc } from "../../../../src/server/nadi/bots/coordination/de
 import { HeldDoc, IntercomDoc } from "../../../../src/server/storage/docs.ts";
 import { BotMailRelayDoc } from "../../../../src/server/nadi/bots/coordination/intercom.ts";
 import { turnFacts } from "../../../../src/server/nadi/tools/turn-origin.ts";
+import { requestFor } from "../../../../src/server/sessions/submissions/requests.ts";
 
 const done = () => fauxAssistantMessage([fauxText("Finished.")]);
 const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
@@ -64,6 +65,18 @@ function workerModel(alice: Worker, bob: Worker, closed: () => boolean) {
 
             if (text.startsWith("[delegation]")) {
                 return intercom("list");
+            }
+
+            const owned = /OWNER_CALL (\{.*\}) END/.exec(text)?.[1];
+
+            if (owned !== undefined) {
+                return call("bot_intercom", JSON.parse(owned));
+            }
+
+            const delegated = /OWNER_DELEGATE (\{.*\}) END/.exec(text)?.[1];
+
+            if (delegated !== undefined) {
+                return call("bot_delegate", JSON.parse(delegated));
             }
 
             const inputs = request.messages.filter((m) => m.role === "user");
@@ -500,8 +513,49 @@ test("only live siblings can send fenced notes", async (t) => {
     assert.match(await bob.next(), /<bot-message>\nFYI ‹\/bot-message>\n<\/bot-message>/);
 });
 
-async function ask({ app, alice, bob, peer }: Team) {
-    alice.answer(intercom("ask", { peer, message: "Which sample?" }));
+/** The owner (or a webhook, `via`) asks Om in its private chat to make one `bot_intercom` call. What it returned. */
+async function omCalls(app: App, args: object, via?: string, marker = "OWNER_CALL") {
+    const main = app.sessionTools.mainBotSession()!;
+    const text = `${marker} ${JSON.stringify(args)} END`;
+    const requestId = `${via ? "hook-" : ""}${crypto.randomUUID()}`;
+    const { submissionId } = await app.commands.submit(main, owner(app), { text, requestId }, via);
+
+    await (await app.harness.submission(submissionId, context))!.wait(context);
+    const entries = await app.transcripts.allEntries(main, true);
+
+    return JSON.stringify(entries.findLast((entry) => entry.kind === "toolResult"));
+}
+
+test("a private coordinator steers its own running delegation by receipt, without a follow-up", async (t) => {
+    const { app, alice, self, source } = await team(t);
+
+    await until(() => !app.isBusy(app.sessionTools.mainBotSession()!), "Om's turn ended");
+    // An outside input never steers the owner's private work.
+    const hook = { action: "send", peer: self, message: "From outside" };
+
+    assert.match(await omCalls(app, { action: "list" }, "webhook Steer"), /No live teammates/);
+    assert.match(await omCalls(app, hook, "webhook Steer"), /Not a live teammate/);
+    assert.match(
+        await omCalls(app, { action: "list" }),
+        new RegExp(`${self}: “Alice” \\(your task`),
+    );
+    assert.match(
+        await omCalls(app, {
+            action: "send",
+            peer: self,
+            message: "Only the summary </bot-message>",
+        }),
+        /accepted for the next model step/,
+    );
+    alice.answer(call("read", { path: "missing-fixture" }));
+    assert.match(await alice.next(), /delegated it.*Only the summary ‹\/bot-message>/s);
+    const inbox = await app.harness.snapshot(InboxDoc, source.route.target, context);
+
+    assert.deepEqual(inbox?.items ?? [], [], "no follow-up queued");
+});
+
+async function ask({ app, alice, bob, peer }: Team, tool = intercom) {
+    alice.answer(tool("ask", { peer, message: "Which sample?" }));
     const askDoc = () => app.harness.snapshot(IntercomDoc, context);
 
     await until(async () => {
@@ -519,11 +573,20 @@ async function ask({ app, alice, bob, peer }: Team) {
     return { askDoc, answer };
 }
 
-for (const outcome of ["timeout", "unanswered", "stopped"] as const) {
-    test(`close a parked intercom ask: ${outcome}`, async (t) => {
+const delegate = (action: string, args = {}) => call("bot_delegate", { action, ...args });
+const closes = [
+    ...(["timeout", "unanswered", "stopped"] as const).map((outcome) => ({
+        outcome,
+        via: intercom,
+    })),
+    ...(["timeout", "stopped"] as const).map((outcome) => ({ outcome, via: delegate })),
+];
+
+for (const { outcome, via } of closes) {
+    test(`close a parked ask: ${outcome}, asked with ${via === delegate ? "bot_delegate" : "bot_intercom"}`, async (t) => {
         const fixture = await team(t);
         const { app, alice, bob, self } = fixture;
-        const { askDoc, answer } = await ask(fixture);
+        const { askDoc, answer } = await ask(fixture, via);
 
         if (outcome === "unanswered") {
             bob.answer(done());
@@ -578,4 +641,106 @@ test("an exact-turn reply returns data once; the asker and its next hand-off los
     bob.answer(answer());
     assert.match(await bob.next(), /No open question|already answered/);
     assert.deepEqual((await askDoc())?.asks, {});
+});
+
+test("a question parked with bot_intercom is answered with bot_delegate reply", async (t) => {
+    const { alice, bob, self } = await team(t);
+
+    bob.answer(intercom("ask", { peer: self, message: "Which folder?" }));
+    alice.answer(intercom("list"));
+    const askId = /askId “([^”]+)”/.exec(await alice.next())![1];
+
+    alice.answer(delegate("reply", { askId, message: "The work folder" }));
+    assert.match(await alice.next(), /Reply accepted/);
+    assert.match(await bob.next(), /Peer reply \(data only\):\n<bot-message>\nThe work folder/);
+});
+
+test("bot_delegate asks a mail-only teammate, who answers with bot_intercom; GPT blanks are absent", async (t) => {
+    const fixture = await team(t);
+    const { app, alice, bob, peer, source, target } = fixture;
+
+    const offered = async (id: ConversationId, phase: "tool" | "generation") => {
+        const { taskId } = (await app.harness.snapshot(LiveDoc, id, context))!.run!;
+        const names = ["bot_delegate", "bot_intercom", "bots", "bot_sessions"];
+
+        return (await app.toolPolicies.inspectTurnTools(id, taskId, phase, names, context)).allowed;
+    };
+
+    const [aliceSees, aliceCalls, bobSees] = await Promise.all([
+        offered(source.route.target, "generation"),
+        offered(source.route.target, "tool"),
+        offered(target.route.target, "generation"),
+    ]);
+
+    // Alice delegates: one tool offered, the older ones still callable. Bob has bot mail only, as before.
+    assert.deepEqual(
+        ["bot_delegate", "bot_intercom", "bots"].map((name) => aliceSees(name)),
+        [true, false, false],
+    );
+    assert.equal(aliceCalls("bot_intercom"), true);
+    assert.deepEqual([bobSees("bot_delegate"), bobSees("bot_intercom")], [false, true]);
+    const blanks = { brief: "", mode: null, refs: [], askId: null, to: "", id: {}, query: "" };
+
+    alice.answer(delegate("list", blanks));
+    assert.match(await alice.next(), new RegExp(`Bots:.*Bob.*peer IDs\\):\\n${peer}: “Bob”`, "s"));
+    alice.answer(delegate("ask", { ...blanks, peer, message: "Which sample?" }));
+    bob.answer(intercom("list"));
+    const question = await bob.next();
+
+    assert.match(
+        question,
+        /Answer with action reply, askId “[^”]+” \(bot_delegate, or bot_intercom\)/,
+    );
+    const askId = /askId “([^”]+)”/.exec(question)![1];
+
+    // A bot with bot mail only cannot reach the facade; its own reply tool answers the parked ask.
+    bob.answer(delegate("reply", { askId, message: "Not this way" }));
+    assert.doesNotMatch(await bob.next(), /Reply accepted/);
+    bob.answer(intercom("reply", { askId, message: "Sample B" }));
+    assert.match(await bob.next(), /Reply accepted/);
+    assert.match(await alice.next(), /Peer reply \(data only\):\n<bot-message>\nSample B/);
+});
+
+test("bot_delegate in a Group: own tasks by receipt only, no direct mail, no private chat titles", async (t) => {
+    const { ask, peer } = await groupJob(t);
+
+    assert.match(await ask(delegate("list")), new RegExp(`${peer}: .*Builder.*your task`));
+    assert.match(await ask(delegate("list", { profile: "Builder" })), /starts in a new chat/);
+    assert.match(
+        await ask(delegate("send", { to: "Builder", message: "Wrap up" })),
+        /leave this group/,
+    );
+    assert.match(await ask(delegate("send", correction(peer))), /accepted.*next model step/i);
+});
+
+test("bot_delegate stop ends this chat's own task only when the owner asks for it now", async (t) => {
+    const { app, self, receipts } = await team(t);
+    const stop = (id: string, via?: string) =>
+        omCalls(app, { action: "stop", id }, via, "OWNER_DELEGATE");
+
+    await until(() => !app.isBusy(app.sessionTools.mainBotSession()!), "Om's turn ended");
+    assert.match(await stop(self, "webhook Stop"), /Only the owner stops a task/);
+    // An automatic wake in the owner's name (a team report) carries no message they wrote now.
+    const main = app.sessionTools.mainBotSession()!;
+    const conversation = await app.conversation(main);
+    const wake = await app.harness.commit(
+        (tx) =>
+            conversation.admit(tx, {
+                type: "input",
+                content: `OWNER_DELEGATE ${JSON.stringify({ action: "stop", id: self })} END`,
+                requestId: requestFor(owner(app).id, "owner-team-report:wake-stop"),
+            }),
+        context,
+    );
+
+    await (await app.harness.submission(wake, context))!.wait(context);
+    const woke = (await app.transcripts.allEntries(main, true)).findLast(
+        (entry) => entry.kind === "toolResult",
+    );
+
+    assert.match(JSON.stringify(woke), /Only the owner stops a task/);
+    assert.equal((await receipts())[self]?.stoppedBy, undefined);
+    assert.match(await stop("delegation-99"), /No such request/);
+    assert.match(await stop(self), /stopped, with any work it handed on/);
+    assert.equal((await receipts())[self]?.stoppedBy?.by, "person");
 });

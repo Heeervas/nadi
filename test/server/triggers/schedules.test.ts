@@ -45,6 +45,15 @@ test("times read the way people write them, in their time zone", () => {
         ];
     };
 
+    assert.deepEqual(when("2026-11-02 09:30 check mail"), [
+        "2026-11-02T15:30:00.000Z",
+        "once",
+        "check mail",
+    ]);
+    assert.throws(() => when("2026-02-31 10:00"), /calendar date/);
+    assert.throws(() => when("2026-10-04 10:00"), /passed/);
+    assert.throws(() => when("2027-10-06 09:00"), /year ahead/);
+    assert.throws(() => when("2026-12-01 24:00"), /HH:mm/);
     assert.deepEqual(when("in 30m check the build"), [
         "2026-10-04T15:30:00.000Z",
         "once",
@@ -235,7 +244,9 @@ test("Run early replays a model receipt only for the same owner attempt", async 
 test("a scheduled message goes out at its time, also after a restart, once; a repeat goes back to sleep", async () => {
     const id = await newSession(app);
     const once = await app.commands.schedule(id, owner(app), {
-        when: "in 10m check the build",
+        when: `${iso(app.now() + 600_000)
+            .slice(0, 16)
+            .replace("T", " ")} check the build`,
         zone: "UTC",
     });
 

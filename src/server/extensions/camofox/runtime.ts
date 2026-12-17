@@ -345,6 +345,107 @@ export type Worker = {
     stop(force?: AbortSignal): Promise<void>;
 };
 
+const DIAG_TOKEN = /^[a-zA-Z0-9_-]{1,32}$/;
+const DIAG_STRINGS = ["holder", "phase", "eventKind", "reason", "errorName"] as const;
+const DIAG_NUMBERS = ["elapsedMs", "holderAgeMs", "phaseAgeMs", "generation"] as const;
+const DIAG_BOOLEANS = ["aborted", "frameInFlight", "checkpointInFlight"] as const;
+
+function appendDiagFields(parts: string[], data: Record<string, unknown>): void {
+    for (const key of DIAG_NUMBERS) {
+        const value = data[key];
+
+        if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+            parts.push(`${key}=${Math.round(value)}`);
+        }
+    }
+
+    for (const key of DIAG_STRINGS) {
+        const value = data[key];
+
+        if (typeof value === "string" && DIAG_TOKEN.test(value)) {
+            parts.push(`${key === "errorName" ? "error" : key}=${value}`);
+        }
+    }
+
+    for (const key of DIAG_BOOLEANS) {
+        if (typeof data[key] === "boolean") {
+            parts.push(`${key}=${data[key]}`);
+        }
+    }
+}
+
+export function formatDiagnostic(
+    raw: unknown,
+): { line: string; bucket: "busy" | "other" } | undefined {
+    if (typeof raw !== "object" || raw === null) {
+        return undefined;
+    }
+
+    const data = raw as Record<string, unknown>;
+    const op = typeof data.op === "string" && DIAG_TOKEN.test(data.op) ? data.op : undefined;
+    const outcome =
+        typeof data.outcome === "string" && DIAG_TOKEN.test(data.outcome)
+            ? data.outcome
+            : undefined;
+
+    if (op === undefined || outcome === undefined) {
+        return undefined;
+    }
+
+    const parts = [`Camofox [host] op=${op}`, `outcome=${outcome}`];
+
+    appendDiagFields(parts, data);
+
+    return { line: parts.join(" "), bucket: outcome === "busy" ? "busy" : "other" };
+}
+
+export function diagnosticLogger(log?: (line: string) => void): (raw: unknown) => void {
+    const windows = { busy: { start: 0, count: 0 }, other: { start: 0, count: 0 } };
+
+    return (raw) => {
+        if (!log) {
+            return;
+        }
+
+        const formatted = formatDiagnostic(raw);
+
+        if (formatted === undefined) {
+            return;
+        }
+
+        const state = windows[formatted.bucket];
+        const now = Date.now();
+
+        if (now - state.start >= 10_000) {
+            state.start = now;
+            state.count = 0;
+        }
+
+        if (state.count < 10) {
+            state.count++;
+            log(formatted.line);
+        }
+    };
+}
+
+function attachWorkerLogs(
+    child: ChildProcess,
+    tail: (chunk: string) => void,
+    log?: (line: string) => void,
+): void {
+    const logDiagnostic = diagnosticLogger(log);
+
+    child.stderr!.setEncoding("utf8").on("data", tail);
+    child.on("error", () => log?.("The Camofox child process reported an error."));
+    child.on("message", (value) => {
+        if (value === "checkpoint-failed") {
+            log?.("Camofox could not save a login checkpoint; the previous checkpoint was kept.");
+        } else if (typeof value === "object" && value !== null && "diagnostic" in value) {
+            logDiagnostic((value as { diagnostic: unknown }).diagnostic);
+        }
+    });
+}
+
 export async function startWorker(
     runtime: Runtime,
     settings: Settings,
@@ -446,13 +547,7 @@ async function launchWorker(
         stderr = (stderr + chunk).slice(-4096);
     };
 
-    child.stderr!.setEncoding("utf8").on("data", tail);
-    child.on("error", () => log?.("The Camofox child process reported an error."));
-    child.on("message", (value) => {
-        if (value === "checkpoint-failed") {
-            log?.("Camofox could not save a login checkpoint; the previous checkpoint was kept.");
-        }
-    });
+    attachWorkerLogs(child, tail, log);
 
     try {
         const port = await ready(child, cancelled);

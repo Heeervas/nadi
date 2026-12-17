@@ -1267,6 +1267,43 @@ test("Result in chat: owner-only marks, auto-seen on target open, dismiss/undo p
     }
 });
 
+test("lineage snapshots only the 40 retained sessions, keeping the oldest current child", async (t) => {
+    const { app, anchorA } = await makeFixture("sessions-ux-cap");
+
+    try {
+        const children: ConversationId[] = [];
+
+        for (let i = 0; i < 45; i++) {
+            children.push(await newSession(app));
+        }
+
+        const current = children[0]!;
+
+        await app.harness.commit(async (tx) => {
+            const { items } = await tx.doc(SessionsDoc);
+
+            for (const child of children) {
+                items[String(child)]!.linkedFrom = { id: Number(anchorA) };
+            }
+        }, context);
+        const snapshot = t.mock.method(app.harness, "snapshot");
+        const tree = await app.sessionLineage(current, owner(app));
+        const reads = snapshot.mock.calls
+            .filter((call) => Object.is(call.arguments[0], BackgroundDoc))
+            .map((call) => Number(call.arguments[1]));
+
+        assert.equal(tree.truncated, true);
+        assert.equal(reads.length, 40);
+        assert.ok(reads.includes(Number(current)));
+        assert.deepEqual(
+            new Set(reads),
+            new Set([tree.root.id, ...tree.root.children.map((child) => child.id)]),
+        );
+    } finally {
+        await app.close();
+    }
+});
+
 test("after a restart, lineage reads no room or transcript, and an in-flight receipt still has Stop", async (t) => {
     const name = "sessions-ux-cold";
     const first = await makeFixture(name);

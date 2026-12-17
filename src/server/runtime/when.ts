@@ -398,8 +398,48 @@ function duration(words: readonly string[]): { minutes: number; used: number } |
     return Number.isFinite(minutes) && minutes >= 1 ? { minutes, used } : undefined;
 }
 
+function boundedOnce(next: number, now: number, rest: string) {
+    if (next <= now) {
+        throw new Error("That date and time has passed.");
+    }
+
+    if (next - now > MAX_AHEAD_MS) {
+        throw new Error("A message can be scheduled up to a year ahead.");
+    }
+
+    return { next, rest };
+}
+
+function parseOneShot(lower: string[], now: number, zone: string, rest: (used: number) => string) {
+    if (lower[0] === "in") {
+        const delay = duration(lower.slice(1));
+
+        if (delay === undefined) {
+            throw new Error(WHEN_HELP);
+        }
+
+        return boundedOnce(now + delay.minutes * 60_000, now, rest(1 + delay.used));
+    }
+
+    const date = lower[0]!;
+    const [year = 0, month = 0, day = 0] = date.split("-").map(Number);
+    const at = lower[1] ?? "";
+
+    if (new Date(Date.UTC(year, month - 1, day)).toISOString().slice(0, 10) !== date) {
+        throw new Error("Invalid calendar date. Use YYYY-MM-DD.");
+    }
+
+    if (clockTime(at) !== at) {
+        throw new Error("Use YYYY-MM-DD HH:mm.");
+    }
+
+    const [hour = 0, minute = 0] = at.split(":").map(Number);
+
+    return boundedOnce(zonedMoment(year, month, day, hour, minute, zone), now, rest(2));
+}
+
 export const WHEN_HELP =
-    "Say when: in 30m, 7:00, 7pm, tomorrow 9:00, fri 17:30, or every 2h, every day 8:00, every weekday 8:00, every mon,thu 9:00, or cron 0 8 * * 1-5.";
+    "Say when: in 30m, 7:00, 7pm, tomorrow 9:00, YYYY-MM-DD HH:mm, fri 17:30, or every 2h, every day 8:00, every weekday 8:00, every mon,thu 9:00, or cron 0 8 * * 1-5.";
 
 /**
  * Read when a message goes out from the start of `text`, and what the rest says. Throws with a short explanation
@@ -460,20 +500,8 @@ export function parseWhen(text: string, now: number, zone: string): When & { res
         };
     }
 
-    if (lower[0] === "in") {
-        const delay = duration(lower.slice(1));
-
-        if (delay === undefined) {
-            throw new Error(WHEN_HELP);
-        }
-
-        const next = now + delay.minutes * 60_000;
-
-        if (next - now > MAX_AHEAD_MS) {
-            throw new Error("A message can be scheduled up to a year ahead.");
-        }
-
-        return { next, rest: rest(1 + delay.used) };
+    if (lower[0] === "in" || /^\d{4}-\d{2}-\d{2}$/.test(lower[0] ?? "")) {
+        return parseOneShot(lower, now, zone, rest);
     }
 
     if (lower[0] === "today" || lower[0] === "tomorrow") {

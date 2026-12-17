@@ -1,4 +1,5 @@
 import { awaitWithContext, type Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { section, type Agent, type PromptSection } from "@earendil-works/pi-durable";
 import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import type { Skill } from "@earendil-works/pi-coding-agent";
@@ -118,6 +119,90 @@ export type LinkedStartRequest = {
     thinking?: string;
     speed?: import("../models/providers/request-speed.ts").RequestSpeed;
 };
+
+export type TeamAction =
+    "start" | "send" | "ask" | "reply" | "list" | "status" | "stop" | "read" | "accept";
+
+export type TeamToolRequest = {
+    action: TeamAction;
+    agent?: string;
+    folder?: string;
+    memory?: "read" | "none" | "write";
+    worktree?: boolean;
+    mode?: "quick" | "session";
+    title?: string;
+    name?: string;
+    message?: string;
+    model?: string;
+    thinking?: ModelThinkingLevel;
+    speed?: import("../models/providers/request-speed.ts").RequestSpeed;
+    to?: string;
+    id?: string;
+    steer?: boolean;
+    role?: import("../nadi/bots/coordination/work-guard.ts").WorkRole;
+    resourceKey?: string;
+    replace?: boolean;
+    tools?: string[];
+    includeAgentsMd?: boolean;
+};
+
+export type QuickDispatchCommitInfo = {
+    name: string;
+    conversationId: ConversationId;
+    reporter: TaskId;
+    origin?: HelperOrigin;
+    ownerDirect?: boolean;
+    requestedBy?: string;
+    result: string;
+};
+
+export type QuickStartArgs = {
+    name: string;
+    message: string;
+    agent?: string;
+    memory?: "read" | "none" | "write";
+    model?: string;
+    thinking?: ModelThinkingLevel;
+    speed?: import("../models/providers/request-speed.ts").RequestSpeed;
+    tools?: string[];
+    includeAgentsMd?: boolean;
+    resourceKey?: string;
+    role?: import("../nadi/bots/coordination/work-guard.ts").WorkRole;
+    replace?: boolean;
+    onCommit?: (tx: Tx, info: QuickDispatchCommitInfo) => Promise<void>;
+};
+
+export type QuickSendArgs = {
+    name: string;
+    message: string;
+    followUp?: boolean;
+    onCommit?: (tx: Tx, info: QuickDispatchCommitInfo) => Promise<void>;
+};
+
+/** Internal adapter registered by `extensions/subagents.ts` so `team-router.ts` dispatches to the real quick engine. */
+export interface QuickWorkerEngine {
+    start(
+        args: QuickStartArgs,
+        api: ToolExecutionApi,
+        context: Context,
+    ): Promise<{ name: string; conversationId: ConversationId; reporter: TaskId; text: string }>;
+    send(
+        args: QuickSendArgs,
+        api: ToolExecutionApi,
+        context: Context,
+    ): Promise<{ name: string; conversationId: ConversationId; reporter: TaskId; text: string }>;
+    status(name: string | undefined, api: ToolExecutionApi, context: Context): Promise<string>;
+    read(name: string, api: ToolExecutionApi, context: Context): Promise<string>;
+}
+
+/** Unified `team` router facade (`nadi/bots/coordination/team-router.ts`). Optional across hot reload. */
+export interface TeamToolApi {
+    execute(
+        args: unknown,
+        api: ToolExecutionApi,
+        context: Context,
+    ): Promise<{ text: string; details?: Record<string, JsonValue> }>;
+}
 
 /** Human-facing linked sessions, bound to the signed-in person and source of one route request. */
 export interface HumanLinkedSession extends LinkedSession {
@@ -495,11 +580,15 @@ export interface NadiHost {
         id: ConversationId,
         items: readonly import("../nadi/skills/warm-trunk.ts").PreloadedSkill[],
     ): void;
-    /** a claimed computer folder's skills, optionally in the environment already captured for a prompt. */
+    /**
+     * a claimed computer folder's skills, optionally in the environment already captured for a prompt. `id`: the
+     * conversation, so a folder placed on the Computer is read where it was placed, never made or imported.
+     */
     computerResources(
         cwd: string,
         env?: ExecutionEnv,
         folders?: import("../nadi/skills/skill-folders.ts").HostFolders,
+        id?: ConversationId,
     ): import("../nadi/skills/computer-skills.ts").ComputerResources;
     /**
      * Agent files (`nadi/agent-files/agent-files.ts`) a subagent in `conversationId` may take: frozen trial profiles for
@@ -512,6 +601,10 @@ export interface NadiHost {
         description: string;
         instructions: string;
     })[];
+    /** Caller bot identity & fallback instructions for `subagent` self-delegation. Optional across hot reload. */
+    selfSubagent?(
+        conversationId: ConversationId,
+    ): { name: string; fileStem?: string; instructions?: string } | undefined;
     /** Internal, paid raster images. Not exposed to drop-in modules. */
     makeImage: (
         request: import("../nadi/images/images.ts").ImageRequest,
@@ -538,13 +631,35 @@ export interface NadiHost {
         allowed: (tool: string) => boolean,
         context: Context,
     ): Promise<{ canLoad(name: string): boolean; notes(missed: boolean): string[] }>;
-    /** Narrow a child inside the same commit that creates it. */
+    /** Optional across hot reload: turn-aware upfront tool eligibility and withheld tool list. */
+    inspectTurnTools?(
+        id: ConversationId,
+        taskId: TaskId | undefined,
+        phase: "tool" | "generation",
+        candidates: readonly string[],
+        context: Context,
+    ): Promise<{ allowed(name: string): boolean; withheld: string[] }>;
+    /**
+     * Bind a child spawned as its caller's own profile as a worker, with the `memory` asked for
+     * (`worker-context.ts`). Optional: an older server leaves self children unbound.
+     */
+    bindSelfWorker?(
+        tx: Tx,
+        source: ConversationId,
+        child: ConversationId,
+        memory?: "read" | "none" | "write",
+    ): Promise<void>;
+    /**
+     * Narrow a child inside the same commit that creates it. A subagent worker (`worker`) keeps `request_capability`:
+     * what it lacks it asks the owner for, for its task only (`origin-escalation.ts`).
+     */
     deriveTools(
         tx: Tx,
         source: ConversationId,
         child: ConversationId,
         named?: import("../nadi/tools/policy-types.ts").NamedToolSelection,
         omit?: readonly string[],
+        worker?: boolean,
     ): Promise<void>;
     /**
      * `provider/modelId` (or a bare model id) to a signed-in model whose sign-in has not expired, or an error that says
@@ -601,6 +716,8 @@ export interface NadiHost {
     requestFor(userId: string, key: string): string;
     /** Whether a Host vision tool call belongs to a private, live owner turn. */
     canReadVisionOnHost(id: ConversationId, taskId: TaskId): Promise<boolean>;
+    /** Whether a live call is the owner's private automation turn, not a Group's hand-off: Host vision may read anywhere. */
+    isPrivateOwnerAutomationTurn(id: ConversationId, taskId: TaskId): Promise<boolean>;
     /**
      * one question about one image, answered by the owner's vision model (Settings → Function models), within its
      * vision timeout and fallback. Charged to the conversation and capped per image; a refusal or failure comes back with a
@@ -620,6 +737,8 @@ export interface NadiHost {
         conversationId: ConversationId,
         name: string,
     ): Promise<Uint8Array | undefined>;
+    /** This conversation and its fork ancestors, nearest first, for attachment reads. */
+    uploadLineage?(conversationId: ConversationId): readonly ConversationId[];
     /**
      * typed questions about a JSON state, answered by the owner's classifier model (Settings → Function models).
      * Every failure is `pending` with a fixed reason; there is no fallback model, and the answer is never a permission.
@@ -652,8 +771,8 @@ export interface NadiHost {
     /** Whether this exact live tool task is answering one direct, unscoped human owner input in a private bot session. */
     isDirectOwnerTurn(conversationId: ConversationId, taskId: TaskId): Promise<boolean>;
     /**
-     * Whether this exact live tool task is a direct model call (never Codemode nested) in a private Host session
-     * answering direct unscoped owner input or an owner-initiated in-session Host wake (background batch or subagent
+     * Whether this exact live tool task is a direct model call (never Codemode nested) in a private Host or Computer
+     * session answering direct unscoped owner input or an owner-initiated in-session wake (background batch or subagent
      * completion), never a routine/schedule, delegation, bot-mail, webhook, or watch/relay wake.
      */
     isDirectOwnerModelTurn(conversationId: ConversationId, taskId: TaskId): Promise<boolean>;
@@ -812,6 +931,13 @@ export interface NadiHost {
     isLinkedSession?(conversationId: ConversationId): boolean;
     /** Whether a conversation is a subagent's: it works for another agent, and nobody reads its chat. */
     isSubagent(conversationId: ConversationId): boolean;
+    /**
+     * Where a call's owner card goes and for whom (`nadi/tools/origin-escalation.ts`): display only, never authority.
+     * Absent on a server started before it existed.
+     */
+    escalationRoute?(
+        conversationId: ConversationId,
+    ): Promise<import("../nadi/tools/origin-escalation.ts").EscalationRoute | undefined>;
     /** the secret vault. Absent on a server started before it existed. */
     readonly secrets?: SecretsHost;
     /**
@@ -821,6 +947,10 @@ export interface NadiHost {
      * @experimental In 0.14: it can change in a minor release (docs/extensions/policies/api-stability.md).
      */
     readonly linkedSessions: LinkedSessionsApi;
+    /** Unified `team` router over both `quick` (subagents) and `session` (linked sessions). Optional across hot reload. */
+    readonly team?: TeamToolApi;
+    /** Internal registration hook for `extensions/subagents.ts` to expose the quick engine to `team-router.ts`. */
+    registerQuickEngine?(engine: QuickWorkerEngine): () => void;
     /** Messages to Pi for later: the schedule tool sets up Pi's own. */
     readonly schedules: Pick<
         Schedules,

@@ -9,6 +9,7 @@ tools:
         find,
         grep,
         ls,
+        codemode,
         ask,
         artifact,
         request_capability,

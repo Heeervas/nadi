@@ -7,6 +7,7 @@ import { useBack } from "../shell/back.js";
 import { screenPaste } from "../sessions/composer/browser-paste.js";
 import { PanelTabs } from "../shell/panel-tabs.js";
 import { Splitter } from "../shell/splitter.js";
+import { createInputSender, keyEventToInput, mouseMoveEvent, pointerEndEvent } from "./input.js";
 import {
     browserApi,
     browserAvailable,
@@ -174,77 +175,25 @@ function useFrames(conversationId, active) {
 }
 
 /**
- * Input events go out in order, one request at a time; what piles up meanwhile goes in the next one, with moves and
- * scrolls merged. An error shows once, not for every move.
+ * Input events go out in order, one request at a time; passive hover debounces so moving to a target never stalls a
+ * click, and a failed passive hover preserves deliberate input queued behind it.
  */
 function useSender(conversationId) {
     const ref = useRef(null);
 
     if (ref.current?.conversationId !== conversationId) {
-        let queue = [];
-        let busy = false;
-        let lastError = { message: "", at: 0 };
+        ref.current?.sender.dispose();
+        const sender = createInputSender({
+            post: (events) => api(`c/${conversationId}/browser/input`, { events }),
+            onError: (message) => notify("error", message),
+        });
 
-        const flush = async () => {
-            if (busy || queue.length === 0) {
-                return;
-            }
-
-            busy = true;
-            const events = queue;
-
-            queue = [];
-
-            try {
-                await api(`c/${conversationId}/browser/input`, { events });
-            } catch (error) {
-                // Losing only moves and scrolls says nothing: the next tap or key reports the problem.
-                const quiet = [...events, ...queue].every(
-                    (each) =>
-                        each.type === "wheel" || (each.type === "mouse" && each.action === "move"),
-                );
-
-                queue = [];
-
-                if (
-                    !quiet &&
-                    (error.message !== lastError.message || Date.now() - lastError.at > 5000)
-                ) {
-                    notify("error", error.message);
-                    lastError = { message: error.message, at: Date.now() };
-                }
-            }
-
-            busy = false;
-            flush();
-        };
-
-        const send = (event) => {
-            const last = queue.at(-1);
-
-            if (
-                last &&
-                event.type === "mouse" &&
-                event.action === "move" &&
-                last.type === "mouse" &&
-                last.action === "move" &&
-                Boolean(last.pressed) === Boolean(event.pressed)
-            ) {
-                queue[queue.length - 1] = event;
-            } else if (last && event.type === "wheel" && last.type === "wheel") {
-                last.dx += event.dx;
-                last.dy += event.dy;
-            } else {
-                queue.push(event);
-            }
-
-            flush();
-        };
-
-        ref.current = { conversationId, send };
+        ref.current = { conversationId, sender };
     }
 
-    return ref.current.send;
+    useEffect(() => () => ref.current?.sender.dispose(), [conversationId]);
+
+    return ref.current.sender.send;
 }
 
 /** Keys the app keeps even while the page has the keyboard: the launcher, the sidebar, and Alt shortcuts. */
@@ -365,7 +314,15 @@ function Screen({ frame, interactive, send }) {
                     : 1;
 
             lastDown.current = { at: Date.now(), ...at, count };
-            drag.current = { mouse: true, count };
+            drag.current = {
+                mouse: true,
+                count,
+                startX: event.clientX,
+                startY: event.clientY,
+                at,
+                last: at,
+                moved: false,
+            };
             send({ type: "mouse", action: "down", ...at, count });
 
             return;
@@ -383,12 +340,11 @@ function Screen({ frame, interactive, send }) {
 
     const move = (event) => {
         if (event.pointerType === "mouse") {
-            send({
-                type: "mouse",
-                action: "move",
-                ...toPage(event),
-                ...(drag.current?.mouse ? { pressed: true } : {}),
-            });
+            const next = mouseMoveEvent(drag.current, event, toPage);
+
+            if (next !== null) {
+                send(next);
+            }
 
             return;
         }
@@ -422,19 +378,13 @@ function Screen({ frame, interactive, send }) {
         touch.lastY = event.clientY;
     };
 
-    const up = (event) => {
-        const held = drag.current;
+    const finishPointer = (event, cancelled = false) => {
+        const next = pointerEndEvent(drag.current, event, toPage, cancelled);
 
         drag.current = null;
 
-        if (!held) {
-            return;
-        }
-
-        if (held.mouse) {
-            send({ type: "mouse", action: "up", ...toPage(event), count: held.count });
-        } else if (!held.scrolling) {
-            send({ type: "click", ...held.at });
+        if (next !== null) {
+            send(next);
         }
     };
 
@@ -448,27 +398,15 @@ function Screen({ frame, interactive, send }) {
             return;
         }
 
-        event.preventDefault();
-        event.stopPropagation();
-        // AltGr (Ctrl+Alt on Windows layouts) and Option on a Mac type characters such as @ and €: text, not shortcuts.
-        const option = APPLE && event.altKey && !event.ctrlKey && !event.metaKey;
+        const mapped = keyEventToInput(event, APPLE);
 
-        if (
-            event.key.length === 1 &&
-            (option || event.getModifierState?.("AltGraph") || (event.ctrlKey && event.altKey))
-        ) {
-            send({ type: "text", text: event.key });
-
+        if (mapped === null) {
             return;
         }
 
-        const modifiers =
-            (event.altKey ? 1 : 0) |
-            (event.ctrlKey ? 2 : 0) |
-            (event.metaKey ? 4 : 0) |
-            (event.shiftKey ? 8 : 0);
-
-        send({ type: "key", key: event.key, modifiers });
+        event.preventDefault();
+        event.stopPropagation();
+        send(mapped);
     };
 
     return html`<img
@@ -480,8 +418,8 @@ function Screen({ frame, interactive, send }) {
         draggable="false"
         onPointerDown=${down}
         onPointerMove=${move}
-        onPointerUp=${up}
-        onPointerCancel=${() => (drag.current = null)}
+        onPointerUp=${(event) => finishPointer(event)}
+        onPointerCancel=${(event) => finishPointer(event, true)}
         onContextMenu=${(event) => event.preventDefault()}
         onKeyDown=${key}
     />`;

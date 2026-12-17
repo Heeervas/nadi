@@ -183,6 +183,45 @@ test("bound agent metadata is reused but same-size edits and an unsafe replaceme
     }
 });
 
+test("boundAgentFile cache hit checks only the target file and invalidates on folder changes", (t) => {
+    const path = join(folder, "target-hit.md");
+    const sibling = join(folder, "sibling-hit.md");
+    const added = join(folder, "added-hit.md");
+    const bot = { ...app.bots.list().find(({ bot }) => bot.file === file)!.bot, file: path };
+
+    writeFileSync(path, "---\nname: TargetHit\n---\n");
+    writeFileSync(sibling, "---\nname: SiblingHit\n---\n");
+    t.after(() => {
+        for (const p of [path, sibling, added]) {
+            fs.rmSync(p, { force: true });
+        }
+    });
+    assert.equal(app.bots.boundAgentFile(bot)?.name, "TargetHit");
+
+    const opened: string[] = [];
+    const open = fs.openSync;
+    const spy = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+        opened.push(String(args[0]));
+
+        return open(...args);
+    });
+
+    syncBuiltinESMExports();
+
+    try {
+        assert.equal(app.bots.boundAgentFile(bot)?.name, "TargetHit");
+        assert.deepEqual(opened, [path], "cache hit must not open sibling agent files");
+
+        opened.length = 0;
+        writeFileSync(added, "---\nname: AddedHit\n---\n");
+        assert.equal(app.bots.boundAgentFile(bot)?.name, "TargetHit");
+        assert.ok(opened.includes(added), "adding a file in the folder invalidates the fast path");
+    } finally {
+        spy.mock.restore();
+        syncBuiltinESMExports();
+    }
+});
+
 test("only the owner can load and save the raw source", async () => {
     const guest = app.config.addUser("Guest", "guest");
 

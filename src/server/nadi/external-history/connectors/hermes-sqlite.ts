@@ -106,11 +106,11 @@ function runWorker(input: SqliteInput, ms: number, signal?: AbortSignal): Promis
     });
 }
 
-export function requireHermesPlatform() {
-    if (process.platform === "win32") {
+export function requireSnapshotDir(snapshotDir: unknown) {
+    if (process.platform !== "linux" && !snapshotDir) {
         throw new HttpError(
             422,
-            "Hermes SQLite is unsupported on Windows: live mode requires Linux and Linux EH0 snapshots cannot be bound to a Windows source path. Use JSONL history instead.",
+            "Live Hermes SQLite requires Linux. Set snapshotDir to a verified EH0 backup directory.",
         );
     }
 }
@@ -122,7 +122,7 @@ export async function queryHermes(
     budget: HistoryBudget,
     signal?: AbortSignal,
 ) {
-    requireHermesPlatform();
+    requireSnapshotDir(source.snapshotDir);
     const ms = budget.remainingMs;
 
     if (ms === 0 || signal?.aborted) {

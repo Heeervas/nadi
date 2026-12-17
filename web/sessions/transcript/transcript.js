@@ -3895,9 +3895,21 @@ function syncJumpProgress(element, forceZero = false) {
         : Math.max(0, element.scrollHeight - element.scrollTop - element.clientHeight);
     const p = dist <= JUMP_START_PX ? 0 : Math.min(1, (dist - JUMP_START_PX) / JUMP_SPAN_PX);
 
-    host.style.setProperty("--jump-p", p.toFixed(3));
-    host.toggleAttribute("data-jump-up", p > 0);
-    host.toggleAttribute("data-jump-ready", p >= 0.2);
+    const next = p.toFixed(3);
+    const up = p > 0;
+    const ready = p >= 0.2;
+
+    if (host.style.getPropertyValue("--jump-p") !== next) {
+        host.style.setProperty("--jump-p", next);
+    }
+
+    if (host.hasAttribute("data-jump-up") !== up) {
+        host.toggleAttribute("data-jump-up", up);
+    }
+
+    if (host.hasAttribute("data-jump-ready") !== ready) {
+        host.toggleAttribute("data-jump-ready", ready);
+    }
 
     return dist;
 }

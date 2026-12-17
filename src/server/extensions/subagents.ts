@@ -13,6 +13,7 @@
  * (Pi Pocket 5a45afd: levels do not compare across models, and the owner's list already limits cost). A subagent its model
  * or provider failed is reported as such, and Pi is told to stop and tell the user, never to try another model.
  */
+import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessage, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -37,6 +38,7 @@ import {
     type SettledSubmissionRecord,
     type SubmissionId,
     type SubmissionRecord,
+    type TaskId,
     type TaskRuntime,
     type ToolExecutionApi,
     type ToolRegistration,
@@ -58,7 +60,15 @@ import { CHAT_SEARCH_TOOL } from "../nadi/context/chat-search.ts";
 import { admitWithColdResume } from "../nadi/context/cold-resume.ts";
 import { describe } from "../runtime/errors.ts";
 import { blankAsUndefined, preserveEmpty } from "../runtime/optional-args.ts";
-import { hasExposedTool, type NadiHost } from "../extension-runtime/host.ts";
+import {
+    hasExposedTool,
+    type ExtensionWeb,
+    type NadiHost,
+    type QuickDispatchCommitInfo,
+    type QuickSendArgs,
+    type QuickStartArgs,
+    type QuickWorkerEngine,
+} from "../extension-runtime/host.ts";
 import { levelFor, sameModel, THINKING_LEVELS } from "../models/providers/models.ts";
 import { modelFailure } from "../models/providers/provider-errors.ts";
 import {
@@ -68,7 +78,7 @@ import {
     supportsFast,
     workerSpeed,
 } from "../models/providers/request-speed.ts";
-import { requestFor } from "../sessions/submissions/requests.ts";
+import { peerInfluence, requestFor } from "../sessions/submissions/requests.ts";
 import { isDeletedInTx } from "../sessions/lifecycle/session-cleanup.ts";
 import { formatSubagentNameSentence } from "../models/providers/shared-prompt-cache.ts";
 import { whyUnanswered } from "../sessions/runs/subagent-runs.ts";
@@ -82,8 +92,6 @@ import {
 
 // Exclude Agent Teams by name even while it is off; enabling it later must not give nested agents delegation.
 const AgentTeams = defineExtension({ name: "pocket-agent-teams" });
-// Nor does a subagent ask the person (`ask.ts`): it works for another agent, and nobody reads its chat.
-const Ask = defineExtension({ name: "pocket-ask" });
 
 function textOf(message: AssistantMessage | undefined): string {
     return (message?.content ?? [])
@@ -123,6 +131,10 @@ type ReporterInput = {
     /** True only when the parent turn that dispatched this work passed `isDirectOwnerModelTurn`. */
     ownerDirect?: true;
     origin?: HelperOrigin;
+    /** The inputs of the parent's run that sent this: a worker's memory checks them (`worker-admission.ts`). */
+    dispatch?: SubmissionId[];
+    /** That run carried another bot's outside input (`bot_intercom`): a worker's memory refuses it. */
+    dispatchExternal?: true;
 };
 /**
  * "follow": a Stop took the message out of the queue; it goes again as `request` (`key`: its old submission), followed
@@ -1281,12 +1293,25 @@ async function problemOf(host: NadiHost, ref: ModelRef, fresh: boolean) {
     return typeof host.modelProblem === "function" ? host.modelProblem(ref, fresh) : undefined;
 }
 
-/** The guide, and the models the owner also allows, each that cannot be used now saying why. */
-async function guide(host: NadiHost, conversationId?: ConversationId): Promise<string> {
+/**
+ * The guide, self-delegation note (for bots), and allowed models, each unavailable model saying why. Beside `team`,
+ * whose guide covers quick workers, only the self note and models remain.
+ */
+async function guide(
+    host: NadiHost,
+    conversationId?: ConversationId,
+    team = false,
+): Promise<string | undefined> {
+    const self = conversationId === undefined ? undefined : host.selfSubagent?.(conversationId);
+    const selfNote =
+        self === undefined
+            ? ""
+            : `\nYou can also self-delegate in your current folder and tool ceiling with agent: "self" (or "${self.name}").`;
     const allowed = allowedModels(host, conversationId);
+    const base = team ? "" : GUIDE;
 
     if (allowed.length === 0) {
-        return GUIDE;
+        return `${base}${selfNote}`.trim() || undefined;
     }
 
     const listed = await Promise.all(
@@ -1298,7 +1323,7 @@ async function guide(host: NadiHost, conversationId?: ConversationId): Promise<s
         }),
     );
 
-    return `${GUIDE}\nThe user also allows subagents on these models, passed as model: ${listed.join(", ")}. Leave model out unless the work needs one of them; no others.`;
+    return `${base}${selfNote}\nThe user also allows subagents on these models, passed as model: ${listed.join(", ")}. Leave model out unless the work needs one of them; no others.`.trim();
 }
 
 /**
@@ -1401,10 +1426,23 @@ function spawnTools(
 
 const SUBAGENTS_EXTENSION = "pocket-subagents";
 
+const WORKER_MEMORY = ["read", "none", "write"] as const;
+
+type WorkerMemoryChoice = (typeof WORKER_MEMORY)[number];
+
+const MEMORY_ARG = opt(
+    StringEnum(WORKER_MEMORY, {
+        description:
+            'spawn with agent only: its memory. "read" (default) reads, "none" has none, "write" may also save (only with agent "self").',
+    }),
+);
+
 type ChildPlan = {
     name: string;
     profile?: ReturnType<NadiHost["agentFiles"]>[number];
+    self?: { name: string; instructions?: string };
     includeAgentsMd?: boolean;
+    memory?: WorkerMemoryChoice;
     requestedTools?: string[];
     model?: ModelRef;
     thinking?: ModelThinkingLevel;
@@ -1455,7 +1493,7 @@ function renderSubagentSection(
         }
     }
 
-    return guide(host, id);
+    return guide(host, id, hasExposedTool(agent, "team"));
 }
 
 async function checkSubagentRun(
@@ -1566,16 +1604,20 @@ type DispatchCommitArgs = {
     ownerDirect: boolean | undefined;
     parentModel: ModelRef | undefined;
     notes: string[];
+    onCommit?: (tx: Tx, info: QuickDispatchCommitInfo) => Promise<void>;
 };
 
-async function commitSubagentDispatch(tx: Tx, opts: DispatchCommitArgs): Promise<string> {
+async function commitSubagentDispatch(
+    tx: Tx,
+    opts: DispatchCommitArgs,
+): Promise<{ text: string; conversationId?: ConversationId; reporter?: TaskId }> {
     const { action, name, message, followUp, api, host, Reporter, auth, plan, guard } = opts;
     const origin = await auth.originFor(tx);
     const state = await tx.doc(SubagentsDoc, api.conversationId);
 
     if (action === "spawn") {
         if (Object.hasOwn(state.agents, name)) {
-            return `${name} already exists; use send.`;
+            return { text: `${name} already exists; use send.` };
         }
 
         const conflict = await auth.checkConflict(tx, guard, origin);
@@ -1607,6 +1649,7 @@ async function commitSubagentDispatch(tx: Tx, opts: DispatchCommitArgs): Promise
         ...(requestedBy === undefined ? {} : { requestedBy }),
         ...(opts.ownerDirect && requestedBy !== undefined ? { ownerDirect: true as const } : {}),
         ...originOf({ origin }),
+        ...(await dispatchOf(tx, api.conversationId)),
     };
     const reporter = await tx.createTask(Reporter, input, BACKGROUND);
 
@@ -1620,22 +1663,67 @@ async function commitSubagentDispatch(tx: Tx, opts: DispatchCommitArgs): Promise
         startedAt: record.askedAt,
     });
 
+    const text = formatDispatchResult(action, name, plan, opts.parentModel, opts.notes);
+
+    await opts.onCommit?.(tx, {
+        name,
+        conversationId,
+        reporter,
+        origin,
+        ownerDirect: opts.ownerDirect,
+        requestedBy,
+        result: text,
+    });
+
+    return { text, conversationId, reporter };
+}
+
+function formatDispatchResult(
+    action: "spawn" | "send",
+    name: string,
+    plan: ChildPlan,
+    parentModel: ModelRef | undefined,
+    notes: string[],
+): string {
     if (action === "send") {
         return `Sent to ${name}.`;
     }
 
-    const runs = plan.model ?? opts.parentModel;
+    const runs = plan.model ?? parentModel;
     const on = runs === undefined ? "" : ` on ${keyOf(runs)}`;
 
-    return opts.notes.length === 0
+    return notes.length === 0
         ? `Started ${name}${on}.`
-        : `Started ${name}${on}, thinking at ${plan.thinking}: ${opts.notes.join(", and ")}.`;
+        : `Started ${name}${on}, thinking at ${plan.thinking}: ${notes.join(", and ")}.`;
+}
+
+/** The inputs of the run sending work now, for the worker's memory to check (`ReporterInput.dispatch`). */
+async function dispatchOf(
+    tx: Tx,
+    parent: ConversationId,
+): Promise<Pick<ReporterInput, "dispatch" | "dispatchExternal">> {
+    const inputs = (await tx.doc(LiveDoc, parent)).run?.inputs;
+    const external = (await peerInfluence(tx, parent, inputs?.[0]))?.external === true;
+
+    return inputs === undefined
+        ? {}
+        : { dispatch: [...inputs], ...(external && { dispatchExternal: true as const }) };
+}
+
+async function childInstructions(tx: Tx, source: ConversationId, plan: ChildPlan) {
+    const extra =
+        plan.self !== undefined
+            ? (await tx.doc(AgentDoc, source)).instructions || plan.self.instructions
+            : plan.profile?.instructions;
+
+    return `${formatSubagentNameSentence(plan.name)} You work for another agent, not directly for a person, although a person may open your conversation and talk to you. Answer requests completely but concisely: your final answer is what gets reported back.${extra ? `\n\n${extra}` : ""}`;
 }
 
 async function spawnChild(tx: Tx, host: NadiHost, source: ConversationId, plan: ChildPlan) {
-    const { name, profile, includeAgentsMd, requestedTools, model, thinking, tools } = plan;
+    const { profile, self, includeAgentsMd, requestedTools, model, thinking, tools } = plan;
     const parentSpeed = (await tx.doc(RequestSpeedDoc, source)).speed ?? "normal";
     const speed = workerSpeed(parentSpeed, plan.speed, host.requesterIsOwner?.(source) === true);
+    const instructions = await childInstructions(tx, source, plan);
     const anchor = await tx.createTask(Anchor, null, BACKGROUND);
     const child = await tx.createConversation({ ownership: { kind: "task", taskId: anchor } });
 
@@ -1644,48 +1732,187 @@ async function spawnChild(tx: Tx, host: NadiHost, source: ConversationId, plan: 
     }
 
     const waiting = tools?.filter((tool) => tool.deferred === true) ?? [];
-    const instructions = profile?.instructions;
 
     await configure(tx, child.id, {
-        instructions: `${formatSubagentNameSentence(name)} You work for another agent, not directly for a person, although a person may open your conversation and talk to you. Answer requests completely but concisely: your final answer is what gets reported back.${instructions ? `\n\n${instructions}` : ""}`,
+        instructions,
         ...(model === undefined ? {} : { model }),
         ...(thinking === undefined ? {} : { thinkingLevel: thinking }),
         ...(tools === undefined ? {} : { tools }),
         ...(waiting.length === 0 ? {} : { modelTools: { remove: [], add: waiting } }),
     });
     const named =
-        profile === undefined ? undefined : { ...profile, requestedTools, includeAgentsMd };
+        profile === undefined
+            ? undefined
+            : { ...profile, requestedTools, includeAgentsMd, memory: plan.memory };
 
-    await host.deriveTools(tx, source, child.id, named, [
-        SUBAGENTS_EXTENSION,
-        AgentTeams.name,
-        Ask.name,
-    ]);
+    // A worker keeps `ask` and `request_capability`: its card shows in its work's origin chat (`origin-escalation.ts`).
+    await host.deriveTools(
+        tx,
+        source,
+        child.id,
+        self ? undefined : named,
+        [SUBAGENTS_EXTENSION, AgentTeams.name],
+        true,
+    );
+
+    if (self !== undefined) {
+        await host.bindSelfWorker?.(tx, source, child.id, plan.memory);
+    }
+
     await inheritEvalEnv(tx, host, source, child.id);
 
     return { conversationId: child.id, reported: [] };
 }
 
+type StatusRegistry = {
+    agents: Readonly<Record<string, SubagentRecord>>;
+    outbox?: readonly PendingReport[];
+    sending?: { reports: readonly PendingReport[]; discarded?: true };
+};
+
+function deliveryState(
+    name: string,
+    record: SubagentRecord,
+    registry: StatusRegistry,
+    isWorking: boolean,
+): string {
+    if (isWorking) {
+        return "working";
+    }
+
+    if (record.held === true) {
+        return "idle · report held";
+    }
+
+    const pending =
+        (registry.outbox ?? []).some((report) => report.name === name) ||
+        (registry.sending !== undefined &&
+            !registry.sending.discarded &&
+            registry.sending.reports.some((report) => report.name === name));
+
+    if (pending) {
+        return "idle · report pending";
+    }
+
+    if (record.failed === true) {
+        return record.error ? `idle · failed (${record.error})` : "idle · failed";
+    }
+
+    return record.reported.length > 0 ? "idle · answered" : "idle";
+}
+
+async function readReportedVerdict(
+    record: SubagentRecord,
+    host: NadiHost,
+    api: ToolExecutionApi,
+    context: Context,
+): Promise<string | undefined> {
+    const entryId = record.reported.at(-1);
+
+    if (record.held === true || record.failed === true || entryId === undefined) {
+        return undefined;
+    }
+
+    const entry = await api.commit((tx) => tx.entry(AssistantEntry, entryId), context);
+    const raw = textOf(entry?.model?.[0] as AssistantMessage | undefined).trim();
+
+    if (raw === "") {
+        return undefined;
+    }
+
+    const maxChars = host.limit?.("sessionAnswerChars") ?? 50_000;
+
+    return raw.length > maxChars
+        ? `${raw.slice(0, maxChars)}\n… (${String(raw.length - maxChars)} more characters)`
+        : raw;
+}
+
 async function subagentStatus(
-    agents: Readonly<Record<string, { conversationId: ConversationId }>>,
+    registry: StatusRegistry,
     name: string | undefined,
+    host: NadiHost,
     api: ToolExecutionApi,
     context: Context,
 ) {
-    const names = name === undefined || name === "all" ? Object.keys(agents) : [name];
+    const single = name !== undefined && name !== "all";
+    const names = single ? [name] : Object.keys(registry.agents);
     const lines: string[] = [];
 
     for (const each of names) {
-        if (!Object.hasOwn(agents, each)) {
+        if (!Object.hasOwn(registry.agents, each)) {
             continue;
         }
 
-        const live = await api.snapshot(LiveDoc, agents[each]!.conversationId, context);
+        const record = registry.agents[each]!;
+        const live = await api.snapshot(LiveDoc, record.conversationId, context);
+        const isWorking = live?.run !== undefined;
+        const head = `${each}: ${deliveryState(each, record, registry, isWorking)}`;
+        const verdict =
+            single && !isWorking
+                ? await readReportedVerdict(record, host, api, context)
+                : undefined;
 
-        lines.push(`${each}: ${live?.run === undefined ? "idle" : "working"}`);
+        lines.push(verdict === undefined ? head : `${head}\n${verdict}`);
     }
 
     return lines.length === 0 ? "No subagents." : lines.join("\n");
+}
+
+function fileStem(path: string): string {
+    return basename(path).replace(/\.md$/i, "");
+}
+
+function resolveSpawnAgent(
+    host: NadiHost,
+    conversationId: ConversationId,
+    agentName: string | undefined,
+): {
+    profile?: ReturnType<NadiHost["agentFiles"]>[number];
+    self?: { name: string; instructions?: string };
+} {
+    if (agentName === undefined) {
+        return {};
+    }
+
+    const wanted = agentName.toLowerCase();
+    const self = host.selfSubagent?.(conversationId);
+
+    if (self !== undefined && (wanted === "self" || wanted === self.name.toLowerCase())) {
+        return { self };
+    }
+
+    const files = host.agentFiles(conversationId);
+    const exact = files.find((each) => each.name.toLowerCase() === wanted);
+
+    if (exact !== undefined) {
+        return { profile: exact };
+    }
+
+    if (self?.fileStem !== undefined && wanted === self.fileStem.toLowerCase()) {
+        return { self };
+    }
+
+    const stemMatches = files.filter((each) => fileStem(each.path).toLowerCase() === wanted);
+
+    if (stemMatches.length === 1) {
+        return { profile: stemMatches[0] };
+    }
+
+    if (stemMatches.length > 1) {
+        throw new Error(
+            `Agent stem "${agentName}" is ambiguous: ${stemMatches.map((each) => each.name).join(", ")}. Pass the exact agent name.`,
+        );
+    }
+
+    if (wanted === "self") {
+        throw new Error('agent: "self" is only available in a bot session.');
+    }
+
+    const names = [...files.map((each) => each.name), ...(self ? [`"self" (${self.name})`] : [])];
+
+    throw new Error(
+        `No agent file named ${agentName}. ${names.length === 0 ? "There are none here: agent files are the owner's bots, for sessions that work for the owner." : `There are: ${names.join(", ")}.`}`,
+    );
 }
 
 const SPAWN_TOOLS = opt(
@@ -1717,9 +1944,10 @@ function buildSubagentDeclaration() {
         agent: opt(
             str({
                 description:
-                    "spawn only: the name of an agent file (~/.agents/agents/NAME.md; each is a bot too) whose instructions the subagent takes.",
+                    'spawn only: an agent file name or unambiguous Markdown file stem (e.g. "Dev Coordinator" or "dev-coordinator") whose instructions it takes, or "self" / your own bot name to self-delegate with your own instructions in your current folder and tool ceiling.',
             }),
         ),
+        memory: MEMORY_ARG,
         includeAgentsMd: opt(
             bool({
                 description:
@@ -1764,7 +1992,7 @@ function buildSubagentDeclaration() {
         description:
             "Run disposable local helpers right here: background subagents in your own environment and folder, with no identity or memory of their own. Actions: spawn (name, message; optional " +
             (allow ? "model, only one the user allows (it runs on your model otherwise), " : "") +
-            "thinking level and speed (left out: yours), tools to allow, and agent: an agent file whose instructions it takes" +
+            'thinking level and speed (left out: yours), tools to allow, and agent: an agent file name/stem whose instructions it takes, or "self"/your own bot name to self-delegate in your current folder' +
             (allow ? "" : "; it runs on your model") +
             "), send (name, message; followUp: true queues it after the current answer instead of steering), stop " +
             "(name: aborts its current work), status (one name, or all). Answers come back to you as messages at your " +
@@ -1777,11 +2005,303 @@ function buildSubagentDeclaration() {
     return (allow: boolean) => (allow ? selectable : fixed);
 }
 
+async function formatSpawnReceipt(
+    host: NadiHost,
+    api: ToolExecutionApi,
+    context: Context,
+    action: string,
+    conversationId: ConversationId | undefined,
+    result: string,
+): Promise<string> {
+    if (action !== "spawn" || conversationId === undefined || !result.startsWith("Started ")) {
+        return result;
+    }
+
+    const env = host.onHost(conversationId) ? "Host" : "Computer";
+    const folder =
+        (await api.snapshot(AgentDoc, conversationId, context))?.cwd ??
+        host.cwdOf?.(conversationId);
+
+    return `${result} Environment: ${env}${folder ? ` (${folder})` : ""}.`;
+}
+
+function resolveSpawnOptions(
+    api: ToolExecutionApi,
+    args: { thinking?: string; speed?: string },
+    model: ModelRef | undefined,
+    parent: Awaited<ReturnType<ToolExecutionApi["agent"]>>,
+) {
+    const asked = args.thinking as ModelThinkingLevel | undefined;
+    const wanted = asked ?? parent.thinkingLevel ?? "off";
+    const notes: string[] = [];
+    const ref = model ?? parent.model;
+    const found = ref === undefined ? undefined : api.models.getModel(ref.provider, ref.modelId);
+    let thinking: ModelThinkingLevel | undefined;
+
+    if (asked !== undefined || model !== undefined) {
+        thinking = found === undefined ? wanted : levelFor(found, wanted);
+
+        if (thinking !== wanted) {
+            notes.push(`its model has no ${wanted}`);
+        }
+    }
+
+    if (args.speed === "fast" && !supportsFast(found)) {
+        notes.push("its model does not support Fast, so it will run Normal");
+    }
+
+    return { thinking, notes };
+}
+
+async function planSubagentDispatch(
+    host: NadiHost,
+    api: ToolExecutionApi,
+    context: Context,
+    args: {
+        action: "spawn" | "send";
+        name: string;
+        agent?: string;
+        tools?: string[];
+        thinking?: string;
+        speed?: string;
+        includeAgentsMd?: boolean;
+        memory?: string;
+        resourceKey?: string;
+        role?: string;
+        replace?: boolean;
+        model?: unknown;
+    },
+    parent: Awaited<ReturnType<ToolExecutionApi["agent"]>>,
+) {
+    if (args.action !== "spawn") {
+        return {
+            plan: { name: args.name, tools: undefined } as ChildPlan,
+            guard: subagentWorkGuard(args.action, args, parent.cwd, undefined, undefined),
+            notes: [] as string[],
+        };
+    }
+
+    const model = await chosenModel(host, args.model, parent.model, api.conversationId);
+    const allowed = await host.toolsAllowed(api.conversationId, context);
+    const agentName = args.agent?.trim() || undefined;
+
+    if (args.memory !== undefined && agentName === undefined) {
+        throw new Error('memory is for a spawn with agent only (a named agent or "self").');
+    }
+
+    const { profile, self } = resolveSpawnAgent(host, api.conversationId, agentName);
+    const tools = profile === undefined ? spawnTools(parent, args.tools, allowed) : undefined;
+    const { thinking, notes } = resolveSpawnOptions(api, args, model, parent);
+    const guard = subagentWorkGuard("spawn", args, parent.cwd, profile ?? self, agentName);
+    const plan: ChildPlan = {
+        name: args.name,
+        profile,
+        self,
+        includeAgentsMd: args.includeAgentsMd !== false,
+        memory: args.memory as WorkerMemoryChoice | undefined,
+        model,
+        thinking,
+        speed: args.speed as RequestSpeed | undefined,
+        tools,
+        requestedTools: args.tools,
+    };
+
+    return { plan, guard, notes };
+}
+
+async function checkSendModel(
+    host: NadiHost,
+    api: ToolExecutionApi,
+    context: Context,
+    name: string,
+    childId: ConversationId,
+    parentModel: ModelRef | undefined,
+): Promise<void> {
+    const runs = (await api.snapshot(AgentDoc, childId, context))?.model;
+
+    if (runs === undefined || same(runs, parentModel)) {
+        return;
+    }
+
+    if (!allowedModels(host, api.conversationId).includes(keyOf(runs))) {
+        throw new Error(
+            `${name} runs on ${keyOf(runs)}, which is neither this session's model nor one the user allows for subagents. Do not send it work: start a new subagent, which runs on this session's model, or ask the user.`,
+        );
+    }
+
+    const problem = await problemOf(host, runs, true);
+
+    if (problem !== undefined) {
+        throw new Error(
+            `${name} runs on ${keyOf(runs)}, which cannot be used now: ${problem}. Stop and tell the user; do not use another model instead.`,
+        );
+    }
+}
+
+async function runQuickStart(
+    host: NadiHost,
+    Reporter: ReturnType<typeof reporterFor>,
+    args: QuickStartArgs,
+    api: ToolExecutionApi,
+    context: Context,
+) {
+    const auth = await checkSubagentRun(host, api, context, "spawn");
+    const parent = await api.agent(context);
+    const { plan, guard, notes } = await planSubagentDispatch(
+        host,
+        api,
+        context,
+        { ...args, action: "spawn" },
+        parent,
+    );
+    const ownerDirect = await auth.isDirectOwner();
+    const committed = await api.commit(
+        (tx) =>
+            commitSubagentDispatch(tx, {
+                action: "spawn",
+                name: args.name,
+                message: args.message,
+                api,
+                host,
+                Reporter,
+                auth,
+                plan,
+                guard,
+                ownerDirect,
+                parentModel: parent.model,
+                notes,
+                onCommit: args.onCommit,
+            }),
+        context,
+    );
+
+    if (committed.conversationId === undefined || committed.reporter === undefined) {
+        throw new Error(committed.text);
+    }
+
+    const text = await formatSpawnReceipt(
+        host,
+        api,
+        context,
+        "spawn",
+        committed.conversationId,
+        committed.text,
+    );
+
+    return {
+        name: args.name,
+        conversationId: committed.conversationId,
+        reporter: committed.reporter,
+        text,
+    };
+}
+
+async function runQuickSend(
+    host: NadiHost,
+    Reporter: ReturnType<typeof reporterFor>,
+    args: QuickSendArgs,
+    api: ToolExecutionApi,
+    context: Context,
+) {
+    const registry = (await api.snapshot(SubagentsDoc, api.conversationId, context)) ?? {
+        agents: {},
+        reporters: {},
+    };
+    const agent = Object.hasOwn(registry.agents, args.name)
+        ? registry.agents[args.name]
+        : undefined;
+
+    if (agent === undefined) {
+        throw new Error(`No subagent named ${args.name}.`);
+    }
+
+    const auth = await checkSubagentRun(host, api, context, "send", agent.conversationId);
+    const parent = await api.agent(context);
+
+    await checkSendModel(host, api, context, args.name, agent.conversationId, parent.model);
+    const { plan, guard, notes } = await planSubagentDispatch(
+        host,
+        api,
+        context,
+        { action: "send", name: args.name },
+        parent,
+    );
+    const ownerDirect = await auth.isDirectOwner();
+    const committed = await api.commit(
+        (tx) =>
+            commitSubagentDispatch(tx, {
+                action: "send",
+                name: args.name,
+                message: args.message,
+                followUp: args.followUp,
+                api,
+                host,
+                Reporter,
+                auth,
+                plan,
+                guard,
+                ownerDirect,
+                parentModel: parent.model,
+                notes,
+                onCommit: args.onCommit,
+            }),
+        context,
+    );
+
+    return {
+        name: args.name,
+        conversationId: agent.conversationId,
+        reporter: committed.reporter!,
+        text: committed.text,
+    };
+}
+
+function createQuickEngineAdapter(
+    host: NadiHost,
+    Reporter: ReturnType<typeof reporterFor>,
+): QuickWorkerEngine {
+    return {
+        start: (args, api, context) => runQuickStart(host, Reporter, args, api, context),
+        send: (args, api, context) => runQuickSend(host, Reporter, args, api, context),
+        status: async (name, api, context) => {
+            const registry = (await api.snapshot(SubagentsDoc, api.conversationId, context)) ?? {
+                agents: {},
+                reporters: {},
+            };
+
+            return subagentStatus(registry, name, host, api, context);
+        },
+        read: async (name, api, context) => {
+            const registry = (await api.snapshot(SubagentsDoc, api.conversationId, context)) ?? {
+                agents: {},
+                reporters: {},
+            };
+            const record = Object.hasOwn(registry.agents, name) ? registry.agents[name] : undefined;
+
+            if (record === undefined) {
+                throw new Error(`No subagent named ${name}.`);
+            }
+
+            const live = await api.snapshot(LiveDoc, record.conversationId, context);
+            const isWorking = live?.run !== undefined;
+            const head = `${name}: ${deliveryState(name, record, registry, isWorking)}`;
+            const verdict = isWorking
+                ? undefined
+                : await readReportedVerdict(record, host, api, context);
+
+            return verdict === undefined ? head : `${head}\n${verdict}`;
+        },
+    };
+}
+
 export const subagentDeclaration = buildSubagentDeclaration();
 
-export default function createSubagents(host: NadiHost) {
+export default function createSubagents(host: NadiHost, web?: ExtensionWeb) {
     const Courier = courierFor(host);
     const Reporter = reporterFor(Courier, host);
+    const unregisterQuick = host.registerQuickEngine?.(createQuickEngineAdapter(host, Reporter));
+
+    web?.onDispose(() => unregisterQuick?.());
     // Read as the module is built: the app builds it again when the owner changes the models subagents may use, so the
     // tool offers Pi a model only while some are allowed. Its call checks the list as it is then, whatever it offered.
     const choosing = allowedModels(host).length > 0;
@@ -1813,7 +2333,7 @@ export default function createSubagents(host: NadiHost) {
             };
 
             if (action === "status") {
-                return reply(await subagentStatus(registry.agents, name, api, context));
+                return reply(await subagentStatus(registry, name, host, api, context));
             }
 
             if (name === undefined) {
@@ -1852,92 +2372,19 @@ export default function createSubagents(host: NadiHost) {
             // owner's to allow too.
             // A level set by hand stays: work sent to a subagent no longer lowers it (Pi Pocket 5a45afd).
             if (action === "send") {
-                const runs = (await api.snapshot(AgentDoc, agent!.conversationId, context))?.model;
-
-                if (runs !== undefined && !same(runs, parent.model)) {
-                    if (!allowedModels(host, api.conversationId).includes(keyOf(runs))) {
-                        throw new Error(
-                            `${name} runs on ${keyOf(runs)}, which is neither this session's model nor one the user allows for subagents. Do not send it work: start a new subagent, which runs on this session's model, or ask the user.`,
-                        );
-                    }
-
-                    const problem = await problemOf(host, runs, true);
-
-                    if (problem !== undefined) {
-                        throw new Error(
-                            `${name} runs on ${keyOf(runs)}, which cannot be used now: ${problem}. Stop and tell the user; do not use another model instead.`,
-                        );
-                    }
-                }
+                await checkSendModel(host, api, context, name, agent!.conversationId, parent.model);
             }
 
             // Resolve spawn options before the commit, so a refused model fails without side effects.
-            const askedModel = (args as { model?: unknown }).model;
-            const model =
-                action === "spawn"
-                    ? await chosenModel(host, askedModel, parent.model, api.conversationId)
-                    : undefined;
-            const allowed = await host.toolsAllowed(api.conversationId, context);
-            const agentName = args.agent?.trim() || undefined;
-            const tools =
-                action === "spawn" && agentName === undefined
-                    ? spawnTools(parent, args.tools, allowed)
-                    : undefined;
-            // TypeBox infers no type from a union built from a list; the schema itself checks the value.
-            const asked = args.thinking as ModelThinkingLevel | undefined;
-            // an agent file's instructions, after a subagent's own.
-            const files =
-                action === "spawn" && agentName !== undefined
-                    ? host.agentFiles(api.conversationId)
-                    : [];
-            const profile = files.find(
-                (each) => each.name.toLowerCase() === agentName?.toLowerCase(),
+            const { plan, guard, notes } = await planSubagentDispatch(
+                host,
+                api,
+                context,
+                { ...args, action, name },
+                parent,
             );
-
-            if (action === "spawn" && agentName !== undefined && profile === undefined) {
-                const names = files.map((each) => each.name);
-
-                throw new Error(
-                    `No agent file named ${agentName}. ${names.length === 0 ? "There are none here: agent files are the owner's bots, for sessions that work for the owner." : `There are: ${names.join(", ")}.`}`,
-                );
-            }
-
-            const wanted = asked ?? parent.thinkingLevel ?? "off";
-            const notes: string[] = [];
-            let thinking: ModelThinkingLevel | undefined;
-
-            const ref = model ?? parent.model;
-            const found =
-                ref === undefined ? undefined : api.models.getModel(ref.provider, ref.modelId);
-
-            // The level wanted; when its model lacks that level, the nearest lower one it has, else its lowest.
-            if (action === "spawn" && (asked !== undefined || model !== undefined)) {
-                thinking = found === undefined ? wanted : levelFor(found, wanted);
-
-                if (thinking !== wanted) {
-                    notes.push(`its model has no ${wanted}`);
-                }
-            }
-
-            if (action === "spawn" && args.speed === "fast" && !supportsFast(found)) {
-                notes.push("its model does not support Fast, so it will run Normal");
-            }
-
-            const includeAgentsMd = args.includeAgentsMd !== false;
-            const guard = subagentWorkGuard(action, args, parent.cwd, profile, agentName);
             const ownerDirect = await auth.isDirectOwner();
-            const plan: ChildPlan = {
-                name,
-                profile,
-                includeAgentsMd,
-                model,
-                thinking,
-                speed: args.speed as RequestSpeed | undefined,
-                tools,
-                requestedTools: args.tools,
-            };
-
-            const result = await api.commit(
+            const committed = await api.commit(
                 (tx) =>
                     commitSubagentDispatch(tx, {
                         action,
@@ -1959,8 +2406,16 @@ export default function createSubagents(host: NadiHost) {
             const current = (await api.snapshot(SubagentsDoc, api.conversationId, context))?.agents[
                 name
             ];
+            const receipt = await formatSpawnReceipt(
+                host,
+                api,
+                context,
+                action,
+                current?.conversationId,
+                committed.text,
+            );
 
-            return reply(result, current?.conversationId);
+            return reply(receipt, current?.conversationId);
         },
     });
 

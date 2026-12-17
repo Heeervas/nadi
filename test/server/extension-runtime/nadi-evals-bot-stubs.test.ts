@@ -1017,14 +1017,19 @@ async function projectedApp(t: import("node:test").TestContext, native: boolean)
     });
     const start = t.mock.method(host.codemodeSandbox, "start");
     const approval = t.mock.method(host.approvals, "request", () => assert.fail("live ask"));
+    // Codemode's own clock arms with what is left of the script's capped deadline.
+    const timers = t.mock.method(globalThis, "setTimeout");
     const run = await (
         await app.conversation(id)
     ).submit({ type: "input", content: "Search" }, context);
 
     assert.equal((await run.wait(context)).status, "done");
+    timers.mock.restore();
     assert.equal(approval.mock.callCount(), 0);
 
-    return { requests, results, start, host, agent: await resolve(id), id, app, resolve };
+    const delays = timers.mock.calls.map((call) => Number(call.arguments[1]));
+
+    return { requests, results, start, delays, host, agent: await resolve(id), id, app, resolve };
 }
 
 test("frozen waiting guides survive deferral drift and load model-only metadata on the next request", async (t) => {
@@ -1044,7 +1049,10 @@ test("frozen waiting guides survive deferral drift and load model-only metadata 
 });
 
 test("frozen Codemode catalogue, discovery, search explanations and deadlines use wrapped tools", async (t) => {
-    const { requests, results, start, agent, app, resolve, id } = await projectedApp(t, false);
+    const { requests, results, start, delays, agent, app, resolve, id } = await projectedApp(
+        t,
+        false,
+    );
 
     assert.match(requests[0]!, /### .classify.*Azure decision/);
     assert.match(requests[1]!, /Use these through codemode:.*Amber query/);
@@ -1053,9 +1061,13 @@ test("frozen Codemode catalogue, discovery, search explanations and deadlines us
         agent.tools.map((t) => t.name),
         ["tool_search", "codemode"],
     );
-    const ms = start.mock.calls[0]!.arguments[1]?.timeoutMs;
-
-    assert.ok(ms && ms <= 7000);
+    // Nadi's pausable clock owns the deadline: pi-codemode gets none, and the prompt shows the frozen trial cap.
+    assert.equal(start.mock.calls[0]!.arguments[1]?.timeoutMs, undefined);
+    assert.match(requests[1]!, /Codemode script time here: 7 s\./);
+    assert.ok(
+        delays.some((ms) => ms > 5000 && ms <= 7000),
+        "the frozen 7 s cap, not the live 60 s",
+    );
     const search = agent.tools.find((tool) => tool.name === "tool_search")!;
     const api = {
         conversationId: id,

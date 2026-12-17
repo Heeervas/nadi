@@ -292,7 +292,7 @@ export class Shell {
         if (user.role !== "owner") {
             const judged = app.guardOn()
                 ? await app.guard.judge("bash", { command }, app.cwdOf(id))
-                : judgeLiveDatabase("bash", { command }, app.cwdOf(id));
+                : judgeLiveDatabase("bash", { command }, app.cwdOf(id), app.dataDir);
 
             if (judged !== undefined && judged.decision.action !== "allow") {
                 throw new HttpError(

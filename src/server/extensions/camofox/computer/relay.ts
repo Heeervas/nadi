@@ -64,6 +64,9 @@ try {
         const response = await run(request).catch((error: unknown): RelayReply => ({
             ok: false,
             status: error instanceof CamofoxError ? error.status : 0,
+            ...(error instanceof CamofoxError && error.detail !== undefined
+                ? { detail: error.detail }
+                : {}),
         }));
 
         await writeRecord(process.stdout, response, MAX_PIPE_REPLY);

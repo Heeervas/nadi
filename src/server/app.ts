@@ -71,6 +71,7 @@ import { Commands } from "./sessions/submissions/commands.ts";
 import { resolveRetrySettings } from "./models/providers/retry-settings.ts";
 import { withQuietLimit } from "./runtime/deadline.ts";
 import { LinkedSessions } from "./sessions/lifecycle/linked-sessions.ts";
+import { TeamRouter } from "./nadi/bots/coordination/team-router.ts";
 import { computeWebBuild, WEB } from "./http/assets.ts";
 import { isBotOnlyExtension, ToolPolicies } from "./nadi/tools/tool-policy.ts";
 import { CapabilityRequest } from "./nadi/tools/capability-request.ts";
@@ -81,6 +82,7 @@ import {
     type TurnFacts,
     turnFacts,
 } from "./nadi/tools/turn-origin.ts";
+import { resolveEscalation } from "./nadi/tools/origin-escalation.ts";
 import {
     APP_ROOT,
     ConfigStore,
@@ -105,6 +107,7 @@ import {
     DecisionsDoc,
     DeletedDoc,
     BotPoliciesDoc,
+    type BotPolicies,
     FolderFavoritesDoc,
     MemoryDoc,
     type RemovedSession,
@@ -195,7 +198,9 @@ import {
     samskaraInjectionAllowed,
     samskaraNeedsRevalidation,
     samskaraOptedOut,
+    samskaraTurnEligibility,
     saveSamskaraSnapshot,
+    workerNativeAccess,
 } from "./nadi/context/samskara-context.ts";
 import { BotMail } from "./nadi/bots/coordination/intercom.ts";
 import { createRepeatGuard } from "./nadi/tools/repeat-guard.ts";
@@ -232,6 +237,14 @@ import {
     usableFolders,
 } from "./nadi/skills/skill-folders.ts";
 import { canonicalHostBotWorkspace, computerBotSlug } from "./nadi/bots/bot-workspaces.ts";
+import {
+    bindSelfWorker,
+    sessionPlacement,
+    workerMemoryGate,
+    type WorkerBindings,
+    type WorkerPromptHost,
+    workerWorkspaceSection,
+} from "./nadi/bots/coordination/worker-context.ts";
 import { COMPUTER_SKILLS_UNAVAILABLE, ComputerSkills } from "./nadi/skills/computer-skills.ts";
 import { connectHostChrome, windowsPowerShell } from "./nadi/computer/access/host-chrome.ts";
 import {
@@ -413,6 +426,7 @@ function liveDatabaseGuardHook(app: NadiApp) {
                 call.name,
                 call.arguments as Record<string, unknown>,
                 cwd,
+                app.dataDir,
             );
 
             if (judged === undefined) {
@@ -723,7 +737,7 @@ export class NadiApp {
             this.#checkGroupCard(request);
         },
     );
-    readonly guard = new LancetGuard();
+    readonly guard: LancetGuard;
     readonly mcp = new McpManager({
         harness: () => this.harness,
         registry: () => this.#registry!,
@@ -763,6 +777,7 @@ export class NadiApp {
     readonly classifier: ReturnType<typeof createClassifier>;
     readonly extensionCommands = new ExtensionCommands(this);
     readonly linkedSessions = new LinkedSessions(this);
+    readonly teamRouter = new TeamRouter(this);
     readonly collab = new Collab(this);
     readonly alerts = new Alerts(this);
     readonly providers = new Providers(this);
@@ -948,6 +963,8 @@ export class NadiApp {
     /** Nadi's own bot tools that their definitions mark read-only (`readOnlyTools`). */
     readonly #ownReadOnly = new Set<string>();
     #sessions: Record<string, SessionMeta> = {};
+    /** The committed worker bindings, mirrored from `BotPoliciesDoc` for synchronous reads (`worker-context.ts`). */
+    #workerBindings: WorkerBindings = {};
     #deleted: Record<string, RemovedSession> = {};
     #deletedIds = new Set<number>();
     #pendingProfileSessions = new Set<number>();
@@ -1007,6 +1024,7 @@ export class NadiApp {
         this.#mainBot = options.mainBot ?? true;
         this.now = options.now ?? Date.now;
         this.dataDir = options.dataDir;
+        this.guard = new LancetGuard(options.dataDir);
         this.localClassifier = new LocalClassifier(options.dataDir);
         this.classifier = createClassifier(this, undefined, this.localClassifier);
         this.defaultCwd = options.defaultCwd;
@@ -1373,6 +1391,7 @@ export class NadiApp {
                     this.background.task,
                     this.commands.followTask,
                     this.extensionCommands.task,
+                    this.teamRouter.reportTask,
                 ],
             }),
         );
@@ -1388,6 +1407,10 @@ export class NadiApp {
             helperRoute: service.helperRoute.bind(service),
             admitDelegatedWake: service.admitDelegatedWake.bind(service),
             checkWorkConflict: service.checkWorkConflict.bind(service),
+            team: this.teamRouter,
+            registerQuickEngine: (
+                engine: import("./extension-runtime/host.ts").QuickWorkerEngine,
+            ) => this.teamRouter.registerQuickEngine(engine),
         };
     }
 
@@ -1421,7 +1444,7 @@ export class NadiApp {
             antigravityBudget: this.#antigravityBudget.bind(this),
             isVerifiedOwnerWork: (id, taskId) => this.isVerifiedOwnerWork(id, taskId),
             ...this.#delegationHost(),
-            authorizeFeedbackTurn: (id, taskId) => this.#authorizeFeedbackTurn(id, taskId),
+            authorizeFeedbackTurn: (id, taskId) => this.authorizeFeedbackTurn(id, taskId),
             automation: createAutomationFacade(this),
             externalHistory: this.#extensionExternalHistory(),
             samskara: this.#extensionSamskara(),
@@ -1474,8 +1497,8 @@ export class NadiApp {
                 },
             },
             toolsAllowed: (id, ctx) => this.toolPolicies.allows(id, ctx),
-            deriveTools: (tx, source, child, named, omit) =>
-                this.toolPolicies.derive(tx, source, child, named, omit),
+            deriveTools: (tx, source, child, named, omit, worker) =>
+                this.toolPolicies.derive(tx, source, child, named, omit, worker),
             linkedSessions: this.linkedSessions,
             // These services belong to the app, not to the reloadable modules that use them.
             ...this.#builtInServices(),
@@ -1487,11 +1510,13 @@ export class NadiApp {
     #workerHost(): Pick<
         NadiHost,
         | "subagentModels"
+        | "selfSubagent"
         | "modelProblem"
         | "requesterOf"
         | "requesterIsOwner"
         | "heldBack"
         | "onLimitsChanged"
+        | "escalationRoute"
     > {
         const requesterOf = (id: ConversationId) => this.attribution.requesterOf(id);
 
@@ -1500,6 +1525,7 @@ export class NadiApp {
                 id !== undefined && this.isEvalConversation(id)
                     ? [...(this.trialEnvOptions(id)?.subagentModels ?? [])]
                     : this.config.subagentModels,
+            selfSubagent: (id) => this.#selfSubagentFor(id),
             modelProblem: (ref, fresh) => this.providers.problem(ref, fresh),
             requesterOf,
             requesterIsOwner: (id) => {
@@ -1509,6 +1535,7 @@ export class NadiApp {
             },
             heldBack: (id) => this.spend.heldBack(id),
             onLimitsChanged: (listener) => this.spend.onLimitsChanged(listener),
+            escalationRoute: (id) => resolveEscalation(this, id),
         };
     }
 
@@ -1691,23 +1718,30 @@ export class NadiApp {
     async isDirectOwnerModelTurn(id: ConversationId, taskId: TaskId): Promise<boolean> {
         const facts = await this.turnFacts(id, taskId);
 
-        // Never a Codemode script, and only in the owner's own Host chat.
-        return (
-            facts?.origin === "direct-owner" && facts.call === "model" && this.#ownerHostChat(id)
-        );
+        // Never a Codemode script, and only in the owner's own chat, on Host or Computer.
+        return facts?.origin === "direct-owner" && facts.call === "model" && this.#ownerChat(id);
     }
 
     #modelToolHost(): Pick<
         NadiHost,
-        "analyzeImage" | "makeImage" | "classify" | "conversationUpload" | "transcription"
+        | "analyzeImage"
+        | "makeImage"
+        | "classify"
+        | "conversationUpload"
+        | "uploadLineage"
+        | "transcription"
+        | "isPrivateOwnerAutomationTurn"
     > {
         return {
             analyzeImage: this.#analyzeImage,
+            isPrivateOwnerAutomationTurn: (id, taskId) =>
+                this.isPrivateOwnerAutomationTurn(id, taskId),
             makeImage: (request, api, ctx) => makeImage(this, request, api, ctx),
             // Built-in classifier callers only; hidden from drop-ins.
             classify: (request, signal, conversationId) =>
                 this.classifier.classify(request, signal, conversationId),
             conversationUpload: (id, name) => conversationUpload(this, id, name),
+            uploadLineage: (id) => this.workspace.uploadLineage(id),
             transcription: {
                 transcribe: (bytes, mime, options, signal) =>
                     transcribe(this, bytes, mime, options, signal),
@@ -1871,10 +1905,13 @@ export class NadiApp {
     }
 
     #ownerHostChat(id: ConversationId): boolean {
+        return this.onHost(id) && this.#ownerChat(id);
+    }
+
+    #ownerChat(id: ConversationId): boolean {
         return (
             this.rootOf(id) === id &&
             this.sessionMeta(id)?.linkedFrom === undefined &&
-            this.onHost(id) &&
             (!this.sessionTools.isBot(id) || this.#actsForOwner(id))
         );
     }
@@ -1887,7 +1924,7 @@ export class NadiApp {
         };
 
         return {
-            botForTurn: (id, taskId) => this.#externalHistoryBot(id, taskId),
+            botForTurn: (id, taskId) => this.externalHistoryBotForTurn(id, taskId),
             settings: () => this.config.externalHistory,
             grants: (botId) => {
                 requireBot(botId);
@@ -1902,8 +1939,12 @@ export class NadiApp {
         };
     }
 
-    async #authorizeFeedbackTurn(id: ConversationId, taskId: TaskId): Promise<boolean> {
-        const facts = this.rootOf(id) === id ? await this.turnFacts(id, taskId) : undefined;
+    async authorizeFeedbackTurn(
+        id: ConversationId,
+        taskId: TaskId,
+        phase: "tool" | "generation" = "tool",
+    ): Promise<boolean> {
+        const facts = this.rootOf(id) === id ? await this.turnFacts(id, taskId, phase) : undefined;
 
         return (
             (facts?.written === true && facts.unshared) ||
@@ -1911,12 +1952,28 @@ export class NadiApp {
         );
     }
 
-    async #externalHistoryBot(id: ConversationId, taskId: TaskId): Promise<string | undefined> {
-        if (this.rootOf(id) !== id || !(await this.isPrivateOwnerAutomationTurn(id, taskId))) {
+    async externalHistoryBotForTurn(
+        id: ConversationId,
+        taskId: TaskId,
+        phase: "tool" | "generation" = "tool",
+    ): Promise<string | undefined> {
+        if (
+            this.rootOf(id) !== id ||
+            !(await this.isPrivateOwnerAutomationTurn(id, taskId, phase))
+        ) {
             return undefined;
         }
 
         return this.#ownBotChat(id);
+    }
+
+    samskaraTurnEligibility(
+        id: ConversationId,
+        taskId: TaskId,
+        phase: "tool" | "generation",
+        ctx: Context = context,
+    ) {
+        return samskaraTurnEligibility(this, id, taskId, phase, ctx);
     }
 
     /**
@@ -1974,6 +2031,26 @@ export class NadiApp {
         );
     }
 
+    hasHostDevelopmentGrant(id: ConversationId): boolean {
+        const origin = this.bots.toolOrigin(id);
+
+        if (origin?.bot?.main === true && (origin.fresh ?? origin.forkAnchor)) {
+            return this.#freshOmHostAccess(
+                id,
+                origin.forkAnchor ?? this.ownerOpenedOmAnchor(origin.id),
+                origin.forkAnchor !== undefined ? id : origin.id,
+            );
+        }
+
+        if (origin?.bot?.setupPlacement === undefined) {
+            return this.#operatorHostDevelopment(id, origin);
+        }
+
+        const main = this.sessionTools.mainBotSession();
+
+        return main !== undefined && this.onHost(id) && setupHostDevelopment(this, main);
+    }
+
     async canDevelopOnHost(
         id: ConversationId,
         taskId: TaskId,
@@ -1984,19 +2061,7 @@ export class NadiApp {
         }
 
         // Resolve the live grant after validating the turn, so revocation during that check wins.
-        const origin = this.bots.toolOrigin(id);
-
-        if (origin?.bot?.main === true && (origin.fresh ?? origin.forkAnchor)) {
-            return this.#freshOmHostAccess(id, origin.forkAnchor);
-        }
-
-        if (origin?.bot?.setupPlacement === undefined) {
-            return this.#operatorHostDevelopment(id, origin);
-        }
-
-        const main = this.sessionTools.mainBotSession();
-
-        return main !== undefined && this.onHost(id) && setupHostDevelopment(this, main);
+        return this.hasHostDevelopmentGrant(id);
     }
 
     #operatorHostDevelopment(id: ConversationId, origin: ReturnType<Bots["toolOrigin"]>): boolean {
@@ -2033,7 +2098,11 @@ export class NadiApp {
         return fresh.anchor as ConversationId;
     }
 
-    #freshOmHostAccess(id: ConversationId, anchor = this.ownerOpenedOmAnchor(id)): boolean {
+    #freshOmHostAccess(
+        id: ConversationId,
+        anchor = this.ownerOpenedOmAnchor(id),
+        originId = id,
+    ): boolean {
         const owner = ownerOf(this);
 
         if (
@@ -2042,6 +2111,7 @@ export class NadiApp {
             !this.onHost(id) ||
             owner.sessions !== undefined ||
             !this.isOwnerPrivateSession(owner, id) ||
+            (originId !== id && !this.isOwnerPrivateSession(owner, originId)) ||
             !this.isOwnerPrivateSession(owner, anchor)
         ) {
             return false;
@@ -2249,8 +2319,24 @@ export class NadiApp {
         await this.mcp.syncExtensions();
     }
 
+    /** The guard's and the local classifier's models load in the background, when they are on. */
+    #warmClassifiers(): void {
+        if (this.guardOn()) {
+            void this.guard.warm().catch(() => {});
+        }
+
+        if (
+            this.config.functionModels.localClassifierEnabled === true &&
+            this.localClassifier.isReady()
+        ) {
+            void this.localClassifier.warm().catch(() => {});
+        }
+    }
+
     async #recoverAndResume(storage: Storage, hostCutoverUntil: string | undefined) {
         const conversations = await this.#recover(storage);
+
+        this.#policiesCommitted(await this.harness.snapshot(BotPoliciesDoc, context));
 
         await this.spend.load(conversations);
 
@@ -2310,17 +2396,7 @@ export class NadiApp {
             );
         });
 
-        if (this.guardOn()) {
-            void this.guard.warm().catch(() => {});
-        }
-
-        if (
-            this.config.functionModels.localClassifierEnabled === true &&
-            this.localClassifier.isReady()
-        ) {
-            void this.localClassifier.warm().catch(() => {});
-        }
-
+        this.#warmClassifiers();
         await this.toolPolicies.restoreToolSelections(this.#agents);
 
         const existingOm = this.sessionTools.mainBotSession();
@@ -2375,6 +2451,7 @@ export class NadiApp {
     async #restoreBackground(storage: Storage, conversations: ConversationId[]) {
         await this.desktop.restore();
         await this.titles.recover(storage, conversations);
+        await this.teamRouter.reconcileOnStartup();
         this.background.startSweeping();
     }
 
@@ -2444,13 +2521,11 @@ export class NadiApp {
                                 ? undefined
                                 : String(live.run.inputs[0]);
 
-                        if (turnGrants?.turnKey !== undefined) {
-                            await this.toolPolicies.reconcileRecoveredTurnGrant(
-                                id,
-                                liveTurnKey,
-                                turnGrants,
-                            );
-                        }
+                        await this.toolPolicies.reconcileRecoveredGrants(
+                            id,
+                            liveTurnKey,
+                            turnGrants,
+                        );
 
                         if (agent !== undefined) {
                             this.#agents.set(id, agent as AgentState);
@@ -2834,6 +2909,7 @@ export class NadiApp {
             );
 
         if (changedLink(before, this.#sessions) || changedLink(this.#sessions, before)) {
+            this.linkedSessions.reindex();
             this.spend.reindexCosts();
         }
 
@@ -3093,7 +3169,7 @@ export class NadiApp {
             this.#deletedCommitted(value as { items: Record<string, RemovedSession> } | null);
             sessionsChanged = true;
         } else if (kind === BotPoliciesDoc.definition.kind) {
-            this.invalidateSkillPickers();
+            this.#policiesCommitted(value as BotPolicies | null);
         } else if (kind === FolderFavoritesDoc.definition.kind) {
             this.folderFavorites.committed(value as { users: Record<string, string[]> } | null);
         } else if (kind === MemoryDoc.definition.kind) {
@@ -3408,6 +3484,26 @@ export class NadiApp {
         return this.attribution.requesterOf(id) === ownerOf(this)?.id ? this.bots.agentFiles() : [];
     }
 
+    #selfSubagentFor(id: ConversationId) {
+        const bot =
+            !this.isEvalConversation(id) && this.sessionTools.isBot(id)
+                ? this.bots.of(id)
+                : undefined;
+        const requester = this.attribution.requesterOf(id);
+
+        if (bot === undefined || (requester !== undefined && requester !== ownerOf(this)?.id)) {
+            return undefined;
+        }
+
+        const bound = bot.file !== undefined && bot.fileClaimReleased !== true;
+
+        return {
+            name: bot.name,
+            ...(bound ? { fileStem: basename(bot.file!).replace(/\.md$/i, "") } : {}),
+            ...(bound ? { instructions: this.bots.boundAgentFile(bot)?.instructions } : {}),
+        };
+    }
+
     #registerConversationEnv(id: ConversationId, env: ExecutionEnv, opts?: ConversationEnvOptions) {
         if (this.hasConversationEnv(id)) {
             throw new Error("This conversation already has an isolated environment lease.");
@@ -3481,13 +3577,16 @@ export class NadiApp {
         }
 
         const folder = cwd ?? this.defaultCwd;
+        // A folder placed on the Computer first: checked there, never made or imported, under `/nadi` too.
         const base =
-            id !== undefined && inComputerWorkspaces(folder)
-                ? this.computer.env(folder, {
-                      key: String(id),
-                      slug: () => this.#workspaceImportSlug(id, folder),
-                  })
-                : this.envAt(folder);
+            id !== undefined && this.#placement(id, folder) === "computer"
+                ? this.computer.existingEnv(folder)
+                : id !== undefined && inComputerWorkspaces(folder)
+                  ? this.computer.env(folder, {
+                        key: String(id),
+                        slug: () => this.#workspaceImportSlug(id, folder),
+                    })
+                  : this.envAt(folder);
 
         if (id !== undefined && (wake || this.sessionMeta(id)?.program)) {
             return programEnv(this, id, base);
@@ -3513,7 +3612,19 @@ export class NadiApp {
 
     /** Whether a conversation's folder is on this machine, so features that read it directly (files, git) may. */
     onHost(id: ConversationId): boolean {
-        return !this.hasConversationEnv(id) && !this.claims(this.cwdOf(id));
+        if (this.hasConversationEnv(id)) {
+            return false;
+        }
+
+        const cwd = this.cwdOf(id);
+        const placed = this.#placement(id, cwd);
+
+        return placed === undefined ? !this.claims(cwd) : placed === "host";
+    }
+
+    /** The side a task folder was placed on at creation (`SessionMeta.placement`), inherited by its subagents and forks. */
+    #placement(id: ConversationId, cwd: string) {
+        return sessionPlacement(this.#sessions, this, id, cwd);
     }
 
     /** Whether an extension's environment runs this folder (it is not a folder of this machine). */
@@ -4270,8 +4381,19 @@ export class NadiApp {
         return false;
     }
 
-    /** Throws 404 inside a durable transaction if `id` or a runtime-ownership ancestor is tombstoned in `DeletedDoc`. */
+    requireWritable(
+        id: ConversationId,
+        sessions: Readonly<Record<string, SessionMeta>> = this.#sessions,
+    ) {
+        if (sessions[String(this.rootOf(id))]?.worktree?.release) {
+            throw new HttpError(409, "This worktree session is read-only.");
+        }
+    }
+
+    /** Transactional fence for admissions, including schedules and background jobs. */
     async assertNotDeletedInTx(tx: Tx, id: ConversationId): Promise<void> {
+        this.requireWritable(id, (await tx.doc(SessionsDoc)).items);
+
         if (await isDeletedInTx(tx, id)) {
             throw new HttpError(404, "This session was removed.");
         }
@@ -4504,6 +4626,7 @@ export class NadiApp {
     /** While take turns is on, only the driver sends to Pi or changes its settings. */
     async requireDriver(id: ConversationId, user: User): Promise<void> {
         this.requireSteer(user);
+        this.requireWritable(id);
         const turns = await this.harness.snapshot(TurnsDoc, this.rootOf(id), context);
 
         if (turns?.on !== true || turns.driver === user.id) {
@@ -5379,6 +5502,12 @@ export class NadiApp {
         });
     }
 
+    listedForLinks(user: User, id: number): boolean {
+        const meta = this.#sessions[String(id)];
+
+        return meta !== undefined && this.#listed(String(id), meta, user, false);
+    }
+
     /** Group rooms list only in the unscoped owner's own browser lists: never bots' tools, nor anyone else. */
     #listed(id: string, meta: SessionMeta, user: User | undefined, ownerBrowser: boolean): boolean {
         if (meta.scratch !== undefined) {
@@ -5563,6 +5692,19 @@ export class NadiApp {
         return this.#sessions[String(id)];
     }
 
+    /** The committed worker bindings (`worker-context.ts`), read synchronously. */
+    workerBindings(): Readonly<WorkerBindings> {
+        return this.#workerBindings;
+    }
+
+    #policiesCommitted(policies: BotPolicies | null | undefined): void {
+        this.#workerBindings = {
+            namedChildren: policies?.namedChildren ?? {},
+            selfWorkers: policies?.selfWorkers ?? {},
+        };
+        this.invalidateSkillPickers();
+    }
+
     /** Every session's catalogue entry, by id. */
     sessionCatalogue(): Readonly<Record<string, SessionMeta>> {
         return this.#sessions;
@@ -5644,6 +5786,11 @@ export class NadiApp {
         return `Conversation ${String(id)}`;
     }
 
+    /** Whether a session's folder is in a git repository on this machine (never one placed on the Computer). */
+    #inHostRepository(id: ConversationId, cwd: string): boolean {
+        return this.onHost(id) && this.workspace.inRepository(cwd);
+    }
+
     conversationInfo(room: Room) {
         const meta = this.#sessions[String(room.id)];
         const agent = (room.value?.docs["pi.agent"] ?? {}) as AgentState;
@@ -5684,12 +5831,18 @@ export class NadiApp {
             },
             ...(meta?.worktree === undefined
                 ? {}
-                : { worktree: { branch: meta.worktree.branch, source: meta.worktree.source } }),
+                : {
+                      worktree: {
+                          branch: meta.worktree.branch,
+                          source: meta.worktree.source,
+                          release: meta.worktree.release,
+                      },
+                  }),
             ...scratchInfo(meta),
             // Whether a fork could get a worktree of its own.
             ...(meta === undefined
                 ? {}
-                : { inRepository: this.workspace.inRepository(agent.cwd ?? meta.cwd) }),
+                : { inRepository: this.#inHostRepository(room.id, agent.cwd ?? meta.cwd) }),
         };
     }
 
@@ -6292,7 +6445,13 @@ export class NadiApp {
     #onComputer(id: number): boolean {
         const conversation = id as unknown as ConversationId;
 
-        return this.bots.of(conversation) !== undefined || onComputer(this.cwdOf(conversation));
+        const cwd = this.cwdOf(conversation);
+
+        return (
+            this.bots.of(conversation) !== undefined ||
+            onComputer(cwd) ||
+            this.#placement(conversation, cwd) === "computer"
+        );
     }
 
     #computerBotBrowser(id: number): boolean {
@@ -6456,19 +6615,24 @@ export class NadiApp {
         | "promptHome"
         | "sharedPromptCache"
         | "essentialsSummary"
-    > {
+        | "bindSelfWorker"
+    > &
+        WorkerPromptHost {
         return {
             skills: (cwd, folders) => this.skills(cwd, folders),
             selectedSkills: this.toolPolicies.selectedSkills.bind(this.toolPolicies),
             setPreloadedSkills: (id, items) => this.#recordPreloadedSkills(id, items),
-            computerResources: (cwd, env, folders) =>
+            computerResources: (cwd, env, folders, id) =>
                 env === undefined
-                    ? this.computerResources(cwd, folders)
+                    ? this.computerResources(cwd, folders, id)
                     : this.#computerSkills.resources(env, cwd, folders),
             skillFolders: (id, ctx) => this.skillFoldersOf(id, ctx),
             skillFolderSources: () => this.#skillFolderSources(),
             promptWorkspace: (id, ctx) => this.workspace.promptWorkspace(id, ctx),
             promptHome: (id, ctx) => this.workspace.promptHome(id, ctx),
+            workerWorkspaceSection: (id) => workerWorkspaceSection(this, id),
+            bindSelfWorker: (tx, source, child, memory) =>
+                bindSelfWorker(this, tx, source, child, memory),
             sharedPromptCache: () => this.config.sharedPromptCache,
             essentialsSummary: this.#essentialsSummary.bind(this),
         };
@@ -6648,10 +6812,16 @@ export class NadiApp {
         return this.projectTrust(id, user);
     }
 
-    /** The claimed environment and its skill catalogue, never falling back to the host's filesystem. */
-    computerResources(cwd: string, folders?: HostFolders) {
+    /**
+     * The claimed environment and its skill catalogue, never falling back to the host's filesystem. A conversation's
+     * folder placed on the Computer comes first: checked there, never made or imported, under `/nadi` too.
+     */
+    computerResources(cwd: string, folders?: HostFolders, id?: ConversationId) {
         try {
-            const env = this.#providerOf(cwd)?.env(cwd);
+            const env =
+                id !== undefined && this.#placement(id, cwd) === "computer"
+                    ? this.computer.existingEnv(cwd)
+                    : this.#providerOf(cwd)?.env(cwd);
 
             if (env !== undefined) {
                 return this.#computerSkills.resources(env, cwd, folders);
@@ -6674,7 +6844,7 @@ export class NadiApp {
         const folders = await this.skillFoldersOf(id, ctx);
         const catalogue = onHost
             ? this.skillCommands(id, cwd, folders)
-            : (await this.computerResources(cwd, folders).skills(ctx)).map(
+            : (await this.computerResources(cwd, folders, id).skills(ctx)).map(
                   ({ name, description, filePath, baseDir }) => ({
                       name,
                       description,
@@ -7980,7 +8150,7 @@ export class NadiApp {
             sessionTools: this.sessionTools,
             watches: this.watches,
             repoWatches: this.repoWatches,
-            memory: this.memory,
+            memory: workerMemoryGate(this.memory, (id) => workerNativeAccess(this, id, context)),
             gallery: this.gallery,
             sessionCleanup: this.sessionCleanup,
             computerApps: {
@@ -7992,6 +8162,7 @@ export class NadiApp {
             codemodeSandbox: this.#codemodeSandbox,
             toolCheck: this.toolPolicies.check.bind(this.toolPolicies),
             inspectToolSearch: this.toolPolicies.inspectToolSearch.bind(this.toolPolicies),
+            inspectTurnTools: this.toolPolicies.inspectTurnTools.bind(this.toolPolicies),
             recheckToolEffect: this.toolPolicies.atEffect.bind(this.toolPolicies),
             limit: (key: LimitKey) => this.config.limit(key),
         };

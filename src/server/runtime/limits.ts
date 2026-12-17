@@ -159,11 +159,12 @@ const DEFINITIONS = [
         key: "codemodeTimeoutSeconds",
         group: "tools",
         unit: "seconds",
-        default: 60,
+        default: 180,
         min: 5,
         max: 3600,
         label: "Codemode script time",
-        description: "The longest one codemode script may run; a script may ask for less.",
+        description:
+            "The longest one codemode script may run, not counting waits for your approval; a script may ask for less.",
         applies: "From the next script",
     },
     {

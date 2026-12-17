@@ -940,6 +940,48 @@ export class BackgroundTasks {
         await this.#authorize(conversationId, auth);
     }
 
+    /** Upfront turn-level eligibility check reusing the exact runtime predicate. */
+    async canUseInTurn(
+        conversationId: ConversationId,
+        taskId: TaskId,
+        phase: "tool" | "generation" = "tool",
+    ): Promise<boolean> {
+        try {
+            this.#requirePrivateHostSync(conversationId);
+            await this.#authorizeTurn(conversationId, taskId, phase);
+
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    async #authorizeTurn(
+        conversationId: ConversationId,
+        taskId: TaskId,
+        phase: "tool" | "generation" = "tool",
+    ): Promise<void> {
+        const app = this.#app;
+
+        if (!(await app.isPrivateOwnerAutomationTurn(conversationId, taskId, phase))) {
+            throw new HttpError(
+                403,
+                "Background tasks require a private owner turn without guest, invite, shared, or external webhook/watch/relay input.",
+            );
+        }
+
+        const origin = app.bots.toolOrigin(conversationId);
+
+        if (origin?.bot?.main === true && origin.bot.kind === "host") {
+            if (!(await app.canDevelopOnHost(conversationId, taskId, phase))) {
+                throw new HttpError(
+                    403,
+                    "Host background runs require Om on a private owner turn.",
+                );
+            }
+        }
+    }
+
     /**
      * Full private-owner + Host + non-taint gate used across `start`, `read`, `head`, `output`, `list`, `jobs`,
      * `stop`, `stopJob`, and `controlJob`.
@@ -949,23 +991,7 @@ export class BackgroundTasks {
         const ownerId = this.#requirePrivateHostSync(conversationId, auth);
 
         if (auth?.taskId !== undefined) {
-            if (!(await app.isPrivateOwnerAutomationTurn(conversationId, auth.taskId))) {
-                throw new HttpError(
-                    403,
-                    "Background tasks require a private owner turn without guest, invite, shared, or external webhook/watch/relay input.",
-                );
-            }
-
-            const origin = app.bots.toolOrigin(conversationId);
-
-            if (origin?.bot?.main === true && origin.bot.kind === "host") {
-                if (!(await app.canDevelopOnHost(conversationId, auth.taskId))) {
-                    throw new HttpError(
-                        403,
-                        "Host background runs require Om on a private owner turn.",
-                    );
-                }
-            }
+            await this.#authorizeTurn(conversationId, auth.taskId);
 
             return ownerId;
         }
@@ -1049,7 +1075,7 @@ export class BackgroundTasks {
     ): Promise<void> {
         const judged = this.#app.guardOn()
             ? await this.#app.guard.judge("background", { action: "start", command }, cwd)
-            : judgeLiveDatabase("background", { action: "start", command }, cwd);
+            : judgeLiveDatabase("background", { action: "start", command }, cwd, this.#app.dataDir);
 
         if (judged === undefined || judged.decision.action === "allow") {
             return;

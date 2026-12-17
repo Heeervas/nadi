@@ -134,9 +134,6 @@
     }
   },
   "src/server/sessions/lifecycle/linked-sessions.ts": {
-    "max-depth": {
-      "count": 1
-    },
     "max-params": {
       "count": 2
     }

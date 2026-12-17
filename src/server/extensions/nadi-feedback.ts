@@ -20,7 +20,12 @@ const parameters = obj({
             description: "Direct ID, Codemode ID/cN, or sibling cN. Omit for manual/env reports.",
         }),
     ),
-    attachRecentFailure: opt(bool({ description: "Attach the unique recent failure" })),
+    attachRecentFailure: opt(
+        bool({
+            description:
+                "Attach the unique recent failure (errors with callIds if multiple in the newest failing round)",
+        }),
+    ),
     route: opt(
         StringEnum(["direct", "codemode", "unknown"] as const, {
             description: "How the failed tool was called",

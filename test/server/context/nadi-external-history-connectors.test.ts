@@ -44,86 +44,102 @@ const AT = "2026-11-28T01:00:00.000Z";
 const CWD = "/synthetic/project";
 const TRANSCRIPT = ".system_generated/logs/transcript.jsonl";
 
-test(
-    "verified SQLite snapshots reject nonprivate files and hard links",
-    { skip: process.platform === "win32" && "Linux EH0 snapshots cannot be bound on Windows" },
-    (t) => {
-        const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "eh0-portable-")));
-        const data = join(scratch, "data");
-        const dest = join(scratch, "backups");
-        const pointer = join("generations", "20261204T000000.000000Z");
-        const copy = join(dest, pointer, "0001.db");
-        const sourcePath = join(scratch, "state.db");
-        const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+test("EH0 profile snapshots enforce path binding, text pointer limits, POSIX privacy and link count", async (t) => {
+    const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "eh0-portable-")));
+    const data = join(scratch, "data");
+    const dest = join(scratch, "backups");
+    const pointer = "generations/20261204T000000.000000Z";
+    const latest = join(dest, "latest");
+    const copy = join(dest, pointer, "0001.db");
+    const sourcePath = join(scratch, "profiles", "MixedCase", "state.db");
+    const windows = process.platform === "win32";
+    const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
-        t.after(() => rmSync(scratch, { recursive: true, force: true }));
-        mkdirSync(data);
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    mkdirSync(data);
 
-        for (const dir of [dest, join(dest, "generations"), dirname(copy)]) {
-            mkdirSync(dir, { mode: 0o700 });
-        }
+    for (const dir of [dest, join(dest, "generations"), dirname(copy)]) {
+        mkdirSync(dir, { mode: 0o700 });
+    }
 
-        const built = new DatabaseSync(copy);
+    const built = new DatabaseSync(copy);
 
-        try {
-            built.exec(
-                "CREATE TABLE fixture (value TEXT); INSERT INTO fixture VALUES ('snapshot');",
-            );
-        } finally {
-            built.close();
-        }
+    try {
+        built.exec("CREATE TABLE fixture (value TEXT); INSERT INTO fixture VALUES ('snapshot');");
+    } finally {
+        built.close();
+    }
 
-        chmodSync(copy, 0o600);
+    chmodSync(copy, 0o600);
 
-        const bytes = readFileSync(copy);
+    const bytes = readFileSync(copy);
 
-        writeFileSync(
-            join(dest, pointer, "manifest.json"),
-            JSON.stringify({
-                timestamp: AT,
-                databases: [
-                    {
-                        label: "state.db",
-                        file: "0001.db",
-                        status: "verified",
-                        size_bytes: bytes.length,
-                        sha256: digest(bytes),
-                        source_path_sha256: digest(sourcePath),
-                    },
-                ],
-            }),
-            { mode: 0o600 },
-        );
-        symlinkSync(pointer, join(dest, "latest"), "dir");
-        const source = putSource(new ConfigStore(data), data, {
-            id: "snapshot",
-            enabled: true,
-            harness: "hermes-sqlite",
-            mode: "snapshot",
-            path: sourcePath,
-            snapshotDir: dest,
-        });
-        const open = () => snapshotFile(source, data, () => {});
-        const view = open();
+    writeFileSync(
+        join(dest, pointer, "manifest.json"),
+        JSON.stringify({
+            timestamp: AT,
+            databases: [
+                {
+                    label: "profiles/MixedCase/state.db",
+                    file: "0001.db",
+                    status: "verified",
+                    size_bytes: bytes.length,
+                    sha256: digest(bytes),
+                    source_path_sha256: digest(windows ? sourcePath.toLowerCase() : sourcePath),
+                },
+            ],
+        }),
+        { mode: 0o600 },
+    );
+    writeFileSync(latest, pointer + "\n", { mode: 0o600 });
+    const source = putSource(new ConfigStore(data), data, {
+        id: "snapshot",
+        enabled: true,
+        harness: "hermes-sqlite",
+        mode: "snapshot",
+        path: sourcePath,
+        snapshotDir: dest,
+    });
+    const open = () => snapshotFile(source, data, () => {});
 
-        assert.equal(view.resolution.resolvedMode, "snapshot");
+    assert.equal(source.snapshotLabel, "profiles/MixedCase/state.db");
+    const view = open();
 
-        const db = new DatabaseSync(view.path, { readOnly: true });
+    assert.equal(view.resolution.resolvedMode, "snapshot");
 
-        try {
-            assert.equal(db.prepare("SELECT value FROM fixture").get()?.value, "snapshot");
-        } finally {
-            db.close();
-        }
+    const db = new DatabaseSync(view.path, { readOnly: true });
 
+    try {
+        assert.equal(db.prepare("SELECT value FROM fixture").get()?.value, "snapshot");
+    } finally {
+        db.close();
+    }
+
+    const platform = t.mock.property(process, "platform", "win32");
+
+    await assert.rejects(probeSource({ ...source, snapshotDir: undefined }, data), /snapshotDir/);
+    platform.mock.restore();
+
+    const other = windows ? sourcePath + ".other" : sourcePath.toLowerCase();
+
+    assert.throws(
+        () => snapshotFile({ ...source, path: other }, data, () => {}),
+        /source is unavailable/i,
+    );
+    writeFileSync(latest, pointer.padEnd(129));
+    assert.throws(open, /source is unavailable/i);
+    writeFileSync(latest, pointer.padEnd(128));
+    open();
+
+    if (!windows) {
         chmodSync(copy, 0o644);
         assert.throws(open, /source is unavailable/i);
         chmodSync(copy, 0o600);
+    }
 
-        linkSync(copy, join(dest, "unverified-link.db"));
-        assert.throws(open, /source is unavailable/i);
-    },
-);
+    linkSync(copy, join(dest, "unverified-link.db"));
+    assert.throws(open, /source is unavailable/i);
+});
 
 type Row = { role: string; text: string; at?: number };
 type Match = Row & { sessionId: string; anchorId: string };
@@ -202,7 +218,7 @@ test("external history validates Windows path components before normalizing", (t
     }
 });
 
-test("Windows refuses Linux EH0 sources without relaxing the source binding", (t) => {
+test("Windows requires snapshotDir even when Hermes mode defaults to live", (t) => {
     const scratch = mkdtempSync(join(tmpdir(), "eh0-windows-"));
     const config = new ConfigStore(scratch);
 
@@ -214,11 +230,9 @@ test("Windows refuses Linux EH0 sources without relaxing the source binding", (t
                 id: "snapshot",
                 enabled: true,
                 harness: "hermes-sqlite",
-                mode: "snapshot",
                 path: String.raw`C:\History\state.db`,
-                snapshotDir: String.raw`C:\Backups`,
             }),
-        /Linux EH0 snapshots cannot be bound to a Windows source path/,
+        /snapshotDir/,
     );
 });
 

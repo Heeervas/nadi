@@ -13,7 +13,7 @@ import {
 import assert from "node:assert/strict";
 import { captureTrialRuntime } from "../../../../src/server/extensions/nadi-evals/trial-runtime.ts";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
-import { join, win32 } from "node:path";
+import { basename, join, win32 } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import type { Message } from "@earendil-works/pi-ai";
 import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
@@ -428,13 +428,24 @@ test("workspaceFile resolves eval:// logical cwd against env.cwd while keeping g
     assert.equal(uploadLookups, 0);
 });
 
-test("Host vision reads its own upload and workspace, not another chat's upload or external files", async (t) => {
+test("Host vision reads outside its workspace only in the owner's private turns, never Nadi's data or credentials", async (t) => {
     const { app, computer, state, ask } = await visionApp(t);
     const folder = join(root, `host-${crypto.randomUUID()}`);
+    const secrets = [
+        join(app.dataDir, "pic.png"),
+        join(computer, ".env.d", "pic.png"),
+        join(computer, "auth.json"),
+    ];
 
     mkdirSync(folder);
+    mkdirSync(join(computer, ".env.d"));
     writeFileSync(join(folder, "pic.png"), png);
     writeFileSync(join(computer, "outside.png"), png);
+
+    for (const secret of secrets) {
+        writeFileSync(secret, png);
+    }
+
     symlinkSync(computer, join(folder, "link"), process.platform === "win32" ? "junction" : "dir");
     const id = await newSession(app, folder);
     const other = await newSession(app, folder);
@@ -445,9 +456,145 @@ test("Host vision reads its own upload and workspace, not another chat's upload 
     assert.match(await ask(id, path), /^Described by faux\/faux-vision:/);
     assert.match(await ask(id, "pic.png"), /^Described by faux\/faux-vision:/);
     assert.match(await ask(id, foreign), /not an attachment of this conversation/);
+    assert.match(await ask(id, join(computer, "outside.png")), /^Described by faux\/faux-vision:/);
+    assert.match(await ask(id, "link/outside.png"), /^Described by faux\/faux-vision:/);
+
+    for (const secret of secrets) {
+        assert.match(await ask(id, secret), /private to Nadi/, secret);
+    }
+
+    // A Group's hand-off, or any turn that is not the owner's own automation, keeps to the workspace.
+    t.mock.method(app, "isPrivateOwnerAutomationTurn", async () => false);
     assert.match(await ask(id, join(computer, "outside.png")), /outside this session's workspace/);
-    assert.match(await ask(id, "link/outside.png"), /outside this session's workspace/);
-    assert.equal(state.questions.length, 2);
+    assert.match(await ask(id, "pic.png"), /^Described by faux\/faux-vision:/);
+    assert.equal(state.questions.length, 5);
+});
+
+test("vision stays with the chat's provider family: its own image model, or a clear refusal", async (t) => {
+    const { app, computer, state } = await visionApp(t);
+    const id = await newSession(app, computer);
+    const image = { type: "image" as const, mimeType: "image/png", data: png.toString("base64") };
+    const getModel = app.models.getModel.bind(app.models);
+    // The same faux backend under a routed id: another provider family than `faux/faux-vision`.
+    let routed = { ...getModel("faux", "faux-1")!, id: "route/faux-1", input: ["text"] };
+
+    t.mock.method(app, "agentState", async () => ({
+        model: { provider: "faux", modelId: routed.id },
+    }));
+    t.mock.method(app.models, "getModel", (provider: string, model: string) =>
+        model === routed.id ? routed : getModel(provider, model),
+    );
+    const analyze = imageAnalyzer(app);
+
+    assert.match(
+        JSON.stringify(await analyze(id, image, "Text only?")),
+        /served by another provider than this chat's model, which cannot read images/,
+    );
+    assert.deepEqual(state.questions, [], "nothing crossed providers");
+    routed = { ...routed, input: ["text", "image"] };
+    assert.deepEqual(await analyze(id, image, "Own?"), {
+        ok: true,
+        text: "A small picture, seen by route/faux-1.",
+        model: "faux/route/faux-1",
+        fellBack: false,
+    });
+
+    // Describe mode says why an attachment went undescribed, and sends nothing to the other provider.
+    routed = { ...routed, input: ["text"] };
+    await app.setFunctionModel(owner(app), "visionMode", "describe");
+    const described = await newSession(app, computer);
+
+    await upload(app, described);
+    assert.deepEqual(await notes(app, described), [
+        "failed (the vision model is served by another provider than this chat's model, which cannot read images: give this bot its own vision model, or use an image-capable model); description unavailable",
+    ]);
+    assert.equal(state.captions, 0);
+});
+
+for (const place of ["Host", "Computer"]) {
+    test(`${place} vision reads a resent upload through a deleted fork`, async (t) => {
+        const { app, ask, state, computer } = await visionApp(t);
+        const me = owner(app);
+        const parent = await newSession(app, place === "Computer" ? computer : undefined);
+        const original = await upload(app, parent);
+        const path = place === "Host" ? original : (await uploads(app, parent))[0]!;
+        const entries = await app.transcripts.allEntries(parent, false);
+        const { id: child } = await app.commands.resend(parent, me, {
+            entryId: entries.findLast((entry) => entry.kind === "user")!.id,
+        });
+
+        await (await app.conversation(child)).waitForIdle(context);
+        assert.match(await ask(child, path, "First?"), /^Described by faux\/faux-vision:/);
+
+        const childUpload = await upload(app, child);
+        const childPath = place === "Host" ? childUpload : (await uploads(app, child)).at(-1)!;
+
+        assert.match(await ask(parent, childPath), /not an attachment/);
+
+        const replies = await app.transcripts.allEntries(child, false);
+        const { id: grandchild } = await app.commands.fork(child, me, {
+            entryId: replies.findLast((entry) => entry.kind === "assistant")!.id,
+        });
+
+        await app.commands.updateSession(child, me, { archived: true });
+        const [removed] = await app.sessionCleanup.remove(me.id, [Number(child)]);
+
+        assert.equal(removed?.done, true);
+        assert.match(await ask(grandchild, path, "Second?"), /^Described by faux\/faux-vision:/);
+        assert.equal(state.questions.at(-1), "faux-vision: Second?");
+        assert.match(
+            await ask(grandchild, childPath, "Child?"),
+            /^Described by faux\/faux-vision:/,
+        );
+        assert.equal(state.questions.at(-1), "faux-vision: Child?");
+
+        if (place === "Host") {
+            const sub = join(app.workspace.uploadDirectory(parent), "sub");
+            const nested = join(sub, basename(path));
+
+            mkdirSync(sub);
+            writeFileSync(nested, png);
+            assert.match(await ask(grandchild, nested), /not an attachment/);
+        }
+    });
+}
+
+test("Computer uploads use the nearest recorded copy; Host paths select the exact ancestor", async () => {
+    const cwd = join(root, crypto.randomUUID());
+    const env = new NodeExecutionEnv({ cwd });
+    const parent = 1 as ConversationId;
+    const child = 2 as ConversationId;
+    const id = 3 as ConversationId;
+    const read = (file: string, onHost: boolean) =>
+        workspaceFile(
+            {
+                cwdOf: () => cwd,
+                dataDir: cwd,
+                onHost: () => onHost,
+                uploadLineage: () => [id, child, parent],
+                conversationUpload: async (ownerId, name) => {
+                    if (ownerId === child) {
+                        return otherPng;
+                    }
+
+                    return ownerId === parent && name === "pic.png" ? png : undefined;
+                },
+            },
+            env,
+            id,
+            file,
+            { accept() {}, tooLarge: "too large" },
+            context,
+        );
+    const folder = join(cwd, "uploads", String(parent));
+
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(cwd, "uploads", "pic.png"), png);
+    writeFileSync(join(folder, "pic.png"), otherPng);
+    writeFileSync(join(folder, "missing.png"), png);
+    assert.deepEqual((await read("uploads/pic.png", false)).bytes, otherPng);
+    assert.deepEqual((await read(join(folder, "pic.png"), true)).bytes, png);
+    await assert.rejects(read(join(folder, "missing.png"), true), /not an attachment/);
 });
 
 test("Host Om gets an on-demand stub and can ask the vision tool about its upload", async (t) => {

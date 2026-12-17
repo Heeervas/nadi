@@ -1,10 +1,10 @@
 /**
- * The bot's hop from the composer perch into the session's `.topbar-face`: it crouches, jumps toward you with a 3D
- * turn, and squashes into place. A live `<Face>` travels (a still copy of the perch covers its first frames) and the
- * page cross-fades under it. The path and the squash are Web Animations of transforms, which the browser's compositor
- * runs, so a busy page does not make the bot stutter; only the turn is drawn from script. Navigation never waits for
- * the animation: the route changes within a frame or two, once the old page is captured (`SWITCH_MS` at most). Every
- * way out restores `.topbar-face`.
+ * The bot's hop from the composer perch into the session's header face (`.topbar-face`, the active mobile carousel
+ * tab, or the active desktop pane tab): it crouches, jumps toward you with a 3D turn, and squashes into place. A live
+ * `<Face>` travels (a still copy of the perch covers its first frames) and the page cross-fades under it. The path and
+ * the squash are Web Animations of transforms, which the browser's compositor runs, so a busy page does not make the
+ * bot stutter; only the turn is drawn from script. Navigation never waits for the animation: the route changes within
+ * a frame or two, once the old page is captured (`SWITCH_MS` at most). Every way out restores the header face.
  */
 import { h, render } from "preact";
 import { prefs, reducedMotion } from "../appearance/theme.js";
@@ -216,15 +216,138 @@ function landingPose(k) {
     return [1 + 0.24 * wobble, 1 - 0.3 * wobble];
 }
 
+/** Whether a candidate header face is visible and unclipped inside any scrollable tab strip. */
+function isVisibleFace(face) {
+    const rect = face.getBoundingClientRect();
+
+    if (rect.width < 8 || rect.height < 8) {
+        return false;
+    }
+
+    const clip = face.closest(".chat-carousel-wrap, .pane-tabs-strip")?.getBoundingClientRect();
+
+    if (!clip) {
+        return true;
+    }
+
+    const centerX = rect.left + rect.width / 2;
+
+    return centerX >= clip.left && centerX <= clip.right;
+}
+
+/**
+ * Resolve the session's landing face across single-chat topbar, mobile carousel, and desktop panes.
+ * Returns `{ face, bar }` when visible, `"unavailable"` when the destination header has no visible
+ * face (narrow split-pane tabs or still clipped), or `null` while the session header is still loading.
+ */
+function findLandingTarget(targetId) {
+    if (!Number.isSafeInteger(targetId)) {
+        return "unavailable";
+    }
+
+    const selectors = [
+        ".topbar .topbar-face .nadi-face",
+        `.topbar.has-carousel .chat-slide.current[data-id="${targetId}"] .chat-tab-face .nadi-face`,
+        `.session-pane[data-active][data-id="${targetId}"] .pane-tab-item.selected[data-tab-id="${targetId}"] .pane-head-face .nadi-face`,
+    ];
+
+    for (const selector of selectors) {
+        const face = document.querySelector(selector);
+
+        if (!face) {
+            continue;
+        }
+
+        if (!isVisibleFace(face)) {
+            face.closest(".pane-tab-item")?.scrollIntoView({
+                block: "nearest",
+                inline: "nearest",
+            });
+        }
+
+        if (isVisibleFace(face)) {
+            return {
+                face,
+                bar: face.closest(".topbar, .session-pane-head") ?? face.parentElement,
+            };
+        }
+
+        return "unavailable";
+    }
+
+    const tabs = document.querySelector(".session-pane-tabs");
+
+    if (tabs && tabs.getBoundingClientRect().height > 0) {
+        return "unavailable";
+    }
+
+    return null;
+}
+
+function settleLanding(hop, flight) {
+    if (!isVisibleFace(flight.header)) {
+        return false;
+    }
+
+    // The header already shows what the session is doing: working after a send, else its own state.
+    hop.show(flight.header.dataset.state);
+
+    const settled = centerOf(flight.header.getBoundingClientRect());
+    const moved =
+        Math.hypot(settled.x - flight.to.x, settled.y - flight.to.y) > 1 ||
+        Math.abs(settled.width - flight.to.width) > 1;
+
+    // The page settled under the flight: finish where the header face is now.
+    if (moved) {
+        flight.jump.path.cancel();
+        hop.place(settled);
+    }
+
+    return true;
+}
+
+function advanceFlight(hop, flight, timing, end) {
+    if (!flight.header.isConnected) {
+        return end();
+    }
+
+    const time = flight.jump.shape.currentTime ?? 0;
+    const u = span(time, 0, timing.flight);
+
+    if (u < 1) {
+        hop.turn(Math.PI * 2 * smooth(span(u, 0.18, 0.82)), -0.22 * (1 - u));
+
+        return true;
+    }
+
+    if (!flight.landed) {
+        flight.landed = true;
+
+        if (!settleLanding(hop, flight)) {
+            return end();
+        }
+    }
+
+    hop.turn(Math.PI * 2, 0);
+
+    if (time < timing.flight + timing.landing) {
+        return true;
+    }
+
+    delete document.documentElement.dataset.botLanding;
+    hop.layer.style.opacity = "0";
+    setTimeout(end, FADE_MS);
+
+    return false;
+}
+
 /**
  * The hop's cues, checked every frame: crouch on the perch, wait for the session's header face, jump, turn, arrive.
  * `end` is called when it has landed or can no longer land.
  */
 function animate(hop, from, timing, targetId, end) {
     let start;
-    let jump;
-    let to;
-    let landed = false;
+    let flight = null;
     let arrived = false;
 
     return function frame(now) {
@@ -234,73 +357,40 @@ function animate(hop, from, timing, targetId, end) {
         }
 
         const here = store.state.conversationId === targetId && !store.state.profileDraft;
-        const elsewhere = !here && (arrived || store.state.conversationId !== null);
 
-        if (elsewhere) {
+        if (!here && (arrived || store.state.conversationId !== null)) {
             return end();
         }
 
         arrived ||= here;
         hop.takeOver();
 
-        const header = arrived && document.querySelector(".topbar .topbar-face .nadi-face");
+        if (flight) {
+            return advanceFlight(hop, flight, timing, end);
+        }
 
-        if (!jump) {
-            if (now - start >= timing.crouch && header) {
-                to = centerOf(header.getBoundingClientRect());
-                jump = hop.jump(
-                    from,
-                    to,
-                    header.closest(".topbar").getBoundingClientRect(),
-                    timing,
-                );
+        const elapsed = now - start;
+
+        if (arrived && elapsed >= timing.crouch) {
+            const target = findLandingTarget(targetId);
+
+            if (target === "unavailable") {
+                return end();
+            }
+
+            if (target) {
+                const to = centerOf(target.face.getBoundingClientRect());
+                const jump = hop.jump(from, to, target.bar.getBoundingClientRect(), timing);
+
+                flight = { header: target.face, to, jump, landed: false };
 
                 return true;
             }
-
-            hop.turn(0, -0.22 * smooth(span(now - start, 0, timing.crouch)));
-
-            return now - start > timing.crouch + SEEK_MS ? end() : true;
         }
 
-        if (!header) {
-            return end();
-        }
+        hop.turn(0, -0.22 * smooth(span(elapsed, 0, timing.crouch)));
 
-        const time = jump.shape.currentTime ?? 0;
-        const u = span(time, 0, timing.flight);
-
-        if (u < 1) {
-            hop.turn(Math.PI * 2 * smooth(span(u, 0.18, 0.82)), -0.22 * (1 - u));
-
-            return true;
-        }
-
-        if (!landed) {
-            landed = true;
-            // The header already shows what the session is doing: working after a send, else its own state.
-            hop.show(header.dataset.state);
-
-            const settled = centerOf(header.getBoundingClientRect());
-
-            // The page settled under the flight: finish where the header face is now.
-            if (Math.hypot(settled.x - to.x, settled.y - to.y) > 1) {
-                jump.path.cancel();
-                hop.place(settled);
-            }
-        }
-
-        hop.turn(Math.PI * 2, 0);
-
-        if (time < timing.flight + timing.landing) {
-            return true;
-        }
-
-        delete document.documentElement.dataset.botLanding;
-        hop.layer.style.opacity = "0";
-        setTimeout(end, FADE_MS);
-
-        return false;
+        return elapsed > timing.crouch + SEEK_MS ? end() : true;
     };
 }
 

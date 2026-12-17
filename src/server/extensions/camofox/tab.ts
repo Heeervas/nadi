@@ -230,18 +230,22 @@ export class CamofoxTab implements BrowserTab {
         const signal = actionSignal(options.signal, this.#admission);
 
         try {
-            const reply = await this.#client.call<{ result: T; state: RecordState }>(
-                `${this.#path}/${name}`,
-                {
-                    body,
-                    ...(signal === undefined ? {} : { signal }),
-                    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-                    ...(uncertain === undefined ? {} : { uncertain }),
-                },
-            );
+            const reply = await this.#client.call<{
+                result: T;
+                state?: RecordState;
+                ack?: boolean;
+            }>(`${this.#path}/${name}`, {
+                body,
+                ...(signal === undefined ? {} : { signal }),
+                ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+                ...(uncertain === undefined ? {} : { uncertain }),
+            });
 
             this.#admission?.throwIfAborted();
-            this.#accept(reply.state);
+
+            if (reply.ack !== true && reply.state !== undefined) {
+                this.#accept(reply.state);
+            }
 
             return reply.result;
         } catch (error) {

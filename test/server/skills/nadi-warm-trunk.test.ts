@@ -145,7 +145,14 @@ test("the loopback prompt keeps the selected preload ahead of project edits; fre
     const preload = section(first);
 
     assert.match(preload ?? "", /alpha body/);
+    assert.match(preload!, /Do not read their SKILL\.md again/);
     assert.doesNotMatch(preload!, /beta body/);
+    // The skills list marks the preloaded skill, not the other.
+    assert.match(
+        first,
+        /- alpha \(already preloaded above — do not re-read SKILL\.md\): alpha catalogue/,
+    );
+    assert.match(first, /- beta: beta catalogue/);
 
     for (const key of ["project_context", "environment"]) {
         assert.ok(

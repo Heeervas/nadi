@@ -10,10 +10,12 @@ import {
     readdirSync,
     readFileSync,
     readlinkSync,
+    realpathSync,
     rmSync,
     symlinkSync,
     writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -31,10 +33,18 @@ type Receipt = {
     size_bytes: number;
 };
 
+const windows = process.platform === "win32";
+const published = windows ? [".lock", "generations", "latest"] : ["generations", "latest"];
+
+function latestTarget(path: string) {
+    return windows ? readFileSync(path, "utf8").trim() : readlinkSync(path);
+}
+
 function fixture() {
-    const root = mkdtempSync("/tmp/eh0-test.");
-    const dest = join(root, "backup ? #");
-    const db = join(root, "state ? #.db");
+    const root = mkdtempSync(join(tmpdir(), "EH0-test."));
+    const suffix = windows ? " #" : " ? #";
+    const dest = join(root, "backup" + suffix);
+    const db = join(root, "state" + suffix + ".db");
     const args = [script, "--dest", dest, "--json", "--min-free-mb", "0"];
     const source = ["--source", `state=${db}`];
 
@@ -139,7 +149,7 @@ test("backs up an active WAL writer's committed prefix including its FTS5 state"
         worker.postMessage("stop");
         assert.deepEqual(await exited, [0]);
         assert.equal(commits.length, 2);
-        const latest = join(f.dest, "latest");
+        const latest = join(f.dest, latestTarget(join(f.dest, "latest")));
         const manifest = JSON.parse(readFileSync(join(latest, "manifest.json"), "utf8"));
         const [entry] = manifest.databases;
         const snapshot = join(latest, entry.file);
@@ -173,12 +183,70 @@ test("publishes each generation and keeps only the two most recent", () => {
             const { generation } = JSON.parse(run.stdout) as Receipt;
 
             history.push(generation);
-            assert.equal(readlinkSync(join(f.dest, "latest")), `generations/${generation}`);
+            assert.equal(latestTarget(join(f.dest, "latest")), `generations/${generation}`);
             assert.deepEqual(f.generations(), history.slice(-2));
         }
     } finally {
         f.close();
     }
+});
+
+test("Windows text publication rotates and a failed replace preserves the last good snapshot", (t) => {
+    const f = fixture();
+
+    t.after(f.close);
+    seed(f.db);
+    // Exercise the exporter on POSIX too, substituting only the Windows lock primitive.
+    const driver = `
+import os, runpy, sys, types
+fail = sys.argv.pop(1) == "fail"
+sys.argv.pop(0)
+main = runpy.run_path(sys.argv[0])["main"]
+if os.name != "nt":
+    import fcntl
+    main.__globals__.update(IS_WINDOWS=True, msvcrt=types.SimpleNamespace(
+        locking=fcntl.lockf, LK_NBLCK=fcntl.LOCK_EX | fcntl.LOCK_NB))
+replace = os.replace
+def publish(src, dst):
+    if fail and src.name == "latest":
+        raise PermissionError("pointer busy")
+    replace(src, dst)
+os.replace = publish
+sys.exit(main())
+`;
+    const run = (action: string) =>
+        spawnSync("python3", ["-c", driver, action, ...f.args, ...f.source], {
+            encoding: "utf8",
+            timeout: 20000,
+        });
+    const latest = join(f.dest, "latest");
+
+    for (let i = 0; i < 2; i++) {
+        const result = run("publish");
+
+        assert.equal(result.status, 0, result.stderr || result.stdout);
+        const { generation } = JSON.parse(result.stdout);
+
+        assert.equal(readFileSync(latest, "utf8"), "generations/" + generation + "\n");
+        assert.equal(JSON.parse(f.run("--status").stdout).generation, generation);
+    }
+
+    const before = f.generations();
+
+    assert.equal(before.length, 2);
+    const manifest = join(f.dest, "generations", before[1]!, "manifest.json");
+    const [entry] = JSON.parse(readFileSync(manifest, "utf8")).databases;
+
+    assert.equal(
+        entry.source_path_sha256,
+        createHash("sha256").update(realpathSync.native(f.db).toLowerCase()).digest("hex"),
+    );
+    const failed = run("fail");
+
+    assert.equal(failed.status, 1, failed.stderr);
+    assert.match(JSON.parse(failed.stdout).error, /pointer busy/);
+    assert.deepEqual(f.generations(), before);
+    assert.equal(JSON.parse(f.run("--status").stdout).generation, before.at(-1));
 });
 
 test("a partial multi-DB failure or insufficient space preserves both prior generations", () => {
@@ -205,7 +273,7 @@ test("a partial multi-DB failure or insufficient space preserves both prior gene
         assert.equal(full.status, 1, full.stderr || full.stdout);
         assert.match(JSON.parse(full.stdout).error, /insufficient free space/i);
         assert.deepEqual(f.generations(), before);
-        assert.deepEqual(readdirSync(f.dest).sort(), ["generations", "latest"]);
+        assert.deepEqual(readdirSync(f.dest).sort(), published);
         const status = f.run("--status");
         const receipt = JSON.parse(status.stdout) as Receipt;
 
@@ -227,27 +295,35 @@ test("Hermes discovery refuses an escaping source symlink and writes private all
 
     try {
         mkdirSync(profile, { recursive: true });
-        seed(f.db);
-        symlinkSync(f.db, link);
-        const refused = f.run("--hermes-root", root);
 
-        assert.equal(refused.status, 1, refused.stderr || refused.stdout);
-        assert.match(JSON.parse(refused.stdout).error, /symlink/i);
-        assert.ok(!existsSync(f.dest));
-        rmSync(link);
+        if (!windows) {
+            seed(f.db);
+            symlinkSync(f.db, link);
+            const refused = f.run("--hermes-root", root);
+
+            assert.equal(refused.status, 1, refused.stderr || refused.stdout);
+            assert.match(JSON.parse(refused.stdout).error, /symlink/i);
+            assert.ok(!existsSync(f.dest));
+            rmSync(link);
+        }
+
         seed(join(root, "lcm.db"));
         seed(join(profile, "response_store.db"));
         writeFileSync(join(profile, "unlisted.db"), "not SQLite");
         const run = f.run("--hermes-root", root);
 
         assert.equal(run.status, 0, run.stderr || run.stdout);
-        const latest = join(f.dest, readlinkSync(join(f.dest, "latest")));
+        const latest = join(f.dest, latestTarget(join(f.dest, "latest")));
         const manifest = JSON.parse(readFileSync(join(latest, "manifest.json"), "utf8"));
 
         assert.deepEqual(
             manifest.databases.map((entry: { label: string }) => entry.label),
             ["lcm.db", "profiles/example/response_store.db"],
         );
+
+        if (windows) {
+            return;
+        }
 
         for (const dir of [f.dest, join(f.dest, "generations"), latest]) {
             assert.equal(lstatSync(dir).mode & 0o777, 0o700, dir);
@@ -278,7 +354,7 @@ test("discovered labels can grow but cannot disappear without an explicit overri
         assert.equal(added.status, 0, added.stderr || added.stdout);
         assert.equal(JSON.parse(added.stdout).verified_count, 2);
         const before = f.generations();
-        const pointer = readlinkSync(latest);
+        const pointer = latestTarget(latest);
 
         rmSync(old);
         const missing = f.run(...source);
@@ -286,12 +362,12 @@ test("discovered labels can grow but cannot disappear without an explicit overri
         assert.equal(missing.status, 1, missing.stderr || missing.stdout);
         assert.match(JSON.parse(missing.stdout).error, /missing.*lcm\.db/i);
         assert.deepEqual(f.generations(), before);
-        assert.equal(readlinkSync(latest), pointer);
+        assert.equal(latestTarget(latest), pointer);
         const override = f.run(...source, "--allow-missing-sources");
 
         assert.equal(override.status, 0, override.stderr || override.stdout);
         assert.equal(JSON.parse(override.stdout).verified_count, 1);
-        assert.notEqual(readlinkSync(latest), pointer);
+        assert.notEqual(latestTarget(latest), pointer);
     } finally {
         f.close();
     }
@@ -308,16 +384,16 @@ test("a 72-hour publication interval skips a recent generation and allows an old
 
         assert.equal(first.status, 0, first.stderr || first.stdout);
         const before = f.generations();
-        const pointer = readlinkSync(latest);
+        const pointer = latestTarget(latest);
         const recent = f.run(...gated);
 
         assert.equal(recent.status, 0, recent.stderr || recent.stdout);
         assert.equal(JSON.parse(recent.stdout).skipped, true);
         assert.deepEqual(f.generations(), before);
-        assert.equal(readlinkSync(latest), pointer);
+        assert.equal(latestTarget(latest), pointer);
 
         // Age only the synthetic manifest; do not wait or change the host clock.
-        const path = join(latest, "manifest.json");
+        const path = join(f.dest, pointer, "manifest.json");
         const manifest = JSON.parse(readFileSync(path, "utf8"));
 
         manifest.timestamp = new Date(Date.now() - 73 * 3_600_000).toISOString();
@@ -327,7 +403,7 @@ test("a 72-hour publication interval skips a recent generation and allows an old
         assert.equal(due.status, 0, due.stderr || due.stdout);
         assert.notEqual(JSON.parse(due.stdout).skipped, true);
         assert.equal(f.generations().length, 2);
-        assert.notEqual(readlinkSync(latest), pointer);
+        assert.notEqual(latestTarget(latest), pointer);
     } finally {
         f.close();
     }
@@ -342,7 +418,7 @@ test("a zero-byte truncated source cannot displace either good generation", () =
         assert.equal(f.run(...f.source).status, 0);
         assert.equal(f.run(...f.source).status, 0);
         const before = f.generations();
-        const pointer = readlinkSync(latest);
+        const pointer = latestTarget(latest);
 
         writeFileSync(f.db, "");
         const truncated = f.run(...f.source);
@@ -350,8 +426,8 @@ test("a zero-byte truncated source cannot displace either good generation", () =
         assert.equal(truncated.status, 1, truncated.stderr || truncated.stdout);
         assert.match(JSON.parse(truncated.stdout).error, /state.*zero-byte/i);
         assert.deepEqual(f.generations(), before);
-        assert.equal(readlinkSync(latest), pointer);
-        assert.deepEqual(readdirSync(f.dest).sort(), ["generations", "latest"]);
+        assert.equal(latestTarget(latest), pointer);
+        assert.deepEqual(readdirSync(f.dest).sort(), published);
     } finally {
         f.close();
     }

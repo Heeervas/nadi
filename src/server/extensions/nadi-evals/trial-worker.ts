@@ -641,9 +641,9 @@ async function generation(
     };
 }
 
-function botLease({ botTrial, effective }: FrozenConfig): ConversationEnvOptions {
+function trialLease({ botTrial, effective, minimalRuntime }: FrozenConfig): ConversationEnvOptions {
     if (!botTrial) {
-        return {};
+        return { runtime: minimalRuntime };
     }
 
     const { extensions: _owners, ...lease } = botTrial;
@@ -708,7 +708,7 @@ async function askTrial(
         })),
         visionModel,
         classifyModel,
-        ...botLease(config),
+        ...trialLease(config),
         admitClassifier: budget.admitClassifier.bind(budget),
     });
 

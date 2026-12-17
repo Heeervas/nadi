@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { excerpt, invalidHandle, MAX_BYTES, type HistoryBudget } from "../bounds.ts";
+import { excerpt, expiredCursor, invalidHandle, MAX_BYTES, type HistoryBudget } from "../bounds.ts";
 import { openJsonl, type Candidate, type EntryWalk } from "./jsonl-files.ts";
 import { anchored, type JsonlConnector, type SearchDecoder } from "./jsonl-reader.ts";
 import { JsonlStream } from "./jsonl-stream.ts";
@@ -22,8 +22,8 @@ type Scan = {
     resume?: Position;
 };
 
-const MAX_PAUSED = 8;
-const PAUSED_MS = 120_000;
+const MAX_PAUSED = 32;
+const PAUSED_MS = 600_000;
 const paused = new Map<string, { scan: Scan; expires: number }>();
 
 type SearchRow = Exclude<ReturnType<SearchDecoder>, null | undefined | "unreadable">;
@@ -214,7 +214,11 @@ async function resumeScan(
 
     const entry = paused.get(position);
 
-    if (entry?.scan.root !== root || entry.scan.connector !== connector) {
+    if (!entry) {
+        throw expiredCursor();
+    }
+
+    if (entry.scan.root !== root || entry.scan.connector !== connector) {
         throw invalidHandle();
     }
 

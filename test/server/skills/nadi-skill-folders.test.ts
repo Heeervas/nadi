@@ -1,6 +1,6 @@
 // Extra skill folders without an app: precedence, the add-time refusals, the Computer translation and scan.
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
@@ -10,7 +10,9 @@ import { skillsIn } from "../../../src/server/work/files/env-files.ts";
 import {
     checkFolderList,
     computerFolders,
+    detectSkillFolders,
     FOLDER_LIMITS,
+    folderStatus,
     usableFolders,
 } from "../../../src/server/nadi/skills/skill-folders.ts";
 import { loadSessionSkills } from "../../../src/server/nadi/skills/skills.ts";
@@ -167,4 +169,113 @@ test("Computer folders go through the longest bind; an unbound or unreadable one
     assert.deepEqual(await of([builder, locked]), ["coaching"]);
     assert.deepEqual([...skills.unreadable], [locked]);
     assert.deepEqual(await of([join(profiles, "reviewer")]), ["taxes"]);
+});
+
+function detectMockApp(saved: string[]) {
+    return {
+        config: {
+            skillFolders: { revision: 1, folders: saved },
+            saveSkillFolders: () => {},
+            externalSkillsDir: undefined,
+            saveExternalSkillsDir: () => {},
+            trustedSkillSources: [],
+        },
+        skillSources: () => ({
+            agentDir: places.agentDir,
+            home,
+            settingsPaths: [],
+            defaultProjectTrust: "never" as const,
+        }),
+        skillFolderPlaces: () => places,
+        defaultSkillDirs: () => defaults,
+        computerSkillBinds: async () => [],
+        computerSkillsUnreadable: () => new Set<string>(),
+        checkSkillFolders: () => [],
+        invalidateSkillPickers: () => {},
+    };
+}
+
+test("detectSkillFolders finds known harness libraries, skips symlinks and __pycache__ overflow, and marks built-in/saved", () => {
+    skill(join(home, ".hermes", "skills"), "hermes-a");
+    skill(join(home, ".claude", "skills"), "claude-a");
+    mkdirSync(join(home, ".claude", "skills", "__pycache__"), { recursive: true });
+
+    for (let i = 0; i <= FOLDER_LIMITS.entries; i++) {
+        writeFileSync(join(home, ".claude", "skills", "__pycache__", `m${i}.pyc`), "");
+    }
+
+    assert.equal(folderStatus(join(home, ".claude", "skills")), "ok");
+
+    // Symlinked harness folder is ignored by detectSkillFolders.
+    const outside = join(dir, "codex-target");
+
+    skill(outside, "codex-a");
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    symlinkSync(outside, join(home, ".codex", "skills"));
+
+    const first = detectSkillFolders(detectMockApp([])).candidates;
+
+    assert.deepEqual(
+        first.map(({ path, label, skills, builtin, alreadyConfigured }) => ({
+            path,
+            label,
+            skills,
+            builtin,
+            alreadyConfigured,
+        })),
+        [
+            {
+                path: "~/.hermes/skills",
+                label: "Hermes skills",
+                skills: 1,
+                builtin: false,
+                alreadyConfigured: false,
+            },
+            {
+                path: "~/.claude/skills",
+                label: "Claude Code skills",
+                skills: 1,
+                builtin: false,
+                alreadyConfigured: false,
+            },
+            {
+                path: "~/.agents/skills",
+                label: "Shared agent skills",
+                skills: 1,
+                builtin: true,
+                alreadyConfigured: true,
+            },
+        ],
+    );
+
+    const second = detectSkillFolders(detectMockApp(["~/.hermes/skills"])).candidates;
+
+    assert.equal(second.find((c) => c.path === "~/.hermes/skills")?.alreadyConfigured, true);
+    assert.equal(second.find((c) => c.path === "~/.claude/skills")?.alreadyConfigured, false);
+});
+
+test("detectSkillFolders skips nested symlinks (dir, SKILL.md, loop) without following them", () => {
+    const nestedOutside = join(dir, "nested-outside-skill");
+
+    mkdirSync(nestedOutside, { recursive: true });
+    writeFileSync(
+        join(nestedOutside, "SKILL.md"),
+        "---\nname: escaped-skill\ndescription: Outside\n---\n",
+    );
+    symlinkSync(nestedOutside, join(home, ".hermes", "skills", "escaped-dir"));
+    mkdirSync(join(home, ".hermes", "skills", "escaped-file"), { recursive: true });
+    symlinkSync(
+        join(nestedOutside, "SKILL.md"),
+        join(home, ".hermes", "skills", "escaped-file", "SKILL.md"),
+    );
+    symlinkSync(join(home, ".hermes", "skills"), join(home, ".hermes", "skills", "self-loop"));
+
+    const hermes = detectSkillFolders(detectMockApp([])).candidates.find(
+        (c) => c.path === "~/.hermes/skills",
+    );
+
+    assert.deepEqual(hermes && { skills: hermes.skills, sample: hermes.sample }, {
+        skills: 1,
+        sample: ["hermes-a"],
+    });
 });

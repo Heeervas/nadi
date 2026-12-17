@@ -21,6 +21,12 @@ const DRAIN_PROBLEM =
     "Computer Camofox did not confirm a fresh login checkpoint and shutdown. The Computer was not stopped; recent sign-ins and downloads may not be saved.";
 const MANUAL = "computer";
 
+function opFromPath(path: string): string {
+    const match = /^\/nadi\/[^/]+\/[^/]+\/([a-z-]+)$/.exec(path);
+
+    return match?.[1] ?? (path.startsWith("/tabs") ? "tabs" : "call");
+}
+
 type Child = ChildProcessByStdio<Writable, Readable, null>;
 
 class Relay {
@@ -185,6 +191,9 @@ export class ComputerCamofox {
             throw new BrowserError("Computer Camofox is stopping.");
         }
 
+        const startedAt = Date.now();
+        const op = opFromPath(path);
+
         try {
             const reply = await relay.request(
                 { op: "call", path, options: settings },
@@ -193,7 +202,19 @@ export class ComputerCamofox {
             );
 
             if (!reply.ok) {
-                throw refused(reply.status);
+                if (reply.status === 409) {
+                    const holder = reply.detail?.holder ? ` holder=${reply.detail.holder}` : "";
+                    const age =
+                        reply.detail?.holderAgeMs === undefined
+                            ? ""
+                            : ` holderAgeMs=${reply.detail.holderAgeMs}`;
+
+                    this.#log(
+                        `Camofox [computer] op=${op} outcome=busy elapsedMs=${Date.now() - startedAt}${holder}${age}`,
+                    );
+                }
+
+                throw refused(reply.status, reply.detail);
             }
 
             return reply.value as T;

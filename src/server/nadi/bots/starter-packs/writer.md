@@ -10,6 +10,7 @@ tools:
         grep,
         ls,
         browser,
+        codemode,
         ask,
         artifact,
         request_capability,

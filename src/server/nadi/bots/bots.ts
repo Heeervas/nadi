@@ -79,12 +79,14 @@ import {
     agentFilePolicy,
     agentFilesSignature,
     agentFolders,
+    agentFoldersStatKey,
     agentFrontmatter,
     checkAgentFileFolder,
     loadAgentFiles,
     MAX_AGENT_NAME,
     MAX_AGENT_FILE_BYTES,
-    readableAgentFilesSignature,
+    readableAgentFileStatKey,
+    readableAgentFileStats,
     readAgentSource,
 } from "../agent-files/agent-files.ts";
 import { cutWhole } from "../../sessions/records/cut.ts";
@@ -794,12 +796,18 @@ async function skillSettingsCatalogue(
     };
 }
 
+const AGENT_FILES_TARGET_TTL_MS = 5_000;
+
 export class Bots {
     readonly #app: NadiApp;
     /** The agent files as last synced (`agentFilesSignature`): none of them changed while it is the same. */
     #synced: string | undefined;
     #agentFilesCache?: {
-        key: string;
+        scopeKey: string;
+        signature: string;
+        folderStats: string;
+        fileStats: Map<string, string>;
+        loadedAt: number;
         loaded: ReturnType<typeof loadAgentFiles> & { reserved: Set<string> };
     };
     readonly delegations: Delegations;
@@ -1595,7 +1603,21 @@ export class Bots {
         return reserved;
     }
 
-    #loadAgentFiles(candidate?: { path: string; source: string }) {
+    #cachedTargetFiles(targetPath: string, scopeKey: string, folderStats: string | undefined) {
+        const cached = this.#agentFilesCache;
+        const expected = cached?.fileStats.get(targetPath);
+
+        return cached &&
+            expected !== undefined &&
+            folderStats === cached.folderStats &&
+            Date.now() - cached.loadedAt < AGENT_FILES_TARGET_TTL_MS &&
+            cached.scopeKey === scopeKey &&
+            readableAgentFileStatKey(targetPath) === expected
+            ? cached.loaded
+            : undefined;
+    }
+
+    #loadAgentFiles(candidate?: { path: string; source: string }, targetPath?: string) {
         const reserved = this.#reservedAgentFiles();
         const folders = this.agentFolders();
 
@@ -1604,21 +1626,35 @@ export class Bots {
             return { ...loadAgentFiles(folders, [...reserved], undefined, candidate), reserved };
         }
 
-        const signature = readableAgentFilesSignature(folders);
-        const key =
-            signature === undefined
-                ? undefined
-                : JSON.stringify([folders, [...reserved], signature]);
+        const scopeKey = JSON.stringify([folders, [...reserved]]);
+        const folderStats = agentFoldersStatKey(folders);
+        const hit = targetPath && this.#cachedTargetFiles(targetPath, scopeKey, folderStats);
+
+        if (hit) {
+            return hit;
+        }
+
+        const fileStats = readableAgentFileStats(folders);
+        const signature = fileStats === undefined ? undefined : JSON.stringify([...fileStats]);
         const cached = this.#agentFilesCache;
 
-        if (key !== undefined && cached?.key === key) {
+        if (
+            signature !== undefined &&
+            cached?.scopeKey === scopeKey &&
+            cached.signature === signature
+        ) {
+            cached.folderStats = folderStats ?? cached.folderStats;
+            cached.loadedAt = Date.now();
+
             return cached.loaded;
         }
 
         const loaded = { ...loadAgentFiles(folders, [...reserved]), reserved };
 
         this.#agentFilesCache =
-            key !== undefined && loaded.unreadablePaths.size === 0 ? { key, loaded } : undefined;
+            fileStats && folderStats && signature && loaded.unreadablePaths.size === 0
+                ? { scopeKey, signature, folderStats, fileStats, loadedAt: Date.now(), loaded }
+                : undefined;
 
         return loaded;
     }
@@ -1631,6 +1667,7 @@ export class Bots {
 
         const loaded = this.#loadAgentFiles(
             source === undefined ? undefined : { path: bot.file, source },
+            source === undefined ? bot.file : undefined,
         );
 
         return structuredClone(this.#boundAgentFile(bot, loaded));
@@ -1672,7 +1709,7 @@ export class Bots {
             return bot.main === true ? "all" : previous;
         }
 
-        loaded ??= this.#loadAgentFiles();
+        loaded ??= this.#loadAgentFiles(undefined, bot.file);
         const file = this.#boundAgentFile(bot, loaded);
 
         if (file !== undefined) {
@@ -3015,6 +3052,7 @@ export class Bots {
         await this.#syncing;
         this.#synced = undefined;
         this.#agentFilesCache = undefined;
+        this.#app.toolPolicies.invalidateTurnTools();
         await this.syncAgentFiles();
     }
 

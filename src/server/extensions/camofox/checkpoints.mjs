@@ -196,5 +196,5 @@ export async function registerCheckpoints({ events, sessions }, root, intervalMs
     });
     events.on("server:shutdown", () => clearInterval(timer));
 
-    return { flush, drain };
+    return { flush, drain, inFlight: () => saving.size > 0 };
 }

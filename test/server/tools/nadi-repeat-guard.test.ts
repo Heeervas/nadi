@@ -14,7 +14,7 @@ import {
     work,
 } from "../../helpers.ts";
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import type { FauxResponseStep } from "@earendil-works/pi-ai";
@@ -24,12 +24,20 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import type { HookApi, ToolHooks } from "@earendil-works/pi-durable";
 import { createRepeatGuard } from "../../../src/server/nadi/tools/repeat-guard.ts";
 
-import { MAX_IDENTICAL_FAILING, MAX_SIMILAR } from "../../../src/server/nadi/tools/repeat-guard.ts";
+import {
+    MAX_BLOCKED,
+    MAX_BLOCKED_IN_ROW,
+    MAX_IDENTICAL_FAILING,
+    MAX_SIMILAR,
+} from "../../../src/server/nadi/tools/repeat-guard.ts";
 
 /** How far a model goes round before it gives up by itself: past every limit the guard has. */
 const GIVES_UP = MAX_SIMILAR + 10;
 const polled = join(work, "polled.txt");
 const book = join(work, "book.txt");
+const saved = join(work, "saved.txt");
+/** Calls a model that keeps calling a stopped tool makes before the run stops: the stuck one, then one per answer. */
+const KEPT = MAX_BLOCKED_IN_ROW;
 /** A batch: this many calls in one answer. */
 const BATCH = 30;
 
@@ -54,7 +62,19 @@ const respond: FauxResponseStep = (request) => {
             : fauxAssistantMessage([fauxText(`I got stuck after ${calls} calls.`)]);
     }
 
-    return route(kind === "retry" ? "failing" : kind, calls, asked);
+    // After its bash is stopped, it saves what it has with another tool and finishes.
+    if (kind === "recover" && calls >= MAX_IDENTICAL_FAILING) {
+        return lastText(request).text.includes("Stopped:")
+            ? fauxAssistantMessage(
+                  [fauxToolCall("write", { path: saved, content: "what I had" })],
+                  {
+                      stopReason: "toolUse",
+                  },
+              )
+            : fauxAssistantMessage([fauxText("Saved what I had.")]);
+    }
+
+    return route(kind === "retry" || kind === "recover" ? "failing" : kind, calls, asked);
 };
 
 /**
@@ -67,6 +87,10 @@ const respond: FauxResponseStep = (request) => {
 const route = (kind: string | undefined, calls: number, asked: string) => {
     if (kind === undefined || calls >= GIVES_UP || (kind === "batch" && calls > 0)) {
         return fauxAssistantMessage([fauxText(`done after ${calls}`)]);
+    }
+
+    if (kind === "stubborn" || kind === "interleaved") {
+        return afterStuck(kind, calls, asked.endsWith("reversed"));
     }
 
     if (kind === "prepared") {
@@ -155,6 +179,25 @@ const route = (kind: string | undefined, calls: number, asked: string) => {
     return fauxAssistantMessage([fauxToolCall("bash", { command })], { stopReason: "toolUse" });
 };
 
+/**
+ * Stuck on bash, then "stubborn" calls it again with a page read between each (never three in a row), and
+ * "interleaved" reads a page and calls the stopped bash in each answer, in either order.
+ */
+function afterStuck(kind: "stubborn" | "interleaved", calls: number, reversed: boolean) {
+    const stuck = fauxToolCall("bash", { command: "cat /no/such/file" });
+    const page = fauxToolCall("read", { path: book, offset: calls * 10 + 1, limit: 10 });
+    const both = reversed ? [stuck, page] : [page, stuck];
+    let answer = [stuck];
+
+    if (kind === "stubborn" && calls > MAX_IDENTICAL_FAILING - 1 && calls % 2 === 0) {
+        answer = [page];
+    } else if (kind === "interleaved" && calls >= MAX_IDENTICAL_FAILING) {
+        answer = both;
+    }
+
+    return fauxAssistantMessage(answer, { stopReason: "toolUse" });
+}
+
 let app: App;
 /** The notices the app posted. */
 const notices: string[] = [];
@@ -211,6 +254,8 @@ async function results(id: ConversationId, tool = "bash") {
         count: found.length,
         refused: found.filter((each) => /Stopped:/.test(each.text ?? "")).length,
         last: found.at(-1)?.text ?? "",
+        /** The first refusal: the one that stopped the tool. */
+        stuck: found.find((each) => /Stopped:/.test(each.text ?? ""))?.text ?? "",
     };
 }
 
@@ -232,16 +277,54 @@ async function assertExplanation(id: ConversationId, kind: string, count: number
     assert.equal(app.isBusy(id), false, "its run stopped");
 }
 
-test("a bot that makes the same failing call explains after the third is refused", async () => {
+test("a bot that makes the same failing call has that tool stopped, and explains once it keeps calling it", async () => {
     const id = await hostBot("Stuck");
 
     await send(id, "loop failing");
+    const { count, refused, last, stuck } = await results(id);
+
+    assert.equal(
+        count,
+        3 + KEPT,
+        "two that failed, the third refused, then each call to the stopped tool",
+    );
+    assert.equal(refused, 1 + KEPT);
+    assert.match(stuck, /same input 3 times in a row, and it failed each time\. bash is stopped/);
+    assert.match(last, /kept calling bash after it was stopped/);
+    await assertExplanation(id, "failing", count);
+});
+
+test("a bot whose tool is stopped finishes with its other tools: the run goes on", async () => {
+    const id = await hostBot("Recovers");
+    const before = notices.length;
+
+    await send(id, "loop recover");
+
+    assert.equal((await results(id)).refused, 1, "only the stuck call");
+    assert.equal((await results(id, "write")).refused, 0);
+    assert.equal(readFileSync(saved, "utf8"), "what I had");
+    assert.deepEqual(
+        requests.filter((each) => each.startsWith("recover:")),
+        ["recover:0", "recover:1", "recover:2", "recover:3", "recover:4"],
+        "no request without tools",
+    );
+    assert.equal(notices.length - before, 1, "one notice");
+    assert.equal(app.isBusy(id), false);
+});
+
+test(`a bot that keeps calling a stopped tool between other calls is stopped at the ${MAX_BLOCKED}th`, async () => {
+    const id = await hostBot("Stubborn");
+
+    await send(id, "loop stubborn");
     const { count, refused, last } = await results(id);
 
-    assert.equal(count, 3, "two that failed, and the third refused");
-    assert.equal(refused, 1);
-    assert.match(last, /same input 3 times in a row, and it failed each time/);
-    await assertExplanation(id, "failing", count);
+    assert.equal(count, 3 + MAX_BLOCKED);
+    assert.equal(refused, 1 + MAX_BLOCKED);
+    assert.match(last, /kept calling bash after it was stopped/);
+    const reads = await results(id, "read");
+
+    assert.equal(reads.refused, 0, "the other tool ran each time");
+    await assertExplanation(id, "stubborn", count + reads.count);
 });
 
 test("a tool call in the final request is refused without another model request", async () => {
@@ -250,12 +333,12 @@ test("a tool call in the final request is refused without another model request"
     await send(id, "loop retry");
     const { count, refused, last } = await results(id);
 
-    assert.equal(count, 4, "two failures and both refusals");
-    assert.equal(refused, 2);
+    assert.equal(count, 4 + KEPT, "two failures and every refusal");
+    assert.equal(refused, 2 + KEPT);
     assert.match(last, /Stopped:/);
     assert.deepEqual(
         requests.filter((each) => each.startsWith("retry:")),
-        ["retry:0", "retry:1", "retry:2", "retry:3"],
+        Array.from({ length: 4 + KEPT }, (_, step) => `retry:${step}`),
     );
     assert.equal(app.isBusy(id), false, "its run stopped");
 });
@@ -264,10 +347,13 @@ test("a bot that numbers the same call is stopped at the 25th", async () => {
     const id = await hostBot("Counter");
 
     await send(id, "loop numbered");
-    const { count, last } = await results(id);
+    const { count, stuck } = await results(id);
 
-    assert.equal(count, MAX_SIMILAR);
-    assert.match(last, new RegExp(`bash ${MAX_SIMILAR} times in a row with nearly the same input`));
+    assert.equal(count, MAX_SIMILAR + KEPT);
+    assert.match(
+        stuck,
+        new RegExp(`bash ${MAX_SIMILAR} times in a row with nearly the same input`),
+    );
     await assertExplanation(id, "numbered", count);
 });
 
@@ -275,12 +361,26 @@ test("a bot that gets the same answer from one tool whatever it passes is stoppe
     const id = await hostBot("Clicker");
 
     await send(id, "loop clicks");
-    const { count, last } = await results(id);
+    const { count, stuck } = await results(id);
 
-    assert.equal(count, MAX_SIMILAR);
-    assert.match(last, new RegExp(`bash ${MAX_SIMILAR} times in a row and got the same result`));
+    assert.equal(count, MAX_SIMILAR + KEPT);
+    assert.match(stuck, new RegExp(`bash ${MAX_SIMILAR} times in a row and got the same result`));
     await assertExplanation(id, "clicks", count);
 });
+
+for (const order of ["", " reversed"]) {
+    test(`answers that also call a working tool still count toward the stop in a row${order}`, async () => {
+        const id = await hostBot(`Interleaved${order}`);
+
+        await send(id, `loop interleaved${order}`);
+        const { count, refused, last } = await results(id);
+
+        assert.equal(count, 3 + KEPT, "the stuck call, then one stopped call per answer");
+        assert.equal(refused, 1 + KEPT);
+        assert.match(last, /kept calling bash after it was stopped/);
+        assert.equal(app.isBusy(id), false);
+    });
+}
 
 test("a bot whose quiet commands all print nothing is not stopped: an empty answer is no sign of a loop", async () => {
     const id = await hostBot("Quiet");
@@ -295,10 +395,10 @@ test("a short error is the same answer whatever the input: a reworded failing ca
     const id = await hostBot("Broken");
 
     await send(id, "loop broken");
-    const { count, last } = await results(id);
+    const { count, stuck } = await results(id);
 
-    assert.equal(count, MAX_SIMILAR);
-    assert.match(last, /got the same result/);
+    assert.equal(count, MAX_SIMILAR + KEPT);
+    assert.match(stuck, /got the same result/);
 });
 
 test("an answer that calls more than one tool is not a same-result step", async () => {
@@ -345,13 +445,13 @@ test("prepared calls track changed results and still stop identical failures", a
         await app.toolPolicies.save(owner(app), id, { tools: ["prepared_poll"], toolGroups: [] });
         await loadTools(app, id, "prepared_poll");
         await send(id, fail ? "loop prepared fail" : "loop prepared");
-        const { count, refused, last } = await results(id, "prepared_poll");
+        const { count, refused, last, stuck } = await results(id, "prepared_poll");
 
-        assert.equal(count, fail ? MAX_IDENTICAL_FAILING : GIVES_UP, last);
-        assert.equal(refused, fail ? 1 : 0, last);
+        assert.equal(count, fail ? MAX_IDENTICAL_FAILING + KEPT : GIVES_UP, last);
+        assert.equal(refused, fail ? 1 + KEPT : 0, last);
 
         if (fail) {
-            assert.match(last, /same input 3 times in a row, and it failed/);
+            assert.match(stuck, /same input 3 times in a row, and it failed/);
         } else {
             assert.equal(last, String(GIVES_UP));
         }
@@ -401,15 +501,19 @@ test("many calls of one shape in one answer are one step", async () => {
     assert.equal(requests.at(-1), `batch:${BATCH}`, "the model had every answer");
 });
 
-test("a stuck batch is stopped once: one notice, and every call left refused", async () => {
+test("a stuck batch is one step: one notice, and every call left refused", async () => {
     const id = await hostBot("Jammed");
     const before = notices.length;
 
     await send(id, "loop jammed");
     const { count, refused } = await results(id);
 
-    assert.equal(count, 15, "two answers of five that failed, and the third refused");
-    assert.equal(refused, 5);
+    assert.equal(
+        count,
+        15 + 5 * KEPT,
+        "two answers of five that failed, then answers of five refused",
+    );
+    assert.equal(refused, 5 + 5 * KEPT);
     assert.equal(notices.length - before, 1, "one notice");
     assert.match(notices.at(-1)!, /Jammed kept calling bash/);
     assert.equal(app.isBusy(id), false, "its run stopped");
@@ -419,14 +523,14 @@ test("a stopped bot's next run starts over: the stop is that run's alone", async
     const id = await hostBot("Again");
 
     await send(id, "loop failing");
-    assert.equal((await results(id)).refused, 1, "the first run was stopped");
+    assert.equal((await results(id)).refused, 1 + KEPT, "the first run was stopped");
 
     // The model counts every answer in the session, the first run's three too: it gives up at `GIVES_UP` in all.
     await send(id, "loop poll");
     const { count, refused, last } = await results(id);
 
     assert.equal(count, GIVES_UP, "every read of the next run ran");
-    assert.equal(refused, 1, "only the first run's call was refused");
+    assert.equal(refused, 1 + KEPT, "only the first run's calls were refused");
     assert.doesNotMatch(last, /Stopped/);
 });
 

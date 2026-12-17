@@ -15,6 +15,7 @@ test("built-in tool enums are typed strings accepted by strict sampling and runt
     const tools = new Map(app.registeredTools().map(({ tool }) => [tool.name, tool.parameters]));
     const fields = {
         team: ["action", "thinking"],
+        bot_delegate: ["action"],
         antigravity: ["action"],
         background: ["action"],
         browser: ["action"],

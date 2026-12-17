@@ -884,7 +884,7 @@ test("Host Om's owner-authored om.md stays the single source of truth when setup
 });
 
 test(
-    "fresh owner Om and its private history fork use Host, but shared forks and subagents cannot",
+    "fresh owner Om, its private fork, and private fresh-Om children use Host while shared/revoked turns cannot",
     exerciseFreshOmTurns,
 );
 
@@ -956,11 +956,104 @@ async function exerciseFreshOmTurns() {
 
     await send(id, call("subagent", { action: "spawn", name: "fresh-helper", message: "Hello" }));
     await app.harness.waitForIdle(context);
+    assert.ok(
+        (await modelTexts(app, id)).join("\n").includes(`Environment: Host (${folder}).`),
+        "subagent spawn receipt includes Host environment and folder",
+    );
     const child = (await app.harness.snapshot(SubagentsDoc, id, context))?.agents["fresh-helper"];
 
     assert.ok(child && app.onHost(child.conversationId));
     await send(child.conversationId, write("fresh-subagent"));
-    assert.ok(!existsSync(join(folder, "fresh-subagent")));
+    assert.equal(readFileSync(join(folder, "fresh-subagent"), "utf8"), "fresh-subagent");
+}
+
+test("Om self-delegation works via self and Om without polluting agentFiles", async () => {
+    assert.ok(!app.bots.agentFiles().some((f) => f.name.toLowerCase() === "om"));
+    await send(
+        mainSessionId,
+        call("subagent", { action: "spawn", name: "om-self", agent: "self", message: "Self" }),
+    );
+    await send(
+        mainSessionId,
+        call("subagent", { action: "spawn", name: "om-named", agent: "Om", message: "Named" }),
+    );
+    await app.harness.waitForIdle(context);
+    const omAgents = (await app.harness.snapshot(SubagentsDoc, mainSessionId, context))?.agents;
+
+    assert.ok(omAgents?.["om-self"] && omAgents?.["om-named"]);
+    assert.match(
+        (await app.harness.snapshot(AgentDoc, omAgents["om-self"].conversationId, context))
+            ?.instructions ?? "",
+        /Merged main bot instructions/,
+    );
+});
+
+test(
+    "fresh-Om team children and upfront Host pre-checks enforce privacy and revocation",
+    exerciseFreshOmTeamAndPrechecks,
+);
+
+async function exerciseFreshOmTeamAndPrechecks() {
+    const user = owner(app);
+    const { id } = await startProfileSession(app, user, mainSessionId, "fresh-team-check");
+
+    await send(id, call("subagent", { action: "spawn", name: "child-check", message: "Hi" }));
+    await app.harness.waitForIdle(context);
+    const child = (await app.harness.snapshot(SubagentsDoc, id, context))?.agents["child-check"]!;
+
+    await app.setExtensionEnabled(user, "agent-teams.ts", true);
+
+    try {
+        await send(
+            id,
+            call("team", {
+                action: "start",
+                title: "fresh-team-worker",
+                message: write("fresh-team-file"),
+            }),
+        );
+        await app.harness.waitForIdle(context);
+        assert.ok(
+            (await modelTexts(app, id)).join("\n").includes(`Environment: Host (${folder}).`),
+        );
+        assert.equal(readFileSync(join(folder, "fresh-team-file"), "utf8"), "fresh-team-file");
+
+        const { user: lateGuest } = app.config.addUser("Fresh child guest", "guest", [String(id)]);
+
+        try {
+            await send(child.conversationId, write("fresh-subagent-shared"));
+            assert.ok(!existsSync(join(folder, "fresh-subagent-shared")));
+            const beforeCount = Object.keys(app.sessionCatalogue()).length;
+
+            await send(
+                id,
+                call("team", { action: "start", title: "blocked-team", message: "fail upfront" }),
+            );
+            assert.equal(Object.keys(app.sessionCatalogue()).length, beforeCount);
+        } finally {
+            app.config.removeUser(lateGuest.id);
+        }
+
+        profile({ enabled: false });
+
+        try {
+            const beforeCount = Object.keys(app.sessionCatalogue()).length;
+
+            await assert.rejects(
+                app.linkedSessions.start(id, { message: "revoked team" }, "revoked-team-start"),
+                /Host linked sessions require/,
+            );
+            await assert.rejects(
+                app.sessionTools.start(id, { folder, title: "revoked" }, "revoked-s-start"),
+                /Host session_start requires/,
+            );
+            assert.equal(Object.keys(app.sessionCatalogue()).length, beforeCount);
+        } finally {
+            profile();
+        }
+    } finally {
+        await app.setExtensionEnabled(user, "agent-teams.ts", false);
+    }
 }
 
 test("a first-submit Om history fork keeps live Host access through source removal and restart", async () => {
@@ -1146,9 +1239,10 @@ test("fresh Om and its fork cannot use a Host grant revoked during live-turn val
     }
 });
 
-test("session_start delivers the first message from Infinite and fresh Om without granting the fresh child Host development", async () => {
+test("session_start delivers from Infinite and fresh Om and grants private fresh children Host development", async () => {
     const user = owner(app);
     const { id: fresh } = await startProfileSession(app, user, mainSessionId, "fresh-start-sender");
+    const { id: unrelatedHost } = await app.commands.createSession(user, { cwd: folder });
 
     for (const source of [mainSessionId, fresh]) {
         const title = `started from ${source}`;
@@ -1160,6 +1254,10 @@ test("session_start delivers the first message from Infinite and fresh Om withou
             "bot Other bot",
         );
         await app.harness.waitForIdle(context);
+        assert.ok(
+            (await modelTexts(app, source)).join("\n").includes(`Environment: Host (${folder}).`),
+            `session_start receipt includes Host environment and folder (${source})`,
+        );
         const child = Object.entries(app.sessionCatalogue()).find(
             ([, meta]) => meta.title === title,
         );
@@ -1177,12 +1275,33 @@ test("session_start delivers the first message from Infinite and fresh Om withou
         );
 
         if (source === fresh) {
-            await assert.rejects(
-                app.sessionTools.send(source, Number(id), "not an initial message", false, "later"),
-                /cannot send work across execution environments/,
+            await app.sessionTools.send(
+                source,
+                Number(id),
+                "follow-up from fresh Om",
+                false,
+                "later",
+            );
+            await app.harness.waitForIdle(context);
+            assert.match(
+                JSON.stringify(await app.transcripts.allEntries(id, true)),
+                /follow-up from fresh Om/,
             );
             await send(id, write("fresh-start-child-write"));
-            assert.ok(!existsSync(join(folder, "fresh-start-child-write")));
+            assert.equal(
+                readFileSync(join(folder, "fresh-start-child-write"), "utf8"),
+                "fresh-start-child-write",
+            );
+            await assert.rejects(
+                app.sessionTools.send(
+                    source,
+                    Number(unrelatedHost),
+                    "unrelated host",
+                    false,
+                    "nope",
+                ),
+                /cannot send work across execution environments/,
+            );
         }
     }
 });

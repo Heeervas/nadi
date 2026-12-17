@@ -9,6 +9,7 @@ import {
     assertTrialInputs,
     checkPath,
     copyGraderDir,
+    evaluatorPaths,
     excludedInput,
     GRADER_LIMITS,
     INPUT_BYTES,
@@ -90,19 +91,39 @@ export function materializeConfiguration(
 
 export const configurationHash = (config: MaterializedTrial) => sha256(JSON.stringify(config));
 
-/** Fixed-width atoms, or one repetition after an absolute start anchor. No backtracking tree. */
+/** One choice point, either at top level or inside one unquantified group. */
+function fixedAlternation(atoms: string[]) {
+    const shape = atoms
+        .map((atom) => {
+            if (atom === "(?:") {
+                return "(";
+            }
+
+            return "()|".includes(atom) ? atom : "x";
+        })
+        .join("");
+    const branches = shape.split("|").length;
+
+    return branches <= 32 && (/^x+(?:\|x+)+$/.test(shape) || /^x*\(x+(?:\|x+)+\)x*$/.test(shape));
+}
+
+/** Fixed-width choices, or one repetition after an absolute start anchor. */
 function safeRegex(pattern: string, flags = ""): RegExp {
     if (pattern.length > 256 || !/^[imu]{0,3}$/.test(flags)) {
         return evalError("Invalid answer regex length or flags");
     }
 
     // Skip escapes and complete character classes when screening metacharacters.
-    const atoms = pattern.match(/\\[\s\S]|\[(?:\\[\s\S]|[^\\\]])*\]|[\s\S]/g) ?? [];
+    const atoms = pattern.match(/\\[\s\S]|\[(?:\\[\s\S]|[^\\\]])*\]|\(\?:|[\s\S]/g) ?? [];
     const variable = atoms.filter((atom) => "*+?".includes(atom));
-    const unsafe = atoms.some((atom) => /^[(){}|]$|^\\[1-9kpPu]$/.test(atom));
+    const unsafe = atoms.some((atom) => /^[{}]$|^\\[1-9ku]$|\\[pP]/.test(atom));
     const anchored = pattern.startsWith("^") && !flags.includes("m");
+    const choice = atoms.some((atom) => atom.startsWith("(") || atom === ")" || atom === "|");
+    const valid = choice
+        ? variable.length === 0 && fixedAlternation(atoms)
+        : variable.length <= (anchored ? 1 : 0);
 
-    if (unsafe || variable.length > (anchored ? 1 : 0)) {
+    if (unsafe || !valid) {
         return evalError(
             "Answer regex must use fixed-width atoms or one repetition after ^ (no m flag)",
         );
@@ -258,6 +279,7 @@ type BotHarness = Awaited<ReturnType<typeof resolveBotHarness>>;
 type BotRuntime = Pick<BotHarness, "bot" | "runtime" | "extensions" | "functionModels">;
 
 export type FrozenConfig = {
+    minimalRuntime?: BotRuntime["runtime"];
     botTrial?: BotRuntime & {
         memoryCards: string[];
         history?: EvalSpec["cases"][number]["history"];
@@ -499,6 +521,9 @@ function inheritedTools(host: NadiHost, profile?: Profile): string[] {
     return (host.ownerAgentFileTools(profile) ?? []).filter((name) => allowedTools.has(name));
 }
 
+export const CODEMODE_HINT =
+    "Enable Codemode via settings.codemode: true instead of listing codemode in tools.agent.";
+
 function agentTools(host: NadiHost, config: TrialConfiguration, profile?: Profile) {
     const explicit = config.tools?.agent;
 
@@ -507,7 +532,9 @@ function agentTools(host: NadiHost, config: TrialConfiguration, profile?: Profil
     }
 
     if (explicit.some((name) => !allowedTools.has(name))) {
-        evalError(`Docker eval tools.agent supports only: ${[...allowedTools].join(", ")}.`);
+        evalError(
+            `Docker eval tools.agent supports only: ${[...allowedTools].join(", ")}. ${CODEMODE_HINT}`,
+        );
     }
 
     return unique(explicit);
@@ -798,7 +825,7 @@ async function prepareInputs(
     ]);
     const exclusions = await inputExclusions(
         [suite, ...(start.source ? [start.source] : [])],
-        ["evaluator", ...(spec.evaluatorOnly ?? [])],
+        evaluatorPaths(spec),
         [],
         origins,
     );
@@ -847,7 +874,12 @@ async function freezeExecution(
     if (!selection) {
         const mediaSlots = mediaModelSlots(host, effective.tools, profile);
 
-        return { effective, mediaSlots, mcpTools: await brokeredTools(host, effective) };
+        return {
+            effective,
+            mediaSlots,
+            minimalRuntime: effective.codemode ? host.captureTrialRuntime(primary, {}) : undefined,
+            mcpTools: await brokeredTools(host, effective),
+        };
     }
 
     const { bot, runtime, extensions, functionModels } = selection;
@@ -891,7 +923,7 @@ export async function freezeTrialConfiguration(host: NadiHost, input: FreezeInpu
     const profile = resolveProfile(host, config.profile);
     const subagents = freezeSubagentProfiles(host, config);
     const model = await selectedModel(host, config, profile);
-    const { effective, mediaSlots, mcpTools, botTrial } = await freezeExecution(
+    const { effective, mediaSlots, mcpTools, botTrial, minimalRuntime } = await freezeExecution(
         host,
         input,
         profile,
@@ -907,6 +939,7 @@ export async function freezeTrialConfiguration(host: NadiHost, input: FreezeInpu
     const frozen: FrozenConfig = {
         ...model,
         botTrial,
+        minimalRuntime,
         start,
         exclusions,
         inputHash,

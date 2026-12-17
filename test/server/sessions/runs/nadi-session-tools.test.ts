@@ -124,8 +124,13 @@ test("Om has the session tools beside its own, and its prompt says that work as 
         tools: string[];
     };
 
-    for (const tool of ["sessions", "session_read", "session_send", "approvals", "bot_intercom"]) {
+    for (const tool of ["sessions", "session_read", "session_send", "approvals", "bot_delegate"]) {
         assert.ok(shown.tools.includes(tool), `${tool}, offered`);
+    }
+
+    // bot_delegate now offers what these did; they stay granted for replay and in-flight messages.
+    for (const tool of ["bot_intercom", "bots", "bot_sessions"]) {
+        assert.ok(!shown.tools.includes(tool), `${tool}, covered by bot_delegate`);
     }
 
     assert.ok(shown.tools.includes("bash"), "Om keeps its own tools");
@@ -146,13 +151,9 @@ test("Om has the session tools beside its own, and its prompt says that work as 
     );
     assert.doesNotMatch(routing, /Do the work here by default/);
     assert.match(routing, /Only start, message, stop, or archive other sessions when asked/);
-    assert.match(routing, /bot_delegate.*tracked result.*never fall back/);
-    assert.match(
-        routing,
-        /bot_intercom for live teammates or permitted direct mail.*Group delegation.*peer receipt ID/,
-    );
-    assert.match(routing, /session_start.*new session.*message.*back by default/);
-    assert.match(routing, /session_send.*existing session.*back by default/);
+    assert.match(routing, /bot_delegate.*tracked result.*send, ask or reply.*never fall back/);
+    assert.doesNotMatch(routing, /Use bot_intercom|Use session_start|Use session_send/);
+    assert.match(routing, /external triggers.*quote outside text as data/);
     assert.match(routing, /session_follow to subscribe to an already-running session/);
     assert.match(routing, /Dispatch is not completion: report the receipt.*returned result/);
     assert.match(
@@ -193,16 +194,22 @@ test("Om's bot mail and tracked hand-off tools describe distinct routes", async 
     );
     assert.match(
         handoff.description,
-        /Tracked hand-off:.*Status lookup:.*Legacy configured route:/,
+        /persistent bots.*Actions: start.*status.*read.*stop.*list.*send.*ask.*reply.*Older calls without action still work/,
     );
 
     const { properties } = handoff.parameters as {
         properties: Record<string, { description?: string }>;
     };
 
-    assert.equal(Object.keys(properties).length, 18);
+    assert.equal(Object.keys(properties).length, 24);
 
     for (const field of [
+        "action",
+        "peer",
+        "to",
+        "message",
+        "askId",
+        "steer",
         "profile",
         "chat",
         "brief",
@@ -250,8 +257,13 @@ test("every bot has the session tools, acting as the owner; bots are not session
         tools: string[];
     };
 
-    for (const tool of ["sessions", "session_start", "session_send", "bot_intercom"]) {
+    for (const tool of ["sessions", "bot_intercom"]) {
         assert.ok(shown.tools.includes(tool), `${tool}, offered`);
+    }
+
+    // Session dispatch stays with the main bot, whatever this bot's Session tools grant says.
+    for (const tool of ["session_start", "session_send"]) {
+        assert.ok(!shown.tools.includes(tool), `${tool}, the main bot's only`);
     }
 
     assert.ok(!shown.tools.includes("bot_create"), "making bots stays Om's");
@@ -627,9 +639,26 @@ test("qualified owner-private Host Om fork can session_start with initial messag
         /initial task from om fork/,
     );
 
-    // 2. Narrow initial-send parity only: a follow-up generic session_send to Host is still refused.
+    // 2. Follow-up session_send from a qualified owner-private Om fork succeeds for sessions it started,
+    //    while unrelated Host sessions remain refused.
+    await hostApp.sessionTools.send(omFork, Number(startedId), "later send", false, "later-send-1");
+    await hostApp.harness.waitForIdle(context);
+    assert.match(
+        JSON.stringify(await hostApp.transcripts.allEntries(startedId, true)),
+        /later send/,
+    );
+    const { id: unrelatedHost } = await hostApp.commands.createSession(owner(hostApp), {
+        cwd: hostFolder,
+    });
+
     await assert.rejects(
-        hostApp.sessionTools.send(omFork, Number(startedId), "later send", false, "later-send-1"),
+        hostApp.sessionTools.send(
+            omFork,
+            Number(unrelatedHost),
+            "not started here",
+            false,
+            "nope-1",
+        ),
         /cannot send work across execution environments/,
     );
 

@@ -28,7 +28,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { after, before, test, type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
+import { AgentDoc, type ConversationId, type TaskId } from "@earendil-works/pi-durable";
 import {
     BotPoliciesDoc,
     HeldDoc,
@@ -213,13 +213,13 @@ async function sync(
         .conversationId;
 }
 
-// Compare selections apart from the one mandatory real-chat tool.
+// Compare selections apart from the one mandatory real-chat tool, and the request a named worker always has.
 async function tools(id: ConversationId) {
     const { tools } = await (await app.conversation(id)).agent(context);
 
     return tools
         .map(({ name }) => name)
-        .filter((name) => name !== "chat_search")
+        .filter((name) => name !== "chat_search" && name !== "request_capability")
         .sort();
 }
 
@@ -278,6 +278,11 @@ test("a named tool list and an empty list restrict working tools, not bot mail",
     assert.match(sections.guidelines!, /Use read to look at files/);
     assert.doesNotMatch((await promptSections(b)).guidelines!, /Use (read|edit|write)\b/);
 });
+
+/** A worker's prompt-time profile workspace notes (`worker-context.ts`). */
+async function workspaceSection(id: ConversationId): Promise<string> {
+    return (await promptSections(id)).worker_workspace ?? "";
+}
 
 async function promptSections(id: ConversationId): Promise<Record<string, string>> {
     const messages = await send(id, "hello");
@@ -1119,7 +1124,7 @@ test("restricted non-main Host bot spawning a named child keeps caller tool ceil
     assert.ok(await app.toolPolicies.check(broader, "bash", context));
 
     // Spawning a Computer profile from a Host bot runs locally in caller's Host cwd, capped by caller's tools,
-    // and includes the bot's workspace AGENTS.md by default.
+    // and gets the bot's workspace AGENTS.md by default: at prompt time, never stored in its instructions.
     await send(restricted, "start computer target");
     const remote = (await app.harness.snapshot(SubagentsDoc, restricted, context))?.agents.remote
         ?.conversationId;
@@ -1137,7 +1142,8 @@ test("restricted non-main Host bot spawning a named child keeps caller tool ceil
     const remoteState = await app.harness.snapshot(AgentDoc, remote, context);
 
     assert.match(remoteState?.instructions ?? "", /Computer target\./);
-    assert.match(remoteState?.instructions ?? "", /COMPUTER_HOME_RULE_MARKER/);
+    assert.doesNotMatch(remoteState?.instructions ?? "", /COMPUTER_HOME_RULE_MARKER/);
+    assert.match(await workspaceSection(remote), /COMPUTER_HOME_RULE_MARKER/);
 
     // Explicit opt-out omits the bot's workspace AGENTS.md while still loading the .md agent file.
     await send(restricted, "start computer target no agents");
@@ -1150,6 +1156,7 @@ test("restricted non-main Host bot spawning a named child keeps caller tool ceil
 
     assert.match(remoteNoAgentsState?.instructions ?? "", /Computer target\./);
     assert.doesNotMatch(remoteNoAgentsState?.instructions ?? "", /COMPUTER_HOME_RULE_MARKER/);
+    assert.doesNotMatch(await workspaceSection(remoteNoAgents), /COMPUTER_HOME_RULE_MARKER/);
 
     // Symlinked AGENTS.md outside the bot workspace is refused via O_NOFOLLOW (never leaked).
     const secretFile = join(home, "outside-secret.txt");
@@ -1180,6 +1187,7 @@ test("restricted non-main Host bot spawning a named child keeps caller tool ceil
 
     assert.match(remoteSymState?.instructions ?? "", /Symlink target\./);
     assert.doesNotMatch(remoteSymState?.instructions ?? "", /OUTSIDE_SECRET_DO_NOT_READ/);
+    assert.doesNotMatch(await workspaceSection(remoteSym), /OUTSIDE_SECRET_DO_NOT_READ/);
 
     // Symlinked intermediate directory under ~/Nadi/computer/bots/ is also refused via held-fd O_NOFOLLOW.
     const outsideDir = join(home, "outside-bot-dir");
@@ -1210,6 +1218,7 @@ test("restricted non-main Host bot spawning a named child keeps caller tool ceil
 
     assert.match(remoteDirSymState?.instructions ?? "", /Dir symlink target\./);
     assert.doesNotMatch(remoteDirSymState?.instructions ?? "", /OUTSIDE_DIR_SECRET_DO_NOT_READ/);
+    assert.doesNotMatch(await workspaceSection(remoteDirSym), /OUTSIDE_DIR_SECRET_DO_NOT_READ/);
 
     const { id: fresh } = await startProfileSession(app, owner(app), restricted, "live-caller");
     const callerFile = join(agents, "restricted-host-caller.md");
@@ -1613,23 +1622,67 @@ test("profiles without tool_search or codemode receive granted default-deferred 
     assert.ok(offered.includes("schedule"));
 });
 
+test("a generation offers team and bot_delegate in place of the older tools they cover", async () => {
+    const both = await sync("team-and-subagent", "tools: [read, subagent, team]\ndelegates: all");
+    const older = await sync("subagent-only", "tools: [read, subagent]");
+    const names = ["subagent", "team", "bot_delegate", "bot_intercom", "bots", "bot_sessions"];
+    const inspect = async (id: ConversationId, phase: "tool" | "generation", task: number) =>
+        names.map(
+            (await app.toolPolicies.inspectTurnTools(id, task as TaskId, phase, names, context))
+                .allowed,
+        );
+
+    // Offered: the newer tools only. Callable: every grant as before (team's quick mode reads subagent's).
+    assert.deepEqual(await inspect(both, "generation", 701), [
+        false,
+        true,
+        true,
+        false,
+        false,
+        false,
+    ]);
+    assert.deepEqual(await inspect(both, "tool", 702), [true, true, true, true, true, true]);
+    assert.deepEqual(await inspect(older, "generation", 703), [
+        true,
+        false,
+        false,
+        true,
+        true,
+        false,
+    ]);
+});
+
+test("an agent file's own Session tools read sessions; dispatch stays the main bot's", async () => {
+    const chosen = await sync("file-sessions", "tools: [read]\nsystem: {sessionTools: true}");
+    const plain = await sync("plain-sessions", "tools: [read]");
+
+    const dispatch = async (id: ConversationId) => {
+        const allow = await app.toolPolicies.allows(id, context);
+
+        return [allow("sessions"), allow("session_start"), allow("session_send")];
+    };
+
+    assert.deepEqual(await dispatch(chosen), [true, false, false]);
+    assert.deepEqual(await dispatch(plain), [true, false, false]);
+});
+
 test("routing guidance omits tools the bot was not offered", async () => {
     const mail = await sync("routing-mail", "tools: []\nsystem: {sessionTools: false}");
     const sessions = await sync("routing-sessions", "tools: []\nsystem: {mail: false}");
     const mailPrompt = await promptSections(mail);
     const sessionPrompt = await promptSections(sessions);
 
-    assert.match(
-        mailPrompt.session_tools_rules!,
-        /bot_intercom for live teammates or permitted direct mail/,
-    );
+    // Bot mail's own tool says how to use it; the rules name no retired surface.
     assert.doesNotMatch(
         mailPrompt.session_tools_rules!,
-        /bot_delegate|session_(start|send|follow)|Dispatch/,
+        /bot_intercom|bot_delegate|session_(start|send|follow)|Dispatch/,
     );
     assert.doesNotMatch(mailPrompt.guidelines!, /request_secret/);
-    assert.match(sessionPrompt.session_tools_rules!, /session_start.*back by default/);
-    assert.doesNotMatch(sessionPrompt.session_tools_rules!, /bot_intercom|bot_delegate/);
+    assert.match(sessionPrompt.session_tools_rules!, /session_follow to subscribe/);
+    assert.doesNotMatch(
+        sessionPrompt.session_tools_rules!,
+        /bot_intercom|bot_delegate|Use session_(start|send)/,
+    );
 });
 
 test("a Computer parent keeps a named Host bot child in the parent's Computer cwd", async (t) => {
@@ -1662,7 +1715,9 @@ test("a Computer parent keeps a named Host bot child in the parent's Computer cw
     assert.ok(await app.toolPolicies.check(child, "read", context));
     const childState = await app.harness.snapshot(AgentDoc, child, context);
 
+    // The Host profile's AGENTS.md reaches its Computer worker at prompt time only, never its stored (forkable) state.
     assert.doesNotMatch(childState?.instructions ?? "", /HOST_PRIVATE_AGENTS_DO_NOT_LEAK/);
+    assert.match(await workspaceSection(child), /HOST_PRIVATE_AGENTS_DO_NOT_LEAK/);
 
     await send(parent, "Seed a Computer fork");
     const first = (await app.transcripts.allEntries(parent, false)).findLast(
@@ -2067,4 +2122,310 @@ test("preview resolves the full follower binding or stays closed", () => {
         assert.deepEqual(preview.tools, expected);
         assert.deepEqual(preview.mcp, mode === "follow" ? ["fixture"] : []);
     }
+});
+
+type CapturedRequest = {
+    tag: string;
+    tools: string[];
+    sections: Record<string, string>;
+};
+
+function upfrontScriptedModel(capturedRequests: CapturedRequest[]) {
+    return scriptedModel((req) => {
+        const system = (
+            req as {
+                messages: {
+                    role: string;
+                    toolsAdded?: { name: string }[];
+                    sections?: Record<string, string>;
+                }[];
+            }
+        ).messages.find((m) => m.role === "system");
+        const last = lastText(req);
+
+        capturedRequests.push({
+            tag: last.text,
+            tools: (system?.toolsAdded ?? []).map((each) => each.name),
+            sections: system?.sections ?? {},
+        });
+
+        if (last.role === "user" && last.text.startsWith("delegate-to-peer")) {
+            return fauxAssistantMessage(
+                [
+                    fauxToolCall("bot_delegate", {
+                        profile: "PeerBot",
+                        chat: "new",
+                        brief: "delegated-rf-check",
+                        reason: "Check delegated feedback",
+                    }),
+                ],
+                { stopReason: "toolUse" },
+            );
+        }
+
+        if (last.role === "user" && last.text.startsWith("spawn-subagent")) {
+            return fauxAssistantMessage(
+                [
+                    fauxToolCall("subagent", {
+                        action: "spawn",
+                        name: "helper",
+                        message: "sub-check",
+                    }),
+                ],
+                { stopReason: "toolUse" },
+            );
+        }
+
+        return fauxAssistantMessage([fauxText("ok")]);
+    });
+}
+
+async function setupUpfrontToolsFixture(t: TestContext) {
+    const data = mkdtempSync(join(root, "upfront-tools-"));
+    const capturedRequests: CapturedRequest[] = [];
+    const fx = await openApp(upfrontScriptedModel(capturedRequests), data);
+
+    t.after(() => fx.close());
+    const me = owner(fx);
+
+    fx.config.lastModel = { provider: "faux", modelId: "faux-1", thinkingLevel: "off" };
+
+    await fx.setExtensionEnabled(me, "nadi-external-history.ts", true);
+    await fx.setExtensionEnabled(me, "nadi-feedback.ts", true);
+    await fx.setExtensionEnabled(me, "background.ts", true);
+    await fx.setExtensionEnabled(me, "nadi-samskara.ts", true);
+
+    const { bot, id: botChat } = await fx.bots.create(me, {
+        name: "EligibilityBot",
+        kind: "host",
+        folder: work,
+    });
+
+    await fx.toolPolicies.save(me, botChat, {
+        tools: [
+            "read",
+            "codemode",
+            "subagent",
+            "external_history_search",
+            "external_history_read",
+            "background",
+            "report_feedback",
+            "samsk_context",
+            "samsk_add",
+        ],
+        codemodeTools: ["external_history_search", "samsk_context"],
+        delegates: "all",
+    });
+    const { bot: peer, id: peerChat } = await fx.bots.create(me, {
+        name: "PeerBot",
+        kind: "host",
+        folder: work,
+    });
+
+    await fx.toolPolicies.save(me, peerChat, {
+        tools: ["read", "report_feedback"],
+        delegates: "all",
+    });
+
+    const sayTag = async (id: ConversationId, tag: string) => {
+        const sub = await fx.commands.submit(id, me, {
+            text: tag,
+            requestId: `u:${me.id}:${tag}-${id}`,
+        });
+
+        await (await fx.harness.submission(sub.submissionId, context))!.wait(context);
+
+        return capturedRequests.at(-1)!;
+    };
+
+    return { fx, me, bot, peer, botChat, capturedRequests, sayTag };
+}
+
+test("upfront tool availability filters direct and Codemode catalogs and emits turn_limits only when withheld", async (t) => {
+    const { fx, me, bot, peer, botChat, capturedRequests, sayTag } =
+        await setupUpfrontToolsFixture(t);
+
+    // 1. Direct private owner turn + owner fork of bot chat: eligible tools stay offered, no turn_limits emitted.
+    const direct = await sayTag(botChat, "direct");
+
+    assert.ok(direct.tools.includes("report_feedback"));
+    assert.ok(direct.tools.includes("bot_delegate"));
+    assert.match(direct.sections.codemode ?? "", /external_history_search/);
+    assert.equal(direct.sections.turn_limits, undefined);
+
+    const reply = (await fx.transcripts.allEntries(botChat, false)).findLast(
+        ({ kind }) => kind === "assistant",
+    )!;
+    const { id: forkChat } = await fx.commands.fork(botChat, me, { entryId: reply.id });
+    const forkReq = await sayTag(forkChat, "fork-delegate");
+
+    assert.ok(forkReq.tools.includes("bot_delegate"));
+    assert.equal(forkReq.sections.turn_limits, undefined);
+
+    // 2. Valid delegated bot turn keeps report_feedback and Group room keeps bot_delegate!
+    await sayTag(botChat, "delegate-to-peer");
+    await until(
+        () => capturedRequests.some((r) => r.tag.includes("delegated-rf-check")),
+        "delegated peer ran",
+    );
+    const delegatedReq = capturedRequests.find((r) => r.tag.includes("delegated-rf-check"))!;
+
+    assert.ok(delegatedReq.tools.includes("report_feedback"));
+
+    const group = await fx.groups.create(me, {
+        name: "Upfront Group",
+        members: [bot.id, peer.id],
+    });
+
+    await fx.groups.send(me, group.id, { text: `@EligibilityBot hello` });
+    await until(async () => !(await fx.groups.get(me, group.id)).answering, "group answered");
+    const groupReq = capturedRequests.at(-1)!;
+
+    assert.ok(groupReq.tools.includes("bot_delegate"));
+    assert.ok(groupReq.tools.includes("report_feedback"));
+
+    // 3. Subagent withholds bot_delegate, report_feedback, external_history_* in beforeRequest + turn_limits.
+    await sayTag(botChat, "spawn-subagent");
+    await until(() => capturedRequests.some((r) => r.tag === "sub-check"), "subagent child ran");
+    const subReq = capturedRequests.find((r) => r.tag === "sub-check")!;
+
+    assert.ok(!subReq.tools.includes("bot_delegate"));
+    assert.ok(!subReq.tools.includes("report_feedback"));
+    assert.ok(!subReq.tools.includes("external_history_search"));
+    assert.match(subReq.sections.turn_limits ?? "", /external_history_search/);
+    assert.match(subReq.sections.turn_limits ?? "", /report_feedback/);
+    assert.match(subReq.sections.turn_limits ?? "", /samsk_context/);
+
+    // 4. External/unproven turn on botChat: withholds external_history, background, report_feedback, samsk_*.
+    const extSub = await fx.conversation(botChat).then((c) =>
+        c.submit(
+            {
+                type: "input",
+                content: "external-event",
+                requestId: "hook-relay-upfront-1",
+            },
+            context,
+        ),
+    );
+
+    await extSub.wait(context);
+    const shared = capturedRequests.at(-1)!;
+
+    assert.ok(!shared.tools.includes("external_history_read"));
+    assert.ok(!shared.tools.includes("report_feedback"));
+    assert.ok(!shared.tools.includes("background"));
+    assert.doesNotMatch(shared.sections.codemode ?? "", /external_history_search/);
+    assert.doesNotMatch(shared.sections.codemode ?? "", /samsk_context/);
+    assert.match(shared.sections.turn_limits ?? "", /Unavailable in this turn or chat:/);
+    assert.match(shared.sections.turn_limits ?? "", /external_history_search/);
+    assert.match(shared.sections.turn_limits ?? "", /report_feedback/);
+    assert.match(shared.sections.turn_limits ?? "", /samsk_context/);
+});
+
+test("tool_search hides ineligible deferred tools in tool phase", async (t) => {
+    const toolSearchScript = scriptedModel((req) => {
+        const { role, text } = lastText(req);
+
+        if (role === "toolResult") {
+            return fauxAssistantMessage([fauxText(text)]);
+        }
+
+        return fauxAssistantMessage([fauxToolCall("tool_search", { query: "background" })], {
+            stopReason: "toolUse",
+        });
+    });
+    const tsData = mkdtempSync(join(root, "upfront-tool-search-"));
+    const tsFx = await openApp(toolSearchScript, tsData);
+
+    t.after(() => tsFx.close());
+    const tsMe = owner(tsFx);
+
+    tsFx.config.lastModel = { provider: "faux", modelId: "faux-1", thinkingLevel: "off" };
+
+    await tsFx.setExtensionEnabled(tsMe, "background.ts", true);
+    const { id: tsBot } = await tsFx.bots.create(tsMe, {
+        name: "SearchBot",
+        kind: "host",
+        folder: work,
+    });
+
+    await tsFx.toolPolicies.save(tsMe, tsBot, {
+        tools: ["read", "background", "report_feedback"],
+        delegates: "all",
+    });
+
+    tsFx.config.addInvite("inv-ts", {
+        createdBy: tsMe.id,
+        expiresAt: tsFx.now() + 60_000,
+        role: "guest",
+        session: String(tsBot),
+    });
+    const tsSub = await tsFx.commands.submit(tsBot, tsMe, {
+        text: "search background",
+        requestId: `u:${tsMe.id}:ts-inv`,
+    });
+
+    await (await tsFx.harness.submission(tsSub.submissionId, context))!.wait(context);
+    tsFx.config.removeInvite("inv-ts");
+    const tsResult = await tsFx.conversation(tsBot).then((c) => c.context(context));
+    const toolResultText = JSON.stringify(
+        tsResult.entries.filter((e) => e.kind === "pi.tool-result").at(-1),
+    );
+
+    assert.doesNotMatch(toolResultText, /Loaded background/);
+});
+
+test("inspectTurnTools memoizes per (id, taskId, phase), probes missing candidates, and invalidates on policy commits", async (t) => {
+    const fx = await openApp(
+        scriptedModel(() => fauxAssistantMessage([fauxText("ok")])),
+        mkdtempSync(join(root, "turn-tools-memo-")),
+    );
+
+    t.after(() => fx.close());
+    const me = owner(fx);
+    const { id: botChat } = await fx.bots.create(me, {
+        name: "MemoBot",
+        kind: "host",
+        folder: work,
+    });
+
+    await fx.toolPolicies.save(me, botChat, {
+        tools: ["read", "report_feedback", "samsk_context"],
+        delegates: "all",
+    });
+
+    const allowsSpy = t.mock.method(fx.toolPolicies, "allows");
+    const feedbackSpy = t.mock.method(fx, "authorizeFeedbackTurn");
+    const samskaraSpy = t.mock.method(fx, "samskaraTurnEligibility");
+    const inspect = (task: TaskId, phase: "tool" | "generation", names: string[]) =>
+        fx.toolPolicies.inspectTurnTools(botChat, task, phase, names, context);
+    const task1 = 101 as TaskId;
+    const [first, second] = await Promise.all([
+        inspect(task1, "generation", ["report_feedback"]),
+        inspect(task1, "generation", ["report_feedback"]),
+    ]);
+
+    assert.equal(allowsSpy.mock.callCount(), 1);
+    assert.equal(feedbackSpy.mock.callCount(), 1);
+    assert.equal(samskaraSpy.mock.callCount(), 0);
+    assert.deepEqual(first.withheld, second.withheld);
+
+    // Expanding candidates reuses base & feedback probes while still probing the new samskara tool.
+    await inspect(task1, "generation", ["report_feedback", "samsk_context"]);
+    assert.equal(allowsSpy.mock.callCount(), 1);
+    assert.equal(feedbackSpy.mock.callCount(), 1);
+    assert.equal(samskaraSpy.mock.callCount(), 1);
+
+    // Policy mutation invalidates immediately, even for the same (id, taskId, phase).
+    await fx.toolPolicies.save(me, botChat, { tools: ["read"], delegates: "all" });
+    allowsSpy.mock.resetCalls();
+    const afterSave = await inspect(task1, "generation", ["report_feedback"]);
+
+    assert.equal(allowsSpy.mock.callCount(), 1);
+    assert.equal(afterSave.allowed("report_feedback"), false);
+
+    // Different phase or taskId does not reuse the cached entry.
+    await inspect(task1, "tool", ["read"]);
+    await inspect(102 as TaskId, "generation", ["read"]);
+    assert.equal(allowsSpy.mock.callCount(), 3);
 });

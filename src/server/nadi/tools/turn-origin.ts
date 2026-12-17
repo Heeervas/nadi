@@ -301,7 +301,8 @@ export async function turnFacts(
         workRoots = undefined;
     }
 
-    if (kinds.includes("owner") && !peer && certified.length && app.onHost(id)) {
+    // A clean wake that lands in the owner's own or delegated turn, on Host or Computer, keeps that turn's origin.
+    if (!peer && certified.length && (kinds.includes("owner") || kinds.includes("delegated"))) {
         for (const i of certified) {
             kinds[i] = "wake";
         }

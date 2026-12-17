@@ -228,10 +228,10 @@ test(
         );
         assert.equal(
             await page.evaluate(
-                `!document.querySelector('.topbar .title-main') && Boolean(document.querySelector('.chat-carousel-dots .chat-carousel-dot.on'))`,
+                `!document.querySelector('.topbar .title-main') && Boolean(document.querySelector('.chat-carousel-dots .chat-carousel-dot.on')) && Boolean(document.querySelector('.chat-carousel-wrap > .chat-carousel')) && getComputedStyle(document.querySelector('.chat-carousel')).maskImage === 'none'`,
             ),
             "true",
-            "carousel replaces duplicate topbar title and renders dot indicator",
+            "carousel replaces duplicate topbar title, renders dot indicator, and avoids mask-image on scroller",
         );
         await page.evaluate(`
             const track = document.querySelector('${row}');

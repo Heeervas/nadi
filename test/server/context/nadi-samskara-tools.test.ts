@@ -219,6 +219,7 @@ function buildDirectToolModel(seenOutputs: string[], onCreated: (id: string) => 
             7: fauxToolCall("codemode", {
                 code: `return await tools.samsk_search({ query: "Protected global", scope: "global" });`,
             }),
+            8: fauxToolCall("samsk_update", { id: addedId.slice(0, 10), status: "active" }),
         };
 
         return calls[step]
@@ -271,6 +272,7 @@ test("samsk_* tools: direct + Codemode reads, default profile writes, cross-scop
         addedId.startsWith("m-"),
         `samsk_add created a profile card: ${JSON.stringify(seenOutputs)}`,
     );
+    assert.match(seenOutputs.at(-1)!, /full card ID.*samsk_search.*samsk_get/);
     assert.ok(seenOutputs.some((text) => text.includes("outside scope profile:samskara-bot")));
     assert.ok(seenOutputs.some((text) => text.includes('"status": "archived"')));
     assert.ok(seenOutputs.some((text) => text.includes('"counts"')));

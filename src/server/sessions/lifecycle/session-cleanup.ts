@@ -7,7 +7,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { lstat, opendir } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, InboxDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { NadiApp } from "../../app.ts";
@@ -25,7 +25,6 @@ import {
     WatchDoc,
 } from "../../storage/docs.ts";
 import { describe, HttpError } from "../../runtime/errors.ts";
-import { git } from "../../work/code/git.ts";
 import { BotMailRelayDoc } from "../../nadi/bots/coordination/intercom.ts";
 import { DelegationsDoc } from "../../nadi/bots/coordination/delegations.ts";
 import { GroupsDoc } from "../../nadi/bots/coordination/groups.ts";
@@ -35,7 +34,6 @@ import {
     databaseStats,
     durableNextSeq,
     estimateConversationBytesMap,
-    hasIgnoredFiles,
     MAX_COUNTED,
     readLastPurge,
     readPendingPurge,
@@ -43,7 +41,12 @@ import {
     writeLastPurge,
     writePendingPurge,
 } from "../../storage/sqlite-purge.ts";
-import { inWorktree, type Worktree } from "../../work/code/worktrees.ts";
+import {
+    managedName,
+    preflightWorktreeRelease,
+    reconcileWorktreeReleases,
+    type Worktree,
+} from "../../work/code/worktrees.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -267,7 +270,18 @@ async function sizeOf(path: string): Promise<number> {
     return bytes;
 }
 
-function bulkSkipReason(ends: SessionPlan["ends"]): string | undefined {
+function deletionGuard(meta: SessionMeta, ends: SessionPlan["ends"], bulk?: boolean) {
+    if (meta.worktree?.environment === "computer" && !meta.worktree.release) {
+        return "Release its worktree first.";
+    }
+
+    return bulk ? activeWorkReason(ends, "bulk") : undefined;
+}
+
+function activeWorkReason(
+    ends: SessionPlan["ends"],
+    action: "bulk" | "release",
+): string | undefined {
     const reasons: string[] = [];
 
     if (ends.schedules > 0) {
@@ -304,6 +318,10 @@ function bulkSkipReason(ends: SessionPlan["ends"]): string | undefined {
 
     if (reasons.length === 0) {
         return undefined;
+    }
+
+    if (action === "release") {
+        return `Before releasing the worktree, stop or cancel ${reasons.join(", ")}.`;
     }
 
     return `Skipped in bulk cleanup: still has ${reasons.join(", ")}. Remove it individually to cancel them.`;
@@ -533,59 +551,17 @@ export class SessionCleanup {
             .map(([id]) => Number(id));
     }
 
-    #worktreeName(worktree: Worktree): string {
-        const name = basename(worktree.path);
-
-        if (
-            !name ||
-            name === "." ||
-            name === ".." ||
-            resolve(this.#app.dataDir, "worktrees", name) !== worktree.path
-        ) {
-            throw new Error("Not a managed worktree folder.");
-        }
-
-        return name;
-    }
-
-    #worktreeFolder(worktree: Worktree): string | undefined {
-        return this.#app.managedStorage.folder("worktrees", this.#worktreeName(worktree));
-    }
-
     async #worktree(id: ConversationId, worktree: Worktree): Promise<SessionPlan["worktree"]> {
-        if (this.#worktreeFolder(worktree) === undefined) {
+        if (worktree.release === "released") {
             return undefined;
         }
 
-        const app = this.#app;
-        const inside = (cwd: string) => inWorktree(worktree, cwd);
-        const mine = new Set(app.conversationsOf(id).map(Number));
-        let state: WorktreeState = "clean";
-
-        const sharedWithOther = Object.keys(app.sessionCatalogue()).some(
-            (key) =>
-                !mine.has(Number(key)) &&
-                inside(app.cwdOf(Number(key) as unknown as ConversationId)),
-        );
-
-        if (app.busyConversations().some((busy) => inside(app.cwdOf(busy)))) {
-            state = "busy";
-        } else if (sharedWithOther) {
-            state = "shared";
-        } else {
-            const status = await git(worktree.path, ["status", "--porcelain"]);
-
-            if (status.trim() !== "") {
-                state = "changes";
-            } else if (await hasIgnoredFiles(worktree.path).catch(() => true)) {
-                state = "ignored";
-            }
-        }
+        const state = await preflightWorktreeRelease(this.#app, id, worktree);
 
         return {
             path: worktree.path,
             branch: worktree.branch,
-            bytes: await sizeOf(worktree.path),
+            bytes: worktree.environment === "computer" ? 0 : await sizeOf(worktree.path),
             state,
         };
     }
@@ -677,14 +653,14 @@ export class SessionCleanup {
             options.includeRetiredBot === true,
             docs,
         );
-        const bulkBlocked = options.bulk === true ? bulkSkipReason(ends) : undefined;
+        const deletionBlocked = deletionGuard(meta, ends, options.bulk);
         const blocked =
             botBlocked ??
             (meta.archived !== true
                 ? "Archive it first."
                 : busy
                   ? "Pi is working in it. Stop it first."
-                  : (bulkBlocked ??
+                  : (deletionBlocked ??
                     (worktree?.state === "busy"
                         ? "Pi is working in its worktree. Stop it first."
                         : worktree?.state === "changes"
@@ -809,28 +785,10 @@ export class SessionCleanup {
                 continue;
             }
 
-            let folder;
-
             try {
-                folder = this.#worktreeFolder(meta.worktree);
-            } catch (error) {
-                outcomes.push({ id: Number(id), done: false, why: describe(error) });
-                continue;
-            }
+                const bytes = (await this.#worktree(id, meta.worktree))?.bytes ?? 0;
 
-            if (folder !== undefined && (await hasIgnoredFiles(folder).catch(() => true))) {
-                outcomes.push({ id: Number(id), done: false, why: IGNORED_STAYS });
-                continue;
-            }
-
-            const bytes = folder === undefined ? 0 : await sizeOf(folder);
-
-            try {
-                if (this.#worktreeFolder(meta.worktree) !== folder) {
-                    throw new Error("The worktree changed during cleanup.");
-                }
-
-                await this.#app.commands.removeWorktree(id, user, false);
+                await this.#app.commands.removeWorktree(id, user);
                 outcomes.push({ id: Number(id), done: true, bytes });
             } catch (error) {
                 outcomes.push({ id: Number(id), done: false, why: describe(error) });
@@ -993,6 +951,57 @@ export class SessionCleanup {
         };
     }
 
+    /** Check the session and its helpers in the transaction that removes or fences them. */
+    async requireInactive(
+        tx: Tx,
+        conversations: readonly ConversationId[],
+        action: "bulk" | "release",
+    ) {
+        const numbers = new Set(conversations.map(Number));
+        const hooksDoc = await tx.doc(HooksDoc);
+        const watchesDoc = await tx.doc(RepoWatchesDoc);
+        let scheduleCount = 0;
+        let hasPrWatch = false;
+        let backgroundCount = 0;
+
+        for (const conv of conversations) {
+            scheduleCount += pendingCount((await tx.doc(ScheduleDoc, conv)).items);
+
+            if (!hasPrWatch && (await tx.doc(WatchDoc, conv)).watch?.status === "watching") {
+                hasPrWatch = true;
+            }
+
+            const bgDoc = await tx.doc(BackgroundDoc, conv);
+
+            for (const item of Object.values(bgDoc.items)) {
+                if (item.status === "running" || item.status === "starting") {
+                    backgroundCount++;
+                }
+            }
+        }
+
+        const hookCount = Object.values(hooksDoc.items).filter((hook) =>
+            numbers.has(hook.target),
+        ).length;
+        const repoWatchCount = Object.values(watchesDoc.items).filter((watch) =>
+            numbers.has(watch.target),
+        ).length;
+        const skip = activeWorkReason(
+            {
+                schedules: scheduleCount,
+                prWatch: hasPrWatch,
+                hooks: hookCount,
+                repoWatches: repoWatchCount,
+                background: backgroundCount,
+            },
+            action,
+        );
+
+        if (skip !== undefined) {
+            throw new HttpError(409, skip);
+        }
+    }
+
     async #removeOne(
         userId: string,
         id: ConversationId,
@@ -1063,46 +1072,7 @@ export class SessionCleanup {
             const watchesDoc = await tx.doc(RepoWatchesDoc);
 
             if (options.bulk === true) {
-                let scheduleCount = 0;
-                let hasPrWatch = false;
-                let backgroundCount = 0;
-
-                for (const conv of conversations) {
-                    scheduleCount += pendingCount((await tx.doc(ScheduleDoc, conv)).items);
-
-                    if (
-                        !hasPrWatch &&
-                        (await tx.doc(WatchDoc, conv)).watch?.status === "watching"
-                    ) {
-                        hasPrWatch = true;
-                    }
-
-                    const bgDoc = await tx.doc(BackgroundDoc, conv);
-
-                    for (const item of Object.values(bgDoc.items)) {
-                        if (item.status === "running" || item.status === "starting") {
-                            backgroundCount++;
-                        }
-                    }
-                }
-
-                const hookCount = Object.values(hooksDoc.items).filter((hook) =>
-                    numbers.has(hook.target),
-                ).length;
-                const repoWatchCount = Object.values(watchesDoc.items).filter((watch) =>
-                    numbers.has(watch.target),
-                ).length;
-                const skip = bulkSkipReason({
-                    schedules: scheduleCount,
-                    prWatch: hasPrWatch,
-                    hooks: hookCount,
-                    repoWatches: repoWatchCount,
-                    background: backgroundCount,
-                });
-
-                if (skip !== undefined) {
-                    throw new HttpError(409, skip);
-                }
+                await this.requireInactive(tx, conversations, "bulk");
             }
 
             const retention = uploadRetention(sessionsDoc.items, deleted.items, leaving);
@@ -1124,10 +1094,10 @@ export class SessionCleanup {
                 folders.uploads[name] = app.managedStorage.capture("uploads", name);
             }
 
-            if (worktree !== undefined) {
+            if (worktree !== undefined && !worktree.environment) {
                 folders.worktree = app.managedStorage.capture(
                     "worktrees",
-                    this.#worktreeName(worktree),
+                    managedName(app.managedStorage.canonicalDataDir, worktree),
                 );
             }
 
@@ -1203,8 +1173,8 @@ export class SessionCleanup {
                     delete policies.derivedPreloadSkills[convKey];
                 }
 
-                if (policies.namedChildren !== undefined) {
-                    delete policies.namedChildren[convKey];
+                for (const workers of [policies.namedChildren, policies.selfWorkers]) {
+                    delete workers?.[convKey];
                 }
 
                 // Clear the logical persisted Samskara copy at chat removal; physical purge follows normal retention.
@@ -1669,6 +1639,7 @@ export class SessionCleanup {
     }
 
     async #runResume(): Promise<void> {
+        await reconcileWorktreeReleases(this.#app);
         await this.#syncLastStartupPurge().catch((error: unknown) =>
             this.#app.log(`Could not record startup database purge: ${describe(error)}`),
         );

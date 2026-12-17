@@ -282,18 +282,20 @@ export function MobileTopbarCarousel({ onMenu }) {
         }
     }, [current, ordered.length]);
 
-    return html`<nav class="chat-carousel" aria-label="Open chats" ref=${track}>
-        ${ordered.map(
-            (id) => html`<${CarouselSlide}
-                key=${id}
-                id=${id}
-                chat=${visible.get(id)}
-                active=${id === current}
-                state=${state}
-                onMenu=${onMenu}
-            />`,
-        )}
-    </nav>`;
+    return html`<div class="chat-carousel-wrap">
+        <nav class="chat-carousel" aria-label="Open chats" ref=${track}>
+            ${ordered.map(
+                (id) => html`<${CarouselSlide}
+                    key=${id}
+                    id=${id}
+                    chat=${visible.get(id)}
+                    active=${id === current}
+                    state=${state}
+                    onMenu=${onMenu}
+                />`,
+            )}
+        </nav>
+    </div>`;
 }
 
 /** Slim dot/urgency strip under the mobile topbar carousel (only when 2+ chats are open on phone). */

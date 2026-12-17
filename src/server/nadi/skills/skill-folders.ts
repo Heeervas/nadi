@@ -22,6 +22,13 @@ import { settingsEntries, type SkillSources } from "./skills.ts";
 import { PROTECTED } from "../computer/computer-binds.ts";
 
 export const FOLDER_LIMITS = { global: 16, bot: 8, entries: 2_000, depth: 6 } as const;
+export const IGNORED_ENTRIES = new Set([
+    ".git",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    ".DS_Store",
+]);
 
 /** `refused`: a hand-edited path that could never be added (`refusal`); it is not scanned or loaded. */
 export type FolderStatus = "ok" | "missing" | "not-folder" | "unreadable" | "too-large" | "refused";
@@ -203,7 +210,7 @@ function tooLarge(dir: string): boolean {
         }
 
         return list.some(({ name }) => {
-            if (name.startsWith(".") || name === "node_modules") {
+            if (name.startsWith(".") || name === "node_modules" || name === "__pycache__") {
                 return false;
             }
 
@@ -473,6 +480,7 @@ export type FolderApp = {
     };
     skillSources(): SkillSources;
     skillFolderPlaces(): FolderPlaces;
+    defaultSkillDirs?(): string[];
     computerSkillBinds(): Promise<Bind[]>;
     computerSkillsUnreadable(): ReadonlySet<string>;
     /** `bot` is the conversation of the bot whose list is checked; without it, the global list. */
@@ -611,4 +619,144 @@ export async function checkFolder(
     const [typed] = app.checkSkillFolders([path], bot);
 
     return folderRow(typed!, await rowContext(app, 1));
+}
+
+export type DetectedSkillFolder = {
+    path: string;
+    label: string;
+    skills: number;
+    sample: string[];
+    builtin: boolean;
+    alreadyConfigured: boolean;
+};
+
+const DETECT_CANDIDATES = [
+    [".hermes/skills", "Hermes skills", false],
+    [".claude/skills", "Claude Code skills", false],
+    [".codex/skills", "Codex skills", false],
+    [".agents/skills", "Shared agent skills", true],
+] as const;
+
+function probeSkillDir(home: string, rel: string): string | undefined {
+    try {
+        let cur = hostRealpath(home);
+
+        for (const part of rel.split("/")) {
+            cur = join(cur, part);
+            const st = lstatSync(cur);
+
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+                return undefined;
+            }
+        }
+
+        return cur;
+    } catch {
+        return undefined;
+    }
+}
+
+const DETECT_MAX_DEPTH = 3;
+
+function readDirSafe(folder: string): string[] | undefined {
+    try {
+        return readdirSync(folder);
+    } catch {
+        return undefined;
+    }
+}
+
+const isRegularFile = (path: string) =>
+    lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
+
+const isRegularDir = (path: string) =>
+    lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+
+/** Bounded symlink-safe skill scan for `detect`: skips symlinks and `IGNORED_ENTRIES`, max depth 3. */
+function detectedSkillNames(root: string): string[] | undefined {
+    const names: string[] = [];
+    let entries = 0;
+
+    const walk = (folder: string, depth: number): boolean => {
+        const items = readDirSafe(folder);
+
+        if (items === undefined) {
+            return depth > 0;
+        }
+
+        const active = items.filter((name) => !IGNORED_ENTRIES.has(name));
+
+        entries += active.length;
+
+        if (entries > FOLDER_LIMITS.entries) {
+            return false;
+        }
+
+        if (active.includes("SKILL.md") && isRegularFile(join(folder, "SKILL.md"))) {
+            names.push(basename(folder));
+
+            return true;
+        }
+
+        if (depth >= DETECT_MAX_DEPTH) {
+            return true;
+        }
+
+        for (const name of active) {
+            const child = join(folder, name);
+
+            if (isRegularDir(child) && !walk(child, depth + 1)) {
+                return false;
+            }
+        }
+
+        return true;
+    };
+
+    return walk(root, 0) ? [...new Set(names)].sort() : undefined;
+}
+
+/** `GET /api/skill-folders/detect`: known local harness skill libraries, symlink-safe and read-only. */
+export function detectSkillFolders(app: FolderApp): { candidates: DetectedSkillFolder[] } {
+    const places = app.skillFolderPlaces();
+    const saved = app.config.skillFolders.folders;
+    const defaults = app.defaultSkillDirs?.() ?? [
+        join(places.agentDir, "skills"),
+        join(places.home, ".agents", "skills"),
+    ];
+    const savedReals = saved.map((e) => canonicalHostPath(hostPath(e, places.home) ?? e));
+
+    return {
+        candidates: DETECT_CANDIDATES.flatMap(([rel, label, builtin]) => {
+            const dir = probeSkillDir(places.home, rel);
+            const typed = `~/${rel}`;
+
+            if (!dir || (!builtin && refusal(typed, places))) {
+                return [];
+            }
+
+            const names = detectedSkillNames(dir);
+
+            if (names === undefined) {
+                return [];
+            }
+
+            const dirReal = canonicalHostPath(dir);
+            const alreadyConfigured =
+                builtin ||
+                folderCovered(typed, saved, places, defaults) ||
+                savedReals.some((e) => within(e, dirReal));
+
+            return [
+                {
+                    path: typed,
+                    label,
+                    skills: names.length,
+                    sample: names.slice(0, 3),
+                    builtin,
+                    alreadyConfigured,
+                },
+            ];
+        }),
+    };
 }

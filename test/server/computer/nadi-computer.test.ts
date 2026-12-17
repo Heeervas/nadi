@@ -113,6 +113,8 @@ function mappedEnv(cwd: string): ExecutionEnv {
     mkdirSync(toReal(cwd), { recursive: true });
 
     const env = new LocalExecutionEnv({ cwd: toReal(cwd), connection: daemon });
+    // Temporary directories returned by this daemon are already real paths, like git's root.
+    const temporary = new Set<string>();
 
     return new Proxy(env, {
         get(target, key) {
@@ -129,7 +131,7 @@ function mappedEnv(cwd: string): ExecutionEnv {
             return async (...args: unknown[]) => {
                 const mapped = args.map((arg) => {
                     if (typeof arg === "string") {
-                        return toReal(arg);
+                        return temporary.has(arg) ? arg : toReal(arg);
                     }
 
                     if (arg !== null && typeof arg === "object" && "cwd" in arg) {
@@ -140,6 +142,14 @@ function mappedEnv(cwd: string): ExecutionEnv {
                 });
 
                 const result = await (value as (...a: unknown[]) => unknown).apply(target, mapped);
+
+                if (key === "createTempDir") {
+                    const dir = result as Result<string, FileError>;
+
+                    if (dir.ok) {
+                        temporary.add(dir.value);
+                    }
+                }
 
                 if (key === "openDirReader") {
                     const opened = result as Result<DirReader, FileError>;
@@ -409,7 +419,7 @@ test("skills come from the claimed folder, not from this machine", async () => {
     assert.equal(await answer(id), "has Linked-badger: true", "through a symbolic link");
 });
 
-test("Changes, diffs, undo, and branches run git in the claimed folder; worktrees stay on this machine", async () => {
+test("Changes, diffs, undo, and branches run git in the claimed folder; unknown environment providers cannot create worktrees", async () => {
     const folder = join(real, "bots", "epsilon");
     const sh = (command: string) => execSync(command, { cwd: folder, stdio: "pipe" }).toString();
 
@@ -490,7 +500,7 @@ test("Changes, diffs, undo, and branches run git in the claimed folder; worktree
     );
     await assert.rejects(
         app.commands.createSession(owner(app), { cwd: `${VIRTUAL}/bots/zeta`, worktree: true }),
-        /Worktrees are for folders on this machine/,
+        /Worktrees require a Host or Computer repository/,
     );
 });
 

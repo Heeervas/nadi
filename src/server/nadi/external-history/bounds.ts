@@ -9,12 +9,18 @@ export const MAX_ENTRIES = 500;
 export const MAX_FILES = 100;
 export const MAX_BYTES = 32 * 1024 * 1024;
 export const MAX_LINE = 1024 * 1024;
-export const DEADLINE_MS = 3_000;
+export const PROBE_DEADLINE_MS = 3_000;
+export const DEADLINE_MS = 10_000;
 
 export const unavailable = () => new HttpError(422, "External history source is unavailable.");
 export const deadlineError = () => new HttpError(504, "External history reached its time limit.");
 export const invalidHandle = () =>
     new HttpError(400, "Invalid or expired external history handle.");
+export const expiredCursor = () =>
+    new HttpError(
+        400,
+        "External history cursor expired or was evicted; start a new search without cursor.",
+    );
 export const unsupported = () =>
     new HttpError(422, "This external history harness is not supported.");
 
@@ -63,12 +69,13 @@ export function excerpt(text: string, query: string, max: number) {
 /** One budget for the whole operation, not a fresh allocation per source. */
 export class HistoryBudget {
     readonly #signal?: AbortSignal;
+    readonly deadline: number;
 
-    constructor(signal?: AbortSignal) {
+    constructor(signal?: AbortSignal, deadlineMs = DEADLINE_MS) {
         this.#signal = signal;
+        this.deadline = performance.now() + deadlineMs;
     }
 
-    readonly deadline = performance.now() + DEADLINE_MS;
     entries = 0;
     scannedFiles = 0;
     bytes = 0;

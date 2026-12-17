@@ -17,12 +17,14 @@ import {
     BackgroundDoc,
     rebased,
     SubagentsDoc,
+    TeamWorkDoc,
     type BackgroundTask,
 } from "../../../storage/docs.ts";
 import type { ProfileModel } from "../profile-model.ts";
 import { isDelegationEntry, isResultEntry } from "./delegation-entries.ts";
 import type { Call } from "./delegations.ts";
 import type { GroupOrigin } from "./groups.ts";
+import { isTeamOperationActive } from "./team-ops.ts";
 
 export const RESULT_PREFIX = "requested-result:";
 const MAX_PROVENANCE_HOPS = 25;
@@ -32,7 +34,8 @@ export const MAX_AUTHORITY_HOPS = 3;
 /** A parent's message in a subagent's chat (`subagents.ts`). */
 const SUBAGENT_MESSAGE = /(?:^|:)subagent[:-]\d+/;
 
-export const OWNER_WAKE = /^p:[^:]+:(?:owner-background-batch-|owner-subagent-reports:)/;
+export const OWNER_WAKE =
+    /^p:[^:]+:(?:owner-background-batch-|owner-subagent-reports:|owner-team-report:)/;
 export const MAX_DELEGATION_WAKES = 20;
 export const REVIEW = "Needs review";
 
@@ -423,6 +426,38 @@ export function stopOf(
     return stopped;
 }
 
+async function teamTaskInputs(
+    tx: Tx,
+    chat: ConversationId,
+    delegationId: string,
+): Promise<{ chat: ConversationId; id: SubmissionId | undefined }[]> {
+    const out: { chat: ConversationId; id: SubmissionId | undefined }[] = [];
+    const teamOps = (await tx.doc(TeamWorkDoc, chat)).operations;
+
+    for (const op of Object.values(teamOps)) {
+        if (op.origin?.delegation !== delegationId) {
+            continue;
+        }
+
+        if (op.worker !== undefined) {
+            const subId =
+                op.submission ?? (await tx.submissionByRequest(op.worker, op.requestId))?.id;
+
+            out.push({ chat: op.worker, id: subId });
+        }
+
+        const wakeId =
+            op.wakeSubmission ??
+            (op.reportRequestId
+                ? (await tx.submissionByRequest(chat, op.reportRequestId))?.id
+                : undefined);
+
+        out.push({ chat, id: wakeId });
+    }
+
+    return out;
+}
+
 /** Every native input of these tasks: briefs, results handed back to them, and their subagents' messages and reports. */
 export async function taskInputs(tx: Tx, items: Receipts, tree: string[]): Promise<TaskInput[]> {
     const inputs: { chat: ConversationId; id: SubmissionId | undefined }[] = [];
@@ -455,6 +490,8 @@ export async function taskInputs(tx: Tx, items: Receipts, tree: string[]): Promi
                 inputs.push({ chat, id: (await tx.submissionByRequest(chat, request))?.id });
             }
         }
+
+        inputs.push(...(await teamTaskInputs(tx, chat, each)));
     }
 
     return [
@@ -525,7 +562,11 @@ export async function certifiedWake(
 
     const origin = request.startsWith("subagent-reports:")
         ? (await tx.doc(SubagentsDoc, id)).wakes?.[request]?.origin
-        : undefined;
+        : request.startsWith("team-report:")
+          ? Object.values((await tx.doc(TeamWorkDoc, id)).operations).find(
+                (op) => op.reportRequestId === request || `team-report:${op.id}` === request,
+            )?.origin
+          : undefined;
 
     if (origin?.cleanDelegationWake && origin.delegation) {
         const receipt = (await tx.doc(DelegationsDoc)).items[origin.delegation];
@@ -964,6 +1005,40 @@ async function targetRunActivity(tx: Tx, each: Receipt, now: number) {
     return { ...entry, liveFp: liveProgress(live) };
 }
 
+async function teamActivity(tx: Tx, target: ConversationId, delegationId: string, now: number) {
+    const ops = Object.values((await tx.doc(TeamWorkDoc, target)).operations).filter(
+        (op) =>
+            op.engine === "session" &&
+            op.origin?.delegation === delegationId &&
+            isTeamOperationActive(op),
+    );
+    let at = 0;
+    const parts: string[] = [];
+
+    for (const op of ops) {
+        at = Math.max(at, clampAt(op.updatedAt, now));
+
+        if (op.worker === undefined) {
+            parts.push(`t:${op.id}:${op.status}`);
+            continue;
+        }
+
+        const workerLive = await tx.doc(LiveDoc, op.worker);
+        const workerEntry = await latestRealEntry(tx, op.worker, now);
+        const workerBg = backgroundActivity(
+            Object.values((await tx.doc(BackgroundDoc, op.worker)).items),
+            now,
+        );
+
+        at = Math.max(at, workerEntry.at, workerBg.at);
+        parts.push(
+            `t:${op.id}:${op.status}:${op.submission ?? ""}:${workerEntry.id}:${liveProgress(workerLive)}:${workerBg.fp}`,
+        );
+    }
+
+    return { fp: parts.sort().join(";"), at };
+}
+
 async function receiptNodeActivity(
     tx: Tx,
     eachId: string,
@@ -987,9 +1062,10 @@ async function receiptNodeActivity(
     );
     const bg = backgroundActivity(jobs, now);
     const sub = await subagentActivity(tx, target, eachId, now);
+    const team = await teamActivity(tx, target, eachId, now);
 
     return {
-        at: Math.max(childAt, run.at, bg.at, sub.at),
+        at: Math.max(childAt, run.at, bg.at, sub.at, team.at),
         fp: [
             eachId,
             each.submission ?? "",
@@ -1000,6 +1076,7 @@ async function receiptNodeActivity(
             run.liveFp,
             bg.fp,
             sub.fp,
+            team.fp,
         ].join("#"),
     };
 }

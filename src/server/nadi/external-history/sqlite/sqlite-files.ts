@@ -83,7 +83,7 @@ export function liveFile(
         throw unavailable();
     }
 
-    if (process.platform === "win32" || process.platform === "darwin") {
+    if (process.platform !== "linux") {
         throw new CannotReadLive();
     }
 
@@ -126,7 +126,10 @@ function privatePath(path: string, data: string, directory: boolean) {
 
     const { stat: info } = canonical(path, data, directory);
 
-    if ((info.mode & 0o777) !== (directory ? 0o700 : 0o600) || (!directory && info.nlink !== 1)) {
+    if (
+        (process.platform !== "win32" && (info.mode & 0o777) !== (directory ? 0o700 : 0o600)) ||
+        (!directory && info.nlink !== 1)
+    ) {
         throw unavailable();
     }
 
@@ -164,9 +167,9 @@ type Manifest = {
 
 type SnapshotBinding = Pick<HistorySource, "path" | "snapshotDir" | "snapshotLabel">;
 
-function receipt(root: string, data: string, source: SnapshotBinding) {
-    const manifest = withPrivateFile(join(root, "manifest.json"), data, (fd, size) => {
-        if (size > MANIFEST_BYTES || size === 0) {
+function privateText(path: string, data: string, limit: number) {
+    return withPrivateFile(path, data, (fd, size) => {
+        if (size > limit || size === 0) {
             throw unavailable();
         }
 
@@ -176,8 +179,28 @@ function receipt(root: string, data: string, source: SnapshotBinding) {
             throw unavailable();
         }
 
-        return JSON.parse(bytes.toString("utf8")) as Manifest;
+        return bytes.toString("utf8");
     });
+}
+
+function readLatestPointer(dir: string, data: string) {
+    const path = join(dir, "latest");
+    const pointer = lstatSync(path).isSymbolicLink()
+        ? readlinkSync(path)
+        : privateText(path, data, 128).trim();
+
+    if (!EH0_GENERATION.test(pointer)) {
+        throw unavailable();
+    }
+
+    return pointer;
+}
+
+function receipt(root: string, data: string, source: SnapshotBinding) {
+    const manifest = JSON.parse(
+        privateText(join(root, "manifest.json"), data, MANIFEST_BYTES),
+    ) as Manifest;
+    const binding = process.platform === "win32" ? source.path.toLowerCase() : source.path;
     const timestamp = Date.parse(manifest.timestamp ?? "");
     const entries =
         Array.isArray(manifest.databases) &&
@@ -187,7 +210,7 @@ function receipt(root: string, data: string, source: SnapshotBinding) {
     if (
         !entry ||
         entry.status !== "verified" ||
-        entry.source_path_sha256 !== createHash("sha256").update(source.path).digest("hex") ||
+        entry.source_path_sha256 !== createHash("sha256").update(binding).digest("hex") ||
         !/^\d{4,8}\.db$/.test(entry.file ?? "") ||
         !/^[a-f\d]{64}$/.test(entry.sha256 ?? "") ||
         !Number.isFinite(timestamp)
@@ -241,12 +264,7 @@ export function snapshotReceipt(source: SnapshotBinding, data: string) {
     const dir = source.snapshotDir;
 
     privatePath(dir, data, true);
-    const pointer = readlinkSync(join(dir, "latest"));
-
-    if (!EH0_GENERATION.test(pointer)) {
-        throw unavailable();
-    }
-
+    const pointer = readLatestPointer(dir, data);
     const root = join(dir, pointer);
 
     privatePath(join(dir, "generations"), data, true);

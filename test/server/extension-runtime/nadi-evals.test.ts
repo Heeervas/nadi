@@ -82,6 +82,7 @@ import {
     type SandboxOptions,
 } from "../../../src/server/extensions/nadi-evals/sandbox.ts";
 import {
+    answerChecks,
     freezeTrialConfiguration,
     sha256,
     type FrozenConfig,
@@ -1227,8 +1228,25 @@ test("the Markdown parser rejects extra fences and unbounded regex/schema checks
     );
     const spec = editableExample();
 
-    spec.answerChecks = [{ regex: "^(a+)+$" }];
-    assert.throws(() => parseEval(evalMarkdown(spec)), /fixed-width/);
+    const quantified = ["^(a+)+$", "(a|a)+$", "((a|b))+", "(a|b){2,}", "^(a+|b)$"];
+
+    for (const regex of [...quantified, "(a|b)\\1", "a|\\p{L}", "a|".repeat(32) + "a"]) {
+        spec.answerChecks = [{ regex }];
+        assert.throws(() => parseEval(evalMarkdown(spec)), /fixed-width atoms/);
+    }
+
+    for (const [regex, answer] of [
+        ["^(yes|no)$", "no"],
+        ["^(PASS|FAIL|SKIP)$", "SKIP"],
+        ["^yes$|^no$", "yes"],
+        ["^(?:a|b)$", "b"],
+    ] as const) {
+        spec.answerChecks = [{ regex }];
+        parseEval(evalMarkdown(spec));
+        assert.ok(answerChecks([{ regex }], answer)[0]?.passed);
+        assert.equal(answerChecks([{ regex }], answer + "!")[0]?.passed, false);
+    }
+
     spec.answerChecks = [{ schema: { pattern: "^(a+)+$" } }];
     assert.throws(() => parseEval(evalMarkdown(spec)), /keyword pattern/);
 });
@@ -2091,6 +2109,9 @@ test("trial subagent lease race, reporter recheck, and frozen declaration ignore
     const tryRace = () => runTrialSubagent(race, rId, { action: "spawn", name: "r", message: "H" });
 
     t.after(() => app.setSubagentModels(owner(app), saved));
+    // A live session offers subagent only without team, whose quick mode takes its place.
+    await app.setExtensionEnabled(owner(app), "agent-teams.ts", false);
+    t.after(() => app.setExtensionEnabled(owner(app), "agent-teams.ts", true));
     await assert.rejects(tryRace, /inherit trial/);
     assert.deepEqual((await app.harness.snapshot(SubagentsDoc, rId, context))?.agents, {});
 
@@ -4588,7 +4609,7 @@ test("EV1b rejects protected Git sources at preview and before transfer", async 
     );
 });
 
-test("EV1b excludes .nadi from fixtures, inline admission and Git transfer", async (t) => {
+test("EV1b excludes .nadi from fixtures and Git transfer", async (t) => {
     injectDocker(t);
     const suite = "protected-nadi";
     const fixture = join(evalStorage, suite, "input");
@@ -4627,22 +4648,56 @@ test("EV1b excludes .nadi from fixtures, inline admission and Git transfer", asy
     assert.equal(done.summary.arms[0]?.deltaPassed, undefined);
     assert.match(done.markdown, /Single-arm smoke run; no comparison/);
     assert.doesNotMatch(done.markdown, /Δ passed|Paired trials/);
-    await draftSmoke("protected-inline", {
-        cases: [
-            {
-                name: "inline",
-                task: "check",
-                start: { files: { ".nadi/private.txt": "synthetic" } },
-            },
-        ],
-    });
-    const { error } = await call<{ error: string }>(
-        "preview",
-        { templateId: "protected-inline" },
-        { status: 400 },
-    );
+});
 
-    assert.match(error, /conflicts with an excluded source: \.nadi\/private\.txt/);
+test("draft names excluded inline inputs and invalid matrix fields", async () => {
+    const inline = (path: string) => ({
+        cases: [{ ...smokeSpec.cases[0], start: { files: { [path]: "x" } } }],
+    });
+    const instructions = (path: string) => ({ base: { instructions: { files: { [path]: "x" } } } });
+
+    for (const [patch, reason] of [
+        [inline(".nadi/private.txt"), /protected.*\.nadi\/private\.txt/i],
+        [inline("evaluator/key"), /evaluator\/key/],
+        [inline("answers"), /answers.*answers\/secret/],
+        [instructions("answers/secret/AGENTS.md"), /answers\/secret\/AGENTS.md.*answers\/secret/],
+        [instructions(".git/AGENTS.md"), /protected.*\.git\/AGENTS.md/i],
+        [{ arms: undefined, vary: { "limits.maxTokens": [0] } }, /limits\.maxTokens/],
+    ] as const) {
+        const markdown = evalMarkdown({
+            ...smokeSpec,
+            evaluatorOnly: ["answers/secret"],
+            ...patch,
+        });
+        const { error } = await call<{ error: string }>(
+            "templates",
+            { name: "protected-inline", markdown },
+            { status: 400 },
+        );
+
+        assert.match(error, reason);
+    }
+});
+
+test("draft resolves Codemode from the arm and case together", () => {
+    const tools = { agent: ["codemode"] };
+    const enabled = { settings: { codemode: true } };
+
+    const parse = (base: object, requirements = {}, overrides = {}) => {
+        const arms = [{ name: "one", overrides }];
+        const cases = [{ ...smokeSpec.cases[0], requirements }];
+
+        return parseEval(evalMarkdown({ ...smokeSpec, base, arms, cases }));
+    };
+
+    const hint =
+        /Enable Codemode via settings.codemode: true instead of listing codemode in tools\.agent\./;
+
+    parse(botSpec({ tools }), enabled);
+    parse(botSpec(), { tools }, enabled);
+    assert.throws(() => parse({}, {}, { tools }), hint);
+    assert.throws(() => parse(botSpec(), { tools }), hint);
+    assert.throws(() => parse({ tools, ...enabled }), hint);
 });
 
 test("EV1b freezes six Builder-sized preload bodies in request order", async () => {
@@ -5060,6 +5115,7 @@ test("ordered trace rules reject malformed steps and unsafe args regex", () => {
     }
 
     assert.throws(() => parse({ order: [read, read], max: 1 }), /traceChecks/);
+    parse({ order: [read, { ...read, args: { regex: "^(yes|no)$" } }] });
     assert.throws(() => parse({ order: [read, unsafe] }), /fixed-width atoms/);
 });
 
@@ -5933,6 +5989,29 @@ function sealed(run: Run) {
     return JSON.parse(bytes) as FrozenConfig;
 }
 
+test("minimal Docker Codemode leases the preview limits after settings change", async (t) => {
+    injectDocker(t);
+    const leases = t.mock.method(hostSlot.evalFixtureHost, "registerConversationEnv");
+    const suite = "minimal-codemode";
+    const limits = { codemodeTimeoutSeconds: 37, codemodeInlineTokens: 321 };
+
+    await call("settings", { evalsRoot: evalStorage });
+    await draftSmoke(suite, { base: { model: LUNA, settings: { codemode: true } } });
+    const before = await makePreview(suite);
+
+    await app.setLimits(owner(app), limits);
+    t.after(() =>
+        app.setLimits(owner(app), { codemodeTimeoutSeconds: null, codemodeInlineTokens: null }),
+    );
+    const preview = await makePreview(suite);
+
+    assert.notEqual(before.trials[0]?.configHash, preview.trials[0]?.configHash);
+    assert.partialDeepStrictEqual(sealed(preview).minimalRuntime, limits);
+    await app.setLimits(owner(app), { codemodeTimeoutSeconds: 45, codemodeInlineTokens: 0 });
+    await runPreview(preview);
+    assert.partialDeepStrictEqual(leases.mock.calls[0]?.arguments[2]?.runtime, limits);
+});
+
 test("bot dimensions: reject unsupported executors, inert settings and unavailable slots", async (t) => {
     await botFixture(t);
 
@@ -6202,7 +6281,6 @@ test("bot harness rejects inconsistent requests before dispatch", async (t) => {
     );
     const rows: [object, RegExp][] = [
         [{ tools: { agent: ["bot_intercom"] } }, /bot_intercom/],
-        [{ tools: { agent: ["codemode"] } }, /codemode/],
         [{ tools: { agent: ["subagent"] } }, /subagent/],
         [{ network: "allow", tools: { agent: ["eval_mcp"] } }, /eval_mcp/],
         [{ network: "allow", mcp: ["all"] }, /MCP/],

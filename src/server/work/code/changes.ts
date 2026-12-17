@@ -44,8 +44,6 @@ const MAX_FILES = 500;
 const MAX_DIFF = 300_000;
 /** Untracked files are counted again on every look, so a larger one keeps its count unknown. */
 const MAX_COUNTED_BYTES = 2_000_000;
-/** How many untracked files are counted at once. */
-const COUNTS_AT_ONCE = 8;
 const GIT_TIMEOUT_MS = 15_000;
 
 /** Git for Changes, where the folder is (this machine, or the shared computer): quick, with room for a long diff. */
@@ -287,15 +285,66 @@ export function parseNumstat(output: string): Map<string, { added?: number; remo
     return counts;
 }
 
-/** A file's size and modification time, one of which changes when it does; undefined when it is not there. */
-async function versionOf(file: string, place: GitPlace): Promise<string | undefined> {
-    try {
-        const info = await place.lstat(file);
+type Status = ReturnType<typeof parseStatus>[number];
 
-        return `${info.size}:${info.mtimeMs}`;
-    } catch {
-        return undefined;
+/** Read metadata once, both for the size limit and to invalidate the browser's diff. */
+async function inspectFile(root: string, file: Status, place: GitPlace) {
+    const info = await place.lstat(join(root, file.path)).catch(() => undefined);
+
+    return {
+        ...file,
+        countable: info !== undefined && info.size <= MAX_COUNTED_BYTES && !file.path.endsWith("/"),
+        version: info && `${info.size}:${info.mtimeMs}`,
+    };
+}
+
+/** An empty index, not a copy of the user's staging area: even staged files before the first
+ * commit need their whole working content counted. Only the visible, size-checked paths enter it. */
+async function newFileCounts(root: string, paths: string[], place: GitPlace) {
+    const git = gitFor(place);
+    const args = ["-c", "core.hooksPath=" + place.devNull, "-c", "core.splitIndex=false"];
+
+    return place.withTemporaryIndex(async (options) => {
+        await git(root, [...args, "add", "-N", "--", ...paths], options);
+
+        return parseNumstat(
+            await git(root, [...args, "diff", "--numstat", "-z", ...DIFF_FLAGS], options),
+        );
+    });
+}
+
+async function changedFiles(
+    root: string,
+    status: Status[],
+    head: string | undefined,
+    place: GitPlace,
+) {
+    const git = gitFor(place);
+    const inspected = await Promise.all(status.map((file) => inspectFile(root, file, place)));
+    const paths = inspected
+        .filter((file) => file.countable && (file.code === "??" || !head))
+        .map((file) => file.path);
+    const tracked = head && status.some((file) => file.code !== "??");
+    const counts = tracked
+        ? parseNumstat(await git(root, ["diff", "HEAD", "--numstat", "-z", ...DIFF_FLAGS]))
+        : new Map<string, { added?: number; removed?: number }>();
+
+    if (paths.length) {
+        // A disappearing file can invalidate the batch. Keep the list and tracked counts; never fan out.
+        const added = await newFileCounts(root, paths, place).catch(() => [] as const);
+
+        for (const [path, count] of added) {
+            counts.set(path, count);
+        }
     }
+
+    return inspected.map(({ code, path, version }) => ({
+        path,
+        kind: kindOf(code),
+        ...counts.get(path),
+        byPi: false,
+        ...(version === undefined ? {} : { version }),
+    }));
 }
 
 /** Where a folder is in its repository, as git writes paths: `app/` for the folder app, empty at the top. */
@@ -319,16 +368,9 @@ export async function changesIn(
     try {
         root = (await git(cwd, ["rev-parse", "--show-toplevel"])).trim();
     } catch {
-        const edits = piEdits(entries, cwd);
-
-        return {
-            files: [],
-            more: 0,
-            piOnly: [...edits].map(([path, entryId]) => ({ path, entryId })),
-        };
+        return withEdits({ files: [], more: 0, piOnly: [] }, entries, cwd, false);
     }
 
-    const edits = piEdits(entries, cwd, place.canonical);
     const [branch, head, prefix, rawStatus] = await Promise.all([
         git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]).then(
             (name) => name.trim(),
@@ -343,88 +385,43 @@ export async function changesIn(
     ]);
     const changed = parseStatus(rawStatus).filter(({ path }) => path.startsWith(prefix));
     const status = changed.slice(0, MAX_FILES);
-    const hasTracked = status.some(({ code }) => code !== "??");
-    // Without a first commit or tracked modifications, skip `git diff HEAD --numstat`.
-    const counts =
-        head === undefined || !hasTracked
-            ? new Map()
-            : parseNumstat(await git(root, ["diff", "HEAD", "--numstat", "-z", ...DIFF_FLAGS]));
-
-    // HEAD diffs omit untracked files. Count only the visible, permitted files; Git keeps binary, attributes,
-    // symlinks and final-newline handling the same as each file's diff. No index or files are changed.
-    const count = async (path: string) => {
-        try {
-            if ((await place.lstat(join(root, path))).size > MAX_COUNTED_BYTES) {
-                return;
-            }
-
-            const added = parseNumstat(
-                await git(
-                    root,
-                    [
-                        "diff",
-                        "--no-index",
-                        "--numstat",
-                        "-z",
-                        ...DIFF_FLAGS,
-                        "--",
-                        place.devNull,
-                        path,
-                    ],
-                    {
-                        allowExit: [1],
-                    },
-                ),
-            ).get(path);
-
-            if (added !== undefined) {
-                counts.set(path, added);
-            }
-        } catch {
-            // A file can disappear or become unreadable after status. Keep the list, with its count unknown.
-        }
-    };
-
-    const uncounted = status.filter(({ code }) => code === "??" || head === undefined);
-    let next = 0;
-
-    await Promise.all(
-        Array.from({ length: COUNTS_AT_ONCE }, async () => {
-            while (next < uncounted.length) {
-                await count(uncounted[next++]!.path);
-            }
-        }),
-    );
-
-    const versions = await Promise.all(
-        status.map(({ path }) => versionOf(join(root, path), place)),
-    );
-    const files = status.map(({ code, path }, index): ChangedFile => {
-        const version = versions[index];
-
-        return {
-            path,
-            kind: kindOf(code),
-            ...counts.get(path),
-            byPi: edits.has(join(root, path)),
-            ...(version === undefined ? {} : { version }),
-        };
-    });
-    const shown = new Set(files.map((file) => join(root, file.path)));
-    const piOnly = [...edits]
-        .filter(([path]) => !shown.has(path))
-        .map(([path, entryId]) => ({ path: relative(root, path), entryId }));
-
-    return {
+    const scan = {
         repo: {
             root,
             ...(branch === undefined ? {} : { branch }),
             ...(head === undefined ? {} : { head }),
         },
-        files,
+        files: await changedFiles(root, status, head, place),
         more: changed.length - status.length,
-        piOnly,
+        piOnly: [],
     };
+
+    return withEdits(scan, entries, cwd, place.canonical);
+}
+
+/** Only the git scan can be shared. Overlay the requesting session's history without mutating it. */
+export function withEdits(
+    scan: Changes,
+    entries: readonly ClientEntry[],
+    cwd: string,
+    canonical: boolean,
+): Changes {
+    if (!entries.length) {
+        return scan;
+    }
+
+    const root = scan.repo?.root;
+    const edits = piEdits(entries, cwd, canonical && root !== undefined);
+    const files = scan.files.map((file) => ({
+        ...file,
+        byPi: edits.delete(join(root ?? cwd, file.path)),
+    }));
+    const piOnly = [...edits].map(([path, entryId]) => ({
+        path: root ? relative(root, path) : path,
+        entryId,
+    }));
+
+    return { ...scan, files, piOnly };
 }
 
 /**

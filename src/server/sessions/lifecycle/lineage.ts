@@ -575,6 +575,30 @@ class TreeBuilder {
         this.#remainingSpine = spine.length + this.#spineParents.size + (groupRoot ? 1 : 0);
     }
 
+    hostCandidates(root: Spec): number[] {
+        const tree = this.build(root);
+        // A running Host job can still appear in overflow, even below the depth cap.
+        const candidates = new Set<number>();
+
+        for (const id of this.#expanded) {
+            if (this.#scope.byId.get(id)?.background) {
+                candidates.add(id);
+            }
+        }
+
+        const visit = (node: LineageNode) => {
+            if (node.id !== undefined && this.#scope.byId.has(node.id)) {
+                candidates.add(node.id);
+            }
+
+            node.children.forEach(visit);
+        };
+
+        visit(tree);
+
+        return [...candidates].slice(0, MAX_LINEAGE_NODES);
+    }
+
     build(spec: Spec): LineageNode {
         const root = this.#place(spec, 0)!;
 
@@ -1209,51 +1233,19 @@ function flags(builder: TreeBuilder, hiddenParent: boolean, truncated: boolean) 
     };
 }
 
-function reachableHostSessions(
-    scope: Scope,
-    seeds: readonly number[],
-    spine: readonly number[],
-): number[] {
-    if (!scope.ownerView) {
+/** Use the same spine reservations, depth and sibling priorities as the final tree. */
+function hostCandidates(scope: Scope, spine: readonly number[], groupRoot?: Spec): number[] {
+    const seed = spine.at(-1)!;
+
+    if (!scope.ownerView || (groupRoot === undefined && !scope.byId.has(seed))) {
         return [];
     }
 
-    const spineSet = new Set(spine);
-    const visited = new Set<number>();
-    const queue: number[] = [];
+    const builder = new TreeBuilder(scope, spine, groupRoot !== undefined);
 
-    const enqueue = (convId: number) => {
-        if (!visited.has(convId)) {
-            visited.add(convId);
-            queue.push(convId);
-        }
-    };
-
-    seeds.forEach(enqueue);
-
-    for (let index = 0; index < queue.length; index++) {
-        const convId = queue[index]!;
-
-        for (const child of scope.forkChildren.get(convId) ?? []) {
-            if (child.archived !== true || spineSet.has(child.id)) {
-                enqueue(child.id);
-            }
-        }
-
-        for (const child of scope.linkedChildren.get(convId) ?? []) {
-            if (child.archived !== true || spineSet.has(child.id)) {
-                enqueue(child.id);
-            }
-        }
-
-        for (const receipt of scope.receiptsBySource.get(convId) ?? []) {
-            if (scope.byId.has(receipt.target)) {
-                enqueue(receipt.target);
-            }
-        }
-    }
-
-    return [...visited].filter((convId) => scope.byId.has(convId));
+    return builder.hostCandidates(
+        groupRoot ?? { ref: { kind: "session", id: seed }, edge: "root" },
+    );
 }
 
 async function hostTaskSnapshotsFor(
@@ -1277,18 +1269,6 @@ async function hostTaskSnapshotsFor(
     );
 
     return new Map(pairs);
-}
-
-function groupDelegationSeeds(receipts: readonly OwnerReceipt[], groupId: string): number[] {
-    const targets = new Set<number>();
-
-    for (const receipt of receipts) {
-        if (receipt.groupId === groupId && validLink(receipt)) {
-            targets.add(receipt.target);
-        }
-    }
-
-    return [...targets];
 }
 
 export async function getSessionLineage(
@@ -1331,10 +1311,10 @@ export async function getSessionLineage(
 
     if (group !== undefined) {
         const preScope = scopeOf(app, user, receipts, group.groupId);
-        const candidateIds = reachableHostSessions(
+        const candidateIds = hostCandidates(
             preScope,
-            groupDelegationSeeds(receipts, group.groupId),
             spine.ids,
+            groupRootOf(app, user, group.groupId, group),
         );
         const hostSnapshots = await hostTaskSnapshotsFor(app, candidateIds);
 
@@ -1346,7 +1326,7 @@ export async function getSessionLineage(
         return { currentId, root, ...flags(builder, false, spine.truncated) };
     }
 
-    const candidateIds = reachableHostSessions(scope, [spine.ids.at(-1)!], spine.ids);
+    const candidateIds = hostCandidates(scope, spine.ids);
 
     if (candidateIds.length > 0) {
         const hostSnapshots = await hostTaskSnapshotsFor(app, candidateIds);
@@ -1426,10 +1406,10 @@ export async function getGroupLineage(
     }
 
     const preScope = scopeOf(app, user, receipts, groupId);
-    const candidateIds = reachableHostSessions(
+    const candidateIds = hostCandidates(
         preScope,
-        groupDelegationSeeds(receipts, groupId),
         [],
+        groupRootOf(app, user, groupId, { groupId, ...snapshot }),
     );
     const hostSnapshots = await hostTaskSnapshotsFor(app, candidateIds);
 

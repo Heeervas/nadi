@@ -778,17 +778,85 @@ export class Computer {
     env(cwd: string, workspaceImport?: WorkspaceImport): ExecutionEnv {
         const folder = normalFolder(cwd);
         const key = workspaceImport === undefined ? folder : `${folder}\0${workspaceImport.key}`;
+
+        return this.#cachedEnv(key, () =>
+            this.#environment(folder, () => this.#make(folder, workspaceImport)),
+        );
+    }
+
+    /**
+     * The environment of a task folder placed on the computer (`SessionMeta.placement`): it must already be there,
+     * through an active bind or in the volume. Never made: a missing bind fails each call instead of leaving an empty
+     * folder in its place.
+     */
+    existingEnv(cwd: string): ExecutionEnv {
+        const folder = normalFolder(cwd);
+
+        return this.#cachedEnv(`${folder}\0existing`, () =>
+            this.#environment(folder, () => this.#checked(folder)),
+        );
+    }
+
+    /** A folder's canonical path on the computer, checked without making anything. */
+    async existingDirectory(cwd: string, ctx: Context = BACKGROUND_CONTEXT): Promise<string> {
+        const folder = normalFolder(cwd);
+
+        if (inRetiredComputerWorkspaces(folder)) {
+            throw new HttpError(409, retiredWorkspaceMessage(folder));
+        }
+
+        return this.use("checking a Computer folder", async () => {
+            const home = new RemoteExecutionEnv({
+                connection: this.connection,
+                id: COMPUTER_ENV_ID,
+                cwd: COMPUTER_HOME,
+            });
+            const canonical = await home.canonicalPath(folder, ctx);
+            const info = canonical.ok ? await home.fileInfo(canonical.value, ctx) : undefined;
+
+            if (!canonical.ok || !info?.ok || info.value.kind !== "directory") {
+                throw new HttpError(404, `${folder} is not an existing folder on the Computer.`);
+            }
+
+            return canonical.value;
+        });
+    }
+
+    /** One probe at a time per folder, shared by the calls that wait on it; every later use probes again. */
+    #checked(folder: string): Promise<void> {
+        const key = `${folder}\0existing`;
+        let checked = this.#made.get(key);
+
+        if (checked === undefined) {
+            const probe = this.existingDirectory(folder).then(() => undefined);
+
+            // A bind can go away (or come back) at any time: only the probe in flight is shared.
+            const settled = () => {
+                if (this.#made.get(key) === probe) {
+                    this.#made.delete(key);
+                }
+            };
+
+            probe.then(settled, settled);
+            this.#made.set(key, probe);
+            checked = probe;
+        }
+
+        return checked;
+    }
+
+    #cachedEnv(key: string, create: () => ExecutionEnv): ExecutionEnv {
         let env = this.#envs.get(key);
 
         if (env === undefined) {
-            env = this.#environment(folder, workspaceImport);
+            env = create();
             this.#envs.set(key, env);
         }
 
         return env;
     }
 
-    #environment(folder: string, workspaceImport?: WorkspaceImport): ExecutionEnv {
+    #environment(folder: string, prepare: () => Promise<void>): ExecutionEnv {
         const make = () =>
             new RemoteExecutionEnv({
                 connection: this.connection,
@@ -815,7 +883,7 @@ export class Computer {
 
                     try {
                         release = this.hold("a tool call");
-                        await this.#make(folder, workspaceImport);
+                        await prepare();
                     } catch (error) {
                         release?.();
                         // As every ExecutionEnv method: an expected failure is a result, not a throw.

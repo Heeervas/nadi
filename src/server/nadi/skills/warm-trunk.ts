@@ -14,6 +14,8 @@ export type PreloadedSkill = { name: string; description: string; filePath: stri
 type PreloadEntry = { name: string; bytes?: number; ok: boolean; reason?: string };
 type PreloadFailure = { name: string; reason: string };
 type PreloadRead = { skill: PreloadedSkill; source: string };
+const PRELOADED_HEADER =
+    "These skills are preloaded: below is the complete current text of each SKILL.md. Do not read their SKILL.md again; read only files under their references/ when needed.\n\n";
 const WARNING =
     "Skill preload skipped. Check preloadSkills, the available skills, and the preload limits in Settings → Limits.";
 
@@ -270,12 +272,12 @@ export function warmTrunk(
 
             return (
                 loaded
-                    .map(({ skill, source }) => {
+                    .map(({ skill, source }, index) => {
                         const displayPath = relative
                             ? relativeToCwd(skill.filePath, cwd, onComputer)
                             : skill.filePath;
 
-                        return `## ${skill.name} (${displayPath})\n\n${source.trim()}`;
+                        return `${index === 0 ? PRELOADED_HEADER : ""}## ${skill.name} (${displayPath})\n\n${source.trim()}`;
                     })
                     .join("\n\n") || undefined
             );

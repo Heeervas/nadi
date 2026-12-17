@@ -184,6 +184,41 @@ test("its answer becomes text and tool calls; bad arguments and errors are said 
         /not an object/,
         "the model hears why the bad call failed",
     );
+    const leaked = answerOf(
+        {
+            structured_output: {
+                text: "",
+                tool_calls: [
+                    {
+                        name: "classify",
+                        arguments: { images: ["/tmp/nadi-claude-abc123/tmp/1.jpg"] },
+                    },
+                    { name: "vision_analyze", arguments: { path: "uploads/1.jpg", question: "q" } },
+                ],
+            },
+        },
+        "nadi-claude-abc123",
+    );
+
+    assert.equal(leaked.stopReason, "toolUse");
+    assert.deepEqual(
+        (leaked.content[0] as { arguments: unknown }).arguments,
+        {},
+        "rejected scratch-path arguments are redacted",
+    );
+    assert.match(
+        (leaked.content[0] as { argumentsError?: string }).argumentsError!,
+        /internal CLI wrapper temp path/,
+    );
+    assert.doesNotMatch(
+        (leaked.content[0] as { argumentsError?: string }).argumentsError!,
+        /nadi-claude-abc123/,
+    );
+    assert.equal((leaked.content[1] as { argumentsError?: string }).argumentsError, undefined);
+    assert.deepEqual((leaked.content[1] as { arguments: unknown }).arguments, {
+        path: "uploads/1.jpg",
+        question: "q",
+    });
     assert.equal(
         answerOf({ structured_output: { text: "hi", tool_calls: [] } }).stopReason,
         "stop",
@@ -372,19 +407,18 @@ test("a session on Claude Code calls its tools and answers with their results", 
     assert.ok(!args.includes("--effort"), "off leaves Claude Code's own default");
     assert.ok(args.includes("--resume"), "the request with the tool's result resumed the session");
     assert.ok(!args.includes("--settings"), "the owner's Claude Code settings (advisor) apply");
-    assert.match(
-        readFileSync(join(records, "system.txt"), "utf8"),
-        /^You are the model behind an agent harness/,
-    );
-    assert.match(
-        readFileSync(join(records, "cwd.txt"), "utf8"),
-        /nadi-claude-/,
-        "a folder of its own",
-    );
+    const system = readFileSync(join(records, "system.txt"), "utf8");
+
+    assert.match(system, /^You are the model behind an agent harness/);
+    assert.match(system, /\[Image: source: \.\.\.\]/, "warns against wrapper-injected paths");
+    const cwd = readFileSync(join(records, "cwd.txt"), "utf8").trim();
+
+    assert.match(cwd, /nadi-claude-/, "a folder of its own");
     const env = readFileSync(join(records, "env.txt"), "utf8");
 
     assert.doesNotMatch(env, /ANTHROPIC_API_KEY/, "no key to bill");
     assert.match(env, /^DISABLE_AUTO_COMPACT=1$/m, "Claude Code does not compact by itself");
+    assert.ok(env.split("\n").includes(`TMPDIR=${join(cwd, "tmp")}`), "TMPDIR isolated in folder");
 });
 
 test("a session's thinking level is Claude Code's effort", async () => {
@@ -479,7 +513,7 @@ function conversations(
         saved: (id: string) => existsSync(join(saved, "a-folder", `${id}.jsonl`)),
         ask: (
             messages: unknown[],
-            sessionId: string,
+            sessionId: string | undefined,
             options?: { model?: string; signal?: AbortSignal },
         ) => {
             const target = options?.model ? getModel(options.model) : sonnet;
@@ -488,7 +522,7 @@ function conversations(
 
             return provider
                 .streamSimple(target, { messages } as never, {
-                    sessionId,
+                    ...(sessionId === undefined ? {} : { sessionId }),
                     ...(options?.signal === undefined ? {} : { signal: options.signal }),
                 })
                 .result();
@@ -878,4 +912,54 @@ test("changing claudeCodeWindow updates the model window and compaction threshol
     assert.equal(rowOf(reset, "sonnet").contextWindow, 400_000);
     assert.equal(rowOf(reset, "haiku").contextWindow, 200_000);
     assert.equal(rowOf(reset, "sonnet").backgroundTokens, 32_768);
+});
+
+test("wrapper scratch paths fail before execution with redacted args, and isolated TMPDIR cleans up", async () => {
+    const id = await session();
+
+    rmSync(join(records, "calls.txt"), { force: true });
+    await say(app, id, "wrapper path structured");
+    const calls = readFileSync(join(records, "calls.txt"), "utf8").trim().split("\n");
+    const cwd = readFileSync(join(records, "cwd.txt"), "utf8").trim();
+    const scratchName = cwd.split(/[\\/]/).at(-1)!;
+    const resumedInput = readFileSync(join(records, "input.txt"), "utf8");
+
+    assert.equal(calls.length, 2, "structured rejection keeps the session and resumes");
+    assert.match(calls[0]!, /^new /);
+    assert.match(calls[1]!, /^resume /);
+    assert.equal(existsSync(join(records, "must-not-run")), false, "rejected call never executed");
+    assert.match(resumedInput, /sibling-ok/, "valid sibling call still ran");
+    assert.match(resumedInput, /, failed[\s\S]*internal CLI wrapper temp path.*Do not retry/);
+    assert.doesNotMatch(resumedInput, new RegExp(scratchName), "scratch name not echoed in delta");
+    assert.doesNotMatch(
+        JSON.stringify(await app.transcripts.allEntries(id, true)),
+        new RegExp(scratchName),
+        "scratch name redacted from transcript",
+    );
+    assert.ok(existsSync(join(cwd, "tmp", "claude-1000", "spilled.jpg")), "spilled image in home");
+    stopClaudeCli();
+    assert.equal(existsSync(cwd), false, "discard removes home and isolated TMPDIR images");
+
+    // Direct tool_use route goes through the same guard without running the command or echoing any scratch folder.
+    const directId = await session();
+
+    await say(app, directId, "wrapper path direct");
+    const directResumed = readFileSync(join(records, "input.txt"), "utf8");
+
+    assert.equal(existsSync(join(records, "must-not-run-direct")), false);
+    assert.match(directResumed, /, failed[\s\S]*internal CLI wrapper temp path/);
+    assert.doesNotMatch(directResumed, /nadi-claude-/);
+    assert.doesNotMatch(
+        JSON.stringify(await app.transcripts.allEntries(directId, true)),
+        /nadi-claude-/,
+    );
+    stopClaudeCli();
+
+    // Stateless run (no sessionId) removes its temp folder and isolated TMPDIR on close.
+    const stateless = conversations();
+
+    await stateless.ask([{ role: "user", content: "two requests", timestamp: 1 }], undefined);
+    const statelessCwd = readFileSync(join(records, "cwd.txt"), "utf8").trim();
+
+    assert.equal(existsSync(statelessCwd), false, "stateless close removes home and TMPDIR");
 });

@@ -65,4 +65,6 @@ export type RelayRequest =
     | { op: "stop" }
     | { op: "call"; path: string; options: Omit<import("../client.ts").Call, "signal"> };
 
-export type RelayReply = { ok: true; value?: unknown } | { ok: false; status: number };
+export type RelayReply =
+    | { ok: true; value?: unknown }
+    | { ok: false; status: number; detail?: import("../client.ts").BusyDetail };

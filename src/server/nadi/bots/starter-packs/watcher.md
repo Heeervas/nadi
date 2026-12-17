@@ -4,6 +4,7 @@ description: Check pages on a schedule for price changes, open appointments or n
 tools:
     [
         browser,
+        codemode,
         read,
         ask,
         artifact,

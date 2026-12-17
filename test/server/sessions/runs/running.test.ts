@@ -226,6 +226,44 @@ test("the board reads the task graph once, and takes each session's folder and m
     await (await app.harness.submission(submissionId, context))!.wait(context);
 });
 
+test("task reads overlap within a bound and preserve order across one failed read", async (t) => {
+    const id = await newSession(app);
+    const nodes = Array.from({ length: 9 }, (_, index) => ({
+        id: index + 1,
+        kind: "pi.tool",
+        conversationId: id,
+        state: { status: "running" },
+    })) as unknown as TaskGraphNode[];
+    let active = 0;
+    let peak = 0;
+    let calls = 0;
+
+    t.mock.method(app.harness, "snapshot", async () => {
+        const call = ++calls;
+
+        peak = Math.max(peak, ++active);
+
+        if (call === 1) {
+            await new Promise((resolve) => setImmediate(resolve));
+        } else {
+            await Promise.resolve();
+        }
+
+        active--;
+
+        if (call === 3) {
+            throw new Error("unavailable");
+        }
+    });
+    const [session] = await runningNow(app, owner(app), nodes);
+
+    assert.equal(peak, 4);
+    assert.deepEqual(
+        session?.tasks.map((task) => task.id),
+        [1, 2, 4, 5, 6, 7, 8, 9],
+    );
+});
+
 test("a group thread's round says what it does", async () => {
     const id = await newSession(app);
     const round = {

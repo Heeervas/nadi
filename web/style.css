@@ -1050,10 +1050,26 @@ kbd {
     border-bottom: 0;
 }
 
-.chat-carousel {
+.chat-carousel-wrap {
     position: relative;
     flex: 1;
     min-width: 0;
+    overflow: hidden;
+}
+
+.chat-carousel-wrap::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 22px;
+    background: linear-gradient(to right, transparent, var(--bg));
+    pointer-events: none;
+}
+
+.chat-carousel {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -1062,7 +1078,6 @@ kbd {
     scroll-snap-type: x proximity;
     scrollbar-width: none;
     padding: 2px 24px 2px 2px;
-    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 22px), transparent 100%);
 }
 
 .chat-carousel::-webkit-scrollbar {
@@ -1657,7 +1672,8 @@ kbd {
 
 .scroller {
     flex: 1;
-    overflow-x: clip;
+    min-height: 0;
+    overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
     /* Room for the scrollbar on both sides, kept whether or not it shows: the column stays put, centered over the
@@ -28018,7 +28034,9 @@ pre.gallery-code {
 }
 
 /* The bot hop (bot-flight.js): the header's face waits while the live traveller is on its way. */
-:root[data-bot-landing] .topbar-face {
+:root[data-bot-landing] .topbar-face,
+:root[data-bot-landing] .chat-slide.current .chat-tab-face,
+:root[data-bot-landing] .session-pane[data-active] .pane-tab-item.selected .pane-head-face {
     opacity: 0;
 }
 
@@ -28650,6 +28668,24 @@ pre.gallery-code {
 .sk-badge.is-result {
     background: var(--warn-soft);
     border: 1px solid var(--warn-line);
+    color: var(--warn);
+}
+
+.sk-badge.is-readonly {
+    background: var(--card-2);
+    border: 1px solid var(--hair-2);
+    color: var(--muted);
+}
+
+.sk-cost {
+    flex: none;
+    color: var(--muted);
+    font: 500 11px/1 var(--mono);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.sk-cost.is-warn {
     color: var(--warn);
 }
 
@@ -29850,16 +29886,24 @@ pre.gallery-code {
     border-bottom-left-radius: 0;
 }
 
-/* A row: the node, then its own actions in the flow (Stop, Hide). The fill goes on the row, actions included. */
+/* A row: top band holds node + in-flow actions; bottom band expands drawer or quick reply. */
 .lineage-row-box {
     position: relative;
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
-    gap: 2px;
     min-width: 0;
     border: 1px solid transparent;
     border-radius: var(--r-row);
     transition: background-color var(--t-hover) var(--ease-out);
+}
+
+.lineage-row-top {
+    display: flex;
+    align-items: flex-start;
+    gap: 2px;
+    flex: 1 0 100%;
+    min-width: 0;
 }
 
 .lineage-row-box.is-current {
@@ -29867,8 +29911,13 @@ pre.gallery-code {
     border-color: var(--accent-line);
 }
 
+.lineage-row-box.is-expanded:not(.is-current) {
+    border-color: var(--hair);
+    background: var(--card);
+}
+
 @media (hover: hover) and (pointer: fine) {
-    .lineage-row-box:not(.is-current):hover:has(> .lineage-node:enabled) {
+    .lineage-row-box:not(.is-current):hover:has(.lineage-node:enabled) {
         background: var(--hover);
     }
 }
@@ -29982,6 +30031,29 @@ pre.gallery-code {
     color: var(--err);
 }
 
+.lineage-node-context {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.25;
+}
+
+.lineage-ctx-env {
+    flex: none;
+    color: var(--muted);
+}
+
+.lineage-ctx-place {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .lineage-node-right {
     display: inline-flex;
     align-items: center;
@@ -30020,13 +30092,165 @@ pre.gallery-code {
     font: 500 10px/1.2 var(--mono);
 }
 
+.lineage-row-actions {
+    position: relative;
+    z-index: 1;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 2px 0 0;
+}
+
 .lineage-action {
     width: var(--ib-row);
     height: var(--ib-row);
     position: relative;
     z-index: 1;
     flex: none;
-    margin: 2px 2px 0 0;
+}
+
+.lineage-accept.button.small {
+    height: var(--ib-row);
+    min-height: var(--ib-row);
+    padding: 0 8px;
+    font-size: 11.5px;
+}
+
+.lineage-details-toggle > .icon {
+    transition: transform var(--t-fade) var(--ease-out);
+}
+
+.lineage-details-toggle[aria-expanded="true"] > .icon {
+    transform: rotate(90deg);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .lineage-action-quiet {
+        opacity: 0;
+        transition: opacity var(--t-hover) var(--ease-out);
+    }
+
+    .lineage-row-box:hover .lineage-action-quiet,
+    .lineage-row-box:focus-within .lineage-action-quiet,
+    .lineage-action-quiet.is-open {
+        opacity: 1;
+    }
+}
+
+.lineage-drawer {
+    flex: 1 0 100%;
+    min-width: 0;
+    padding: 8px 10px 8px 28px;
+    border-top: 1px solid var(--hair);
+}
+
+.lineage-drawer-grid {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 4px 10px;
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.35;
+}
+
+.lineage-drawer-key {
+    color: var(--faint);
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.lineage-drawer-val {
+    margin: 0;
+    color: var(--body);
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.lineage-drawer-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.lineage-reply-bar {
+    flex: 1 0 100%;
+    min-width: 0;
+    padding: 6px 8px 8px 28px;
+    border-top: 1px solid var(--hair);
+}
+
+.lineage-reply-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.lineage-reply-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: var(--control-h-sm);
+    padding: 0 9px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-control);
+    background: var(--bg);
+    color: var(--text);
+    font: 400 13px/1.2 var(--sans);
+}
+
+.lineage-reply-input:focus {
+    outline: none;
+    border-color: var(--accent-line);
+}
+
+.lineage-inline-error {
+    margin-top: 5px;
+    font-size: 12px;
+}
+
+.lineage-row-error {
+    flex: 1 0 100%;
+    padding: 0 10px 6px 28px;
+}
+
+@media (pointer: coarse) {
+    .lineage-reply-input {
+        font-size: 16px;
+    }
+}
+
+.lineage-completed-toggle {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    min-height: 28px;
+    padding: 3px 8px;
+    border: 1px solid transparent;
+    border-radius: var(--r-row);
+    background: transparent;
+    color: var(--muted);
+    font: 500 12px/1.3 var(--sans);
+    cursor: pointer;
+    touch-action: manipulation;
+    transition:
+        background-color var(--t-hover) var(--ease-out),
+        color var(--t-hover) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .lineage-completed-toggle:hover {
+        background: var(--hover);
+        color: var(--body);
+    }
+}
+
+.lineage-completed-toggle:focus-visible {
+    outline: 1px solid var(--focus-ring);
+    outline-offset: -1px;
 }
 
 .lineage-note {
@@ -30066,8 +30290,20 @@ pre.gallery-code {
         min-height: 36px;
     }
 
-    .lineage-row-box.agent-row .lineage-node-line > .agent-model {
+    .lineage-completed-toggle {
+        min-height: 32px;
+    }
+
+    .lineage-row-box.agent-row .lineage-node-line > .agent-model,
+    .lineage-accept,
+    .lineage-action-desktop {
         display: none;
+    }
+
+    .lineage-drawer,
+    .lineage-reply-bar,
+    .lineage-row-error {
+        padding-left: 20px;
     }
 }
 

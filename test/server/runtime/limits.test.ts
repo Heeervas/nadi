@@ -68,7 +68,7 @@ test("stored limits that cannot be used read as defaults, and writes are checked
 
     assert.equal(odd.limit("toolOutputMaxLines"), 4000);
     assert.equal(odd.limit("toolSearchMatches"), 2);
-    assert.equal(odd.limit("codemodeTimeoutSeconds"), 60);
+    assert.equal(odd.limit("codemodeTimeoutSeconds"), 180);
     assert.equal(odd.limitSet("compactionReserveTokens"), true);
 
     assert.throws(() => parseLimitChanges({ toolSearchMatches: 0 }), /from 1 to 20/);

@@ -476,18 +476,23 @@ test("Adjust 1: rejects guests, invites, shared sessions, and hook-relay- tainte
 
     t.after(() => server.close());
 
-    // Start one legitimate owner task first so we can test log read / stop rejection on it.
-    const task = await app.background.start(id, {
-        command: "echo secret-host-log; sleep 30",
-        notify: false,
-    });
+    const startOwnerTask = async () => {
+        const task = await app.background.start(id, {
+            command: "echo secret-host-log; sleep 30",
+            notify: false,
+        });
 
-    t.after(() => app.background.stop(id, task.id).catch(() => undefined));
-    await until(
-        async () =>
-            (await app.background.head(id, task.id))?.text.includes("secret-host-log") === true,
-        "log flushed",
-    );
+        t.after(() => app.background.stop(id, task.id).catch(() => undefined));
+        await until(
+            async () =>
+                (await app.background.head(id, task.id))?.text.includes("secret-host-log") === true,
+            "log flushed",
+        );
+
+        return task;
+    };
+
+    const sharedTask = await startOwnerTask();
 
     // 1. Active session invite blocks start, read, head, output, list, stop, and HTTP routes.
     app.config.addInvite("invite-bg-1", {
@@ -500,11 +505,11 @@ test("Adjust 1: rejects guests, invites, shared sessions, and hook-relay- tainte
         app.background.start(id, { command: "echo no", notify: false }),
         /private owner sessions/i,
     );
-    await assert.rejects(app.background.read(id, task.id), /private owner sessions/i);
-    await assert.rejects(app.background.head(id, task.id), /private owner sessions/i);
-    await assert.rejects(app.background.stop(id, task.id), /private owner sessions/i);
+    await assert.rejects(app.background.read(id, sharedTask.id), /private owner sessions/i);
+    await assert.rejects(app.background.head(id, sharedTask.id), /private owner sessions/i);
+    await assert.rejects(app.background.stop(id, sharedTask.id), /private owner sessions/i);
     assert.equal(
-        (await server.request(`c/${id}/background/${task.id}/output`, app.config.ownerToken))
+        (await server.request(`c/${id}/background/${sharedTask.id}/output`, app.config.ownerToken))
             .status,
         403,
     );
@@ -515,11 +520,12 @@ test("Adjust 1: rejects guests, invites, shared sessions, and hook-relay- tainte
 
     assert.equal((await server.request(`c/${id}/background`, guestToken)).status, 403);
     assert.equal(
-        (await server.request(`c/${id}/background/${task.id}/output`, guestToken)).status,
+        (await server.request(`c/${id}/background/${sharedTask.id}/output`, guestToken)).status,
         403,
     );
     assert.equal(
-        (await server.request(`c/${id}/background/${task.taskId}/stop`, guestToken, {})).status,
+        (await server.request(`c/${id}/background/${sharedTask.taskId}/stop`, guestToken, {}))
+            .status,
         403,
     );
     const guestRunning = await runningNow(app, guest);
@@ -529,9 +535,22 @@ test("Adjust 1: rejects guests, invites, shared sessions, and hook-relay- tainte
         false,
         "guest never sees background tasks on Running now",
     );
+    // The watch must stop the owner's task when the session loses privacy.
+    await until(
+        async () =>
+            (await app.harness.snapshot(BackgroundDoc, id, context))?.items[sharedTask.id]
+                ?.status === "stopped",
+        "the watch to stop the shared session's task",
+    );
     app.config.removeUser(guest.id);
 
+    const stopped = await app.background.head(id, sharedTask.id);
+
+    assert.match(stopped?.item.why ?? "", /no longer a private Host owner session/);
+
     // 3. Multi-hop `hook-relay-` external taint blocks start, output, list, and stop inside a model turn.
+    const task = await startOwnerTask();
+
     await loadTools(app, id, "background");
 
     const submitTainted = async (args: Record<string, string>, suffix: string) => {

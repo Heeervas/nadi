@@ -87,6 +87,8 @@ export default function nadiVision(host: NadiHost) {
                         throw new Error("vision_analyze needs a private owner turn on Host.");
                     }
 
+                    const trial =
+                        host.cwdOf(id).startsWith("eval://") || host.hasConversationEnv?.(id);
                     const { file, bytes } = await workspaceFile(
                         host,
                         api.env,
@@ -96,9 +98,9 @@ export default function nadiVision(host: NadiHost) {
                             accept: acceptImage,
                             tooLarge: TOO_LARGE,
                             allowOutsideWorkspace:
-                                !host.onHost(id) &&
-                                !host.cwdOf(id).startsWith("eval://") &&
-                                !host.hasConversationEnv?.(id),
+                                !trial &&
+                                (!host.onHost(id) ||
+                                    (await host.isPrivateOwnerAutomationTurn(id, api.taskId))),
                         },
                         context,
                     );

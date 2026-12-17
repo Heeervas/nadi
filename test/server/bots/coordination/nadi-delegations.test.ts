@@ -50,7 +50,10 @@ import {
     startProfileSession,
     submitProfileSession,
 } from "../../../../src/server/nadi/bots/coordination/profile-sessions.ts";
-import { COLD_RESUME_ENTRY } from "../../../../src/server/sessions/records/entry-format.ts";
+import {
+    COLD_RESUME_ENTRY,
+    NOTE_ENTRY,
+} from "../../../../src/server/sessions/records/entry-format.ts";
 import type { ClientEntry } from "../../../../src/server/sessions/records/projection.ts";
 import { requestFor } from "../../../../src/server/sessions/submissions/requests.ts";
 import { returnFromFork } from "../../../../src/server/sessions/lifecycle/fork-return.ts";
@@ -834,6 +837,26 @@ test("Group work starts in a fresh chat and its result returns to the thread onc
         async () => (await roomSaw(item.group!.originRoom)).includes("<bot-message>"),
         "the room can read the answer while its audience holds",
     );
+});
+
+test("a Group result wake can start new work after its round ended", async () => {
+    const team = await groupTeam();
+    const next = { profile: "Worker", chat: "new", brief: "Fourth hop", reason: HANDOFF_REASON };
+
+    answer = `ROOM_CALL ${JSON.stringify(next)} END`;
+    parent.resolve();
+    await roomWork(team);
+    await until(async () => !(await thread(team)).answering, "the round ends first");
+    worker.resolve();
+    const seen = () => [...systemPrompts.keys()].join("\n");
+
+    await until(
+        async () => Object.keys(await records()).length === 2 || seen().includes("overlay"),
+        "the wake's bot_delegate call returns",
+    );
+    assert.doesNotMatch(seen(), /settled overlay/);
+    await until(async () => (await record()).submission !== undefined, "new work admitted");
+    assert.equal((await record()).group?.groupId, team.id);
 });
 
 test("Group delegation posts a short status fallback (not raw worker prose) when the follow-up cap is exhausted", async (t) => {
@@ -1703,7 +1726,8 @@ test("a hand-off can start a Host bot in a project folder, with both AGENTS.md f
         [{ folder: join(project, "missing") }, /Cannot start in folder .*missing/],
         [{ folder: "relative" }, /absolute path/],
         [{ folder, chat: String(target) }, /only for a fresh delegation/],
-        [{ folder, profile: "Boxed" }, /works on the Computer/],
+        // A Computer bot's folder is checked on the Computer, never taken from Host.
+        [{ folder, profile: "Boxed" }, /on the Computer: It is not inside .*active bind/],
     ] as const) {
         const refused = await ask(args);
 
@@ -1728,6 +1752,171 @@ test("a hand-off can start a Host bot in a project folder, with both AGENTS.md f
     assert.equal(prompt.split("PROJECT_RULES").length, 2);
     assert.equal(prompt.split("WORKER_RULES").length, 2);
     assert.doesNotMatch(prompt, /OUTSIDE_RULES/);
+});
+
+/**
+ * A placed chat's forks and their linked sessions stay where it was placed, with no Host worktree of a Computer folder.
+ * Returns a linked session whose origin fork is deleted.
+ */
+async function assertForksStayPlaced(id: ConversationId, placement: object) {
+    await (await app.harness.submission((await record()).submission!, context))!.wait(context);
+    const reply = (await app.transcripts.allEntries(id, false)).findLast(
+        ({ kind }) => kind === "assistant",
+    )!;
+
+    await assert.rejects(
+        app.commands.fork(id, owner(app), { entryId: reply.id, worktree: true }),
+        /placed on the Computer, but its path would make the worktree on the other side/,
+    );
+    const fork = (await app.commands.fork(id, owner(app), { entryId: reply.id })).id;
+
+    assert.deepEqual(app.sessionMeta(fork)?.placement, placement);
+    const { submissionId } = await send(fork, "Carry on here.");
+
+    await (await app.harness.submission(submissionId, context))!.wait(context);
+    const { session: linked } = await app.linkedSessions.start(
+        fork,
+        { message: "Go on" },
+        "placed",
+    );
+
+    assert.deepEqual(app.sessionMeta(linked)?.placement, placement);
+    await app.commands.updateSession(fork, owner(app), { archived: true });
+    await app.sessionCleanup.remove(owner(app).id, [Number(fork)]);
+    assert.equal(app.sessionMeta(fork), undefined);
+
+    return linked;
+}
+
+/** The same path for a Host bot is Host's folder; native lessons for the two never mix. */
+async function sameFolderOnHost(placed: ConversationId, shared: string) {
+    const hostChat = (
+        await startProfileSession(app, owner(app), target, "same-path", { folder: shared })
+    ).id;
+
+    assert.equal(app.onHost(hostChat), true);
+    assert.equal(app.cwdOf(hostChat), app.cwdOf(placed));
+    assert.deepEqual(app.sessionMeta(hostChat)?.placement, { env: "host", folder: shared });
+    // Host's git is never asked about the Computer's folder.
+    assert.equal((await app.memory.project(placed, shared))?.key, `computer:${shared}`);
+    assert.notEqual((await app.memory.project(hostChat, shared))?.key, `computer:${shared}`);
+
+    return hostChat;
+}
+
+test("a Computer bot's hand-off folder is checked there, never made, and stays on the Computer after a restart", async (t) => {
+    // A path both sides have: Host has this folder, and the Computer has a bind mounted at the same path.
+    const shared = mkdtempSync(join(root, "both-sides-"));
+    const boxed = await app.bots.create(owner(app), { name: "Boxed", kind: "computer" });
+    const slug = app.bots.of(boxed.id)!.computerSlug!;
+    const home = join(app.home, "Nadi", "computer", "bots", slug);
+    let bound = true;
+    let present = false;
+    let bounded = false;
+    const checked: string[] = [];
+
+    const fakeComputer = () => {
+        t.mock.method(app.computer, "activeBindMounts", async () =>
+            bound ? [{ source: "/elsewhere", target: shared, mode: "rw" as const }] : [],
+        );
+        t.mock.method(app.computer, "existingDirectory", async (path: string, ctx?: Context) => {
+            checked.push(path);
+            bounded ||= ctx?.abortSignal !== undefined;
+
+            if (!present) {
+                throw new Error(`${path} is not an existing folder on the Computer.`);
+            }
+
+            return path;
+        });
+    };
+
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, "AGENTS.md"), "BOXED_HOME_RULES");
+    fakeComputer();
+    parent.resolve();
+    worker.resolve();
+    const ask = (args: object) =>
+        toolResult(
+            `Call ${JSON.stringify({ profile: "Boxed", chat: "new", brief: "Work there", reason: HANDOFF_REASON, ...args })}`,
+            "bot_delegate",
+        );
+
+    for (const [state, problem] of [
+        [{ bound: false, present: true }, /not inside .*active bind/],
+        [{ bound: true, present: false }, /not an existing folder on the Computer/],
+    ] as const) {
+        ({ bound, present } = state);
+        const refused = await ask({ folder: shared });
+
+        assert.equal(refused?.isError, true);
+        assert.match(refused?.text ?? "", problem);
+    }
+
+    assert.deepEqual(await records(), {});
+    present = true;
+    const started = await ask({ folder: `${shared}/` });
+
+    assert.equal(started?.isError, false, started?.text ?? "no result");
+    assert.ok(bounded, "the start's probe has a deadline");
+    await placed();
+    const { route } = await record();
+    const placement = { env: "computer", folder: shared };
+
+    assert.equal(route.cwd, shared);
+    assert.equal(app.onHost(route.target), false);
+    assert.deepEqual(app.sessionMeta(route.target)?.placement, placement);
+    // Its own workspace rules come with it, read on the server for the prompt only.
+    const prompt = JSON.stringify(
+        [...systemPrompts].find(([task]) => task.includes(`${TASK_FENCE}\nWork there`))?.[1],
+    );
+
+    assert.match(prompt, /BOXED_HOME_RULES/);
+    assert.doesNotMatch(
+        (await app.harness.snapshot(AgentDoc, route.target, context))?.instructions ?? "",
+        /BOXED_HOME_RULES/,
+    );
+
+    const linked = await assertForksStayPlaced(route.target, placement);
+
+    const hostChat = await sameFolderOnHost(route.target, shared);
+
+    await app.close();
+    app = await openApp(model, dataDir, undefined, { mainBot: true });
+    fakeComputer();
+    assert.equal(app.onHost(route.target), false);
+    assert.equal(app.onHost(hostChat), true);
+    assert.equal(app.onHost(linked), false, "its origin is gone, its placement is its own");
+    // The bind went away: each use fails instead of making an empty folder in its place.
+    present = false;
+    checked.length = 0;
+    const read = await app.envFor(route.target).fileInfo(join(shared, "x"), context);
+
+    assert.equal(read.ok, false);
+    assert.deepEqual(checked, [shared]);
+});
+
+test("a task folder placed under /nadi is checked on every use, never made or imported", async (t) => {
+    const folder = "/nadi/placed-project";
+    const probed: string[] = [];
+
+    t.mock.method(app.computer, "existingDirectory", async (path: string) => {
+        probed.push(path);
+
+        return path;
+    });
+    const made = t.mock.method(app.computer, "env");
+    const imported = t.mock.method(app.toolPolicies, "namedWorkspaceImport");
+    const placement = { env: "computer" as const, folder };
+    const { id } = await app.commands.createSession(owner(app), { cwd: folder }, { placement });
+    const env = app.envFor(id);
+
+    await env.fileInfo(`${folder}/a`, context);
+    await env.fileInfo(`${folder}/b`, context);
+    app.computerResources(folder, undefined, id);
+    assert.deepEqual(probed, [folder, folder]);
+    assert.equal(made.mock.callCount(), 0);
+    assert.equal(imported.mock.callCount(), 0);
 });
 
 test("explicit targets cannot cross profiles or use group rooms, archived, retired or derived chats", async () => {
@@ -1799,6 +1988,23 @@ test("explicit targets cannot cross profiles or use group rooms, archived, retir
     );
     assert.deepEqual(await records(), {});
     assert.equal(await nativeCount(target, TASK_FENCE), 0);
+});
+
+test("delegation explains main bot refusals and invalid reasons", async (t) => {
+    const lead = await fileBot(t, "Lead", "[Worker]");
+    const om = app.bots.of(main)!.name;
+
+    assert.match(
+        (await toolResult(`Delegate ${om} new Check.`, "bot_delegate", lead))?.text ?? "",
+        /not in your delegates list/,
+    );
+    const args = { profile: "Worker", chat: "new", brief: "Check.", reason: "two\nlines" };
+
+    assert.match(
+        (await toolResult(`Call ${JSON.stringify(args)}`, "bot_delegate"))?.text ?? "",
+        /single line of at most 160 characters/,
+    );
+    assert.deepEqual(await records(), {});
 });
 
 test("archiving an original chat does not switch off outgoing delegation", async (t) => {
@@ -2558,6 +2764,124 @@ test("an idle stranded inbox is refused, not folded into tracked work", async ()
     assert.ok(response?.text.includes(reason));
     assert.equal((await record()).selectionRefusal, reason);
     assert.equal(await nativeCount(main, reason), 1, "the chat receipt explains the refusal");
+});
+
+for (const [label, end, kind, human, stranded] of [
+    ["a Computer bot's failed turn", "fail", "computer", false, "report"],
+    ["a personal Stop", "stop", "host", false, "report"],
+    ["a failed turn, except a person's own message", "fail", "host", true, "report"],
+    ["a failed turn, through its result's own receipt", "fail", "host", false, "result"],
+] as const) {
+    test(`new work recovers a stale ${stranded} after ${label}`, async () => {
+        if (kind === "computer") {
+            target = (await app.bots.create(owner(app), { name: "Boxed", kind })).id;
+            process.env.NOID_DELEGATION_TARGET = String(target);
+            await app.commands.configure(target, owner(app), { model: pick, thinkingLevel: "off" });
+        }
+
+        parent.resolve();
+        worker.resolve();
+        await start("First job.");
+        await placed();
+        const old = Object.keys(await records()).at(-1)!;
+
+        await until(() => !app.isBusy(main) && !app.isBusy(target), "first job settled");
+        busyFails = end === "fail";
+        await send(target, "Hold");
+        await until(() => delegationContext.has("Hold"), "the target is busy");
+        const request =
+            stranded === "report" ? "subagent-reports:999998:1" : "requested-result:delegation-999";
+        const text = `stranded ${stranded}`;
+        const data = { by: "bot", name: "Requested result", text, requestedResult: true };
+        const draft = {
+            content: text,
+            whenBusy: "followUp",
+            requestId: request,
+            onAbort: "keep",
+        } as const;
+        const wake = await (
+            await app.conversation(target)
+        ).submit(
+            {
+                type: "input",
+                ...draft,
+                ...(stranded === "result" ? { entry: { kind: NOTE_ENTRY, data } } : {}),
+            },
+            context,
+        );
+
+        await app.harness.commit(async (tx) => {
+            const { items } = await tx.doc(DelegationsDoc);
+            const sender = { id: app.bots.of(target)!.id, name: "Worker" };
+            const reports = [{ name: "lost", text, origin: { delegation: old } }];
+
+            if (stranded === "report") {
+                (await tx.doc(SubagentsDoc, target)).sending = { request, reports };
+            } else {
+                const { delivery: _, ...first } = items[old]!;
+
+                items["delegation-999"] = { ...first, source: target, sender, write: wake.id };
+            }
+        }, context);
+        const person = human ? await send(target, "Owner note") : undefined;
+
+        if (end === "stop") {
+            await app.commands.abort(target, owner(app));
+        }
+
+        busy.resolve();
+        await until(() => !app.isBusy(target), "the target's turn ended");
+        const response = await toolResult("Start Second job.", "bot_delegate");
+
+        if (person) {
+            const queued = await app.harness.submission(person.submissionId, context);
+            const inbox = (await app.harness.snapshot(InboxDoc, target, context))!.items;
+
+            assert.match(response?.text ?? "", /messages left waiting/);
+            assert.equal((await queued!.status(context)).status, "queued");
+            assert.ok(inbox.some(({ id }) => id === person.submissionId));
+            assert.equal((await wake.status(context)).status, "queued");
+
+            return;
+        }
+
+        assert.match(response?.text ?? "", /Admitted/);
+        assert.equal((await wake.status(context)).status, "unanswered");
+        assert.equal(await nativeCount(target, text), 1, "kept once as a display-only note");
+
+        if (stranded === "result") {
+            assert.notEqual((await records())["delegation-999"]?.write, wake.id, "woken again");
+        }
+    });
+}
+
+test("a parent's failed turn leaves its child's queued result to the child's receipt", async (t) => {
+    const spare = (await app.bots.create(owner(app), { name: "Spare", kind: "host", folder: work }))
+        .id;
+
+    await app.commands.configure(spare, owner(app), { model: pick, thinkingLevel: "off" });
+    await app.toolPolicies.save(owner(app), target, { delegates: ["Spare"] });
+    const call = { profile: "Spare", chat: "new", brief: "Spare check", reason: HANDOFF_REASON };
+
+    await start(workerCall("bot_delegate", call));
+    worker.resolve();
+    const rows = async () => Object.values(await records());
+    const child = async () => (await rows()).find((r) => r.source === target);
+
+    await until(async () => (await child())?.write !== undefined, "child result queued");
+    // The parent settles first: until then the child's receipt cannot place into the Worker.
+    const canSee = app.canSee.bind(app);
+    const held = t.mock.method(app, "canSee", (...args: Parameters<typeof canSee>) =>
+        args[1] === target ? false : canSee(...args),
+    );
+
+    parentFails = true;
+    parent.resolve();
+    await until(async () => (await rows())[0]?.outcome === "Failed", "parent failed");
+    held.mock.restore();
+    await until(async () => (await child())?.delivery !== undefined, "child result recovered");
+    assert.equal((await child())!.delivery, "placed");
+    assert.equal(await nativeCount(target, "Child work (not delivered)"), 0);
 });
 
 test("a busy destination receives a native follow-up, not a steer", async (t) => {

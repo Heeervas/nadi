@@ -6,16 +6,21 @@ import type { Context } from "@earendil-works/chord/context";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import {
     CODEMODE_TOOL_NAME,
+    CodemodeStoreDoc,
     createCodemodeExtension,
+    createCodemodeTool,
     namespacesOf,
+    type CodemodeGlobal,
     type CodemodeNestedCall,
     type CodemodeToolDetails,
 } from "@earendil-works/pi-durable/codemode";
 import {
     defineExtension,
+    LiveDoc,
     NestedCallDoc,
     type Agent,
     type ConversationId,
+    type PromptSection,
     type TaskId,
     type ToolExecutionApi,
     type ToolExecutionResult,
@@ -24,7 +29,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { CodemodeBudgetDoc } from "../storage/docs.ts";
 import type { NadiHost } from "../extension-runtime/host.ts";
-import { SCRIPT_CALLS } from "../nadi/tools/codemode-budget.ts";
+import { pausableSandbox, SCRIPT_CALLS, TIMEOUT_NOTE } from "../nadi/tools/codemode-budget.ts";
 import { COMPUTER_ENV_ID } from "../nadi/computer/computer.ts";
 
 import { projectTrialTools } from "./nadi-evals/trial-runtime.ts";
@@ -35,23 +40,78 @@ type CodemodeHost = Pick<
     NadiHost,
     | "codemodeSandbox"
     | "toolsAllowed"
+    | "inspectTurnTools"
     | "useComputerTool"
     | "limit"
     | "trialToolView"
     | "trialRuntime"
->;
+> & { approvals?: NadiHost["approvals"] };
 
 const BATCHING_HINT =
     "Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output instead of making many separate calls.";
+
+/** pi-codemode's `MAX_STORE_TOTAL_CHARS`: what `store()` may hold per session, in key plus JSON characters. */
+const STORE_LIMIT_CHARS = 1024 * 1024;
+const NADI_DESCRIPTION = `The owner's script time caps timeout_ms (the codemode section shows it); approval waits don't count. \`await storeStats()\`: { totalChars, limitChars, keyCount, keys: [{ key, chars }] }, largest first, of the committed store.`;
+
+async function storeStats(api: ToolExecutionApi, context: Context) {
+    const values =
+        (await api.snapshot(CodemodeStoreDoc, api.conversationId, context))?.values ?? {};
+    // Counted as pi-codemode's store() counts: key length plus JSON text length.
+    const keys = Object.entries(values)
+        .map(([key, value]) => ({ key, chars: key.length + JSON.stringify(value).length }))
+        .sort((a, b) => b.chars - a.chars);
+    const totalChars = keys.reduce((total, { chars }) => total + chars, 0);
+
+    return { totalChars, limitChars: STORE_LIMIT_CHARS, keyCount: keys.length, keys };
+}
+
+/** Journaled like every global, so a replayed script reads the answer its first run got. */
+const STORE_STATS: CodemodeGlobal = {
+    name: "storeStats",
+    execute: (_args, api, context) => storeStats(api, context),
+};
+
+/** A full or nearly full store: name the largest keys, which a script can prune. */
+async function storeNote(text: string, api: ToolExecutionApi, context: Context) {
+    const stats = await storeStats(api, context);
+
+    if (!text.includes("store is full") && stats.totalChars <= STORE_LIMIT_CHARS * 0.8) {
+        return undefined;
+    }
+
+    const top = stats.keys.slice(0, 5).map(({ key, chars }) => `${JSON.stringify(key)} ${chars}`);
+
+    return `Codemode store: ${stats.totalChars} of ${STORE_LIMIT_CHARS} characters used. Largest keys: ${top.join(", ")}. Prune with store(key, undefined).`;
+}
+
+function scriptSeconds(host: CodemodeHost, id: ConversationId) {
+    return (
+        host.trialRuntime?.(id)?.codemodeTimeoutSeconds ??
+        host.limit?.("codemodeTimeoutSeconds") ??
+        limitRow("codemodeTimeoutSeconds").default
+    );
+}
 
 async function filterCodemodeAgent(
     host: CodemodeHost,
     id: ConversationId,
     original: Agent,
     context: Context,
+    turn?: { taskId: TaskId; phase: "tool" | "generation" },
 ): Promise<Agent> {
     const agent = projectTrialTools(original, host.trialToolView?.(id));
-    const allowed = await host.toolsAllowed(id, context);
+    const candidates = [
+        ...new Set([
+            ...agent.tools.map(({ name }) => name),
+            ...agent.callable.map(({ name }) => name),
+        ]),
+    ];
+    const allowed =
+        turn !== undefined && host.inspectTurnTools !== undefined
+            ? (await host.inspectTurnTools(id, turn.taskId, turn.phase, candidates, context))
+                  .allowed
+            : await host.toolsAllowed(id, context);
     const callable = agent.callable.filter(
         ({ name }) => name !== CODEMODE_TOOL_NAME && allowed(name),
     );
@@ -144,12 +204,10 @@ function recoveredRow(
         return { id, name, args: "", status: "ok", path, durationMs };
     }
 
-    const receipt = nestedReceipt(name, details);
-
-    return receipt && { id, name, args: "", status: "ok", ...receipt, durationMs };
+    return { id, name, args: "", status: "ok", ...nestedReceipt(name, details), durationMs };
 }
 
-/** An expired replay returns before the VM can rebuild its rows. Recover proven edits and receipts. */
+/** An expired replay returns before the VM can rebuild its rows. Recover every completed call, with edits and receipts. */
 async function recoverNestedCalls(api: ToolExecutionApi, context: Context) {
     const calls: RecoveredCall[] = [];
     const budget = await api.snapshot(CodemodeBudgetDoc, api.taskId, context);
@@ -359,6 +417,42 @@ async function appendNestedImages(
     return content;
 }
 
+async function renderCodemodeSection(
+    host: CodemodeHost,
+    sectionNow: (id: ConversationId) => PromptSection,
+    input: Parameters<PromptSection["render"]>[0],
+    context: Context,
+) {
+    if (!input.agent.tools.some(({ name }) => name === CODEMODE_TOOL_NAME)) {
+        return undefined;
+    }
+
+    const live = await input.read?.snapshot?.(LiveDoc, input.conversationId, context);
+    const taskId = live?.run?.taskId;
+    const agent = await filterCodemodeAgent(
+        host,
+        input.conversationId,
+        input.agent,
+        context,
+        taskId === undefined ? undefined : { taskId, phase: "generation" },
+    );
+    const offered = new Set(agent.tools.map(({ name }) => name));
+
+    if (!offered.delete(CODEMODE_TOOL_NAME)) {
+        return undefined;
+    }
+
+    const callable = agent.callable.filter(({ name }) => !offered.has(name));
+    const catalog = await sectionNow(input.conversationId).render(
+        { ...input, agent: { ...agent, callable } },
+        context,
+    );
+    const hint = offered.size > 0 ? BATCHING_HINT : undefined;
+    const limit = `Codemode script time here: ${scriptSeconds(host, input.conversationId)} s.`;
+
+    return [hint, catalog, limit].filter(Boolean).join("\n\n");
+}
+
 export default function createCodemode(host: CodemodeHost) {
     // Native models.* bypasses the owner's classifier slot, caps and spend.
     // Keep it off; scripts use tools.classify.
@@ -368,7 +462,10 @@ export default function createCodemode(host: CodemodeHost) {
         host.limit?.("codemodeInlineTokens") ?? limitRow("codemodeInlineTokens").default;
     let sectionBudget = inlineTokens();
     const native = nativeFor(sectionBudget);
-    const tool = native.tools![0]!;
+    const tool = {
+        ...native.tools![0]!,
+        description: `${native.tools![0]!.description}\n\n${NADI_DESCRIPTION}`,
+    };
     let section = native.sections![0]!;
 
     // The owner's budget for declarations listed up front (`codemodeInlineTokens`), read at each prompt.
@@ -386,16 +483,11 @@ export default function createCodemode(host: CodemodeHost) {
     const wrapped: ToolRegistration = {
         ...tool,
         async execute(args, api, context) {
-            const agent = await filterCodemodeAgent(
-                host,
-                api.conversationId,
-                await api.agent(context),
-                context,
-            );
-            const result = await tool.execute(args, { ...api, agent: async () => agent }, context);
+            const { agent, result } = await runScript(host, args, api, context);
+            const notes = await notesFor(args, result, api, context);
 
             if (result.details === undefined) {
-                return result;
+                return notes.length === 0 ? result : withNotes(result, result.output ?? [], notes);
             }
 
             const details = await enrichNestedCalls(
@@ -409,7 +501,7 @@ export default function createCodemode(host: CodemodeHost) {
                 tool.outputLimits?.maxBytes ?? 0,
             );
 
-            return { ...result, details, output };
+            return withNotes({ ...result, details }, output, notes);
         },
     };
 
@@ -420,35 +512,57 @@ export default function createCodemode(host: CodemodeHost) {
         sections: [
             {
                 ...native.sections![0]!,
-                async render(input, context) {
-                    if (!input.agent.tools.some(({ name }) => name === CODEMODE_TOOL_NAME)) {
-                        return undefined;
-                    }
-
-                    const agent = await filterCodemodeAgent(
-                        host,
-                        input.conversationId,
-                        input.agent,
-                        context,
-                    );
-                    const offered = new Set(agent.tools.map(({ name }) => name));
-
-                    if (!offered.delete(CODEMODE_TOOL_NAME)) {
-                        return undefined;
-                    }
-
-                    const callable = agent.callable.filter(({ name }) => !offered.has(name));
-                    const catalog = await sectionNow(input.conversationId).render(
-                        { ...input, agent: { ...agent, callable } },
-                        context,
-                    );
-                    const hint = offered.size > 0 ? BATCHING_HINT : undefined;
-
-                    return hint && catalog ? `${hint}\n\n${catalog}` : (hint ?? catalog);
-                },
+                render: (input, context) => renderCodemodeSection(host, sectionNow, input, context),
             },
         ],
     });
+}
+
+/** Per call: the sandbox's clock pauses for this call's own approvals. */
+async function runScript(
+    host: CodemodeHost,
+    args: unknown,
+    api: ToolExecutionApi,
+    context: Context,
+) {
+    const agent = await filterCodemodeAgent(
+        host,
+        api.conversationId,
+        await api.agent(context),
+        context,
+        { taskId: api.taskId, phase: "tool" },
+    );
+    const run: ToolRegistration = createCodemodeTool({
+        sandbox: pausableSandbox(host.codemodeSandbox, host.approvals, api, context),
+        models: false,
+        globals: [STORE_STATS],
+    });
+    const result = await run.execute(args, { ...api, agent: async () => agent }, context);
+
+    return { agent, result };
+}
+
+/** The cap warning the budget hook left in the arguments, and a store note: one line each, after the output. */
+async function notesFor(
+    args: unknown,
+    result: { output?: readonly OutputBlock[] },
+    api: ToolExecutionApi,
+    context: Context,
+) {
+    const note = (args as Record<string, unknown>)[TIMEOUT_NOTE];
+    const capped = typeof note === "string" ? note : undefined;
+    const text = (result.output ?? [])
+        .map((part) => (part.type === "text" ? part.text : ""))
+        .join("\n");
+    const store = await storeNote(text, api, context);
+
+    return [capped, store].filter((note) => note !== undefined);
+}
+
+function withNotes<T extends object>(result: T, output: readonly OutputBlock[], notes: string[]) {
+    return notes.length === 0
+        ? { ...result, output: [...output] }
+        : { ...result, output: [...output, { type: "text" as const, text: notes.join("\n") }] };
 }
 
 function guardComputerCall(host: CodemodeHost, tool: ToolRegistration): ToolRegistration {

@@ -497,6 +497,7 @@ test("bot home portada, folders, pinned cards, bot flight, Om draft, and motion 
     assert.equal(await read(`window.__hops`), 1);
     await wait(`${leakedFaces} === 0`);
 
+    await checkTabbedFlight(page, base, anchor, artChild, leakedFaces);
     await checkOmPortada(page, app, base, omAnchor);
 
     // 7. Settings -> Appearance motion gardening: Motion + Special animations + Bot launch animation.
@@ -701,6 +702,73 @@ test("Classic eyes redraw without WebGL, survive reopening and edits, and Random
         animated: true,
     });
 });
+
+async function checkTabbedFlight(
+    page: BrowserPage,
+    base: string,
+    anchor: ConversationId,
+    target: ConversationId,
+    leakedFaces: string,
+) {
+    const { read, tap, wait } = controls(page);
+
+    const expectJump = async (faceSelector: string) => {
+        await page.navigate(`${base}/s/draft/${anchor}`);
+        await tap(`.bw-card[data-session-id="${target}"]`);
+        await wait(
+            `(document.querySelector('.bot-flight-overlay')?.getAnimations().length ?? 0) > 0`,
+        );
+        assert.equal(
+            await read(
+                `getComputedStyle(document.querySelector(${JSON.stringify(faceSelector)})).opacity`,
+            ),
+            "0",
+        );
+        await wait(
+            `!document.documentElement.dataset.botLanding && !document.querySelector('.bot-flight-overlay')`,
+        );
+        assert.equal(
+            await read(
+                `getComputedStyle(document.querySelector(${JSON.stringify(faceSelector)})).opacity`,
+            ),
+            "1",
+        );
+        await wait(`${leakedFaces} === 0`);
+    };
+
+    // Mobile carousel (2+ open tabs): hops into active slide's face.
+    await page.setViewport(VIEWPORTS.mobile);
+    await expectJump(
+        `.topbar.has-carousel .chat-slide.current[data-id="${target}"] .chat-tab-face`,
+    );
+
+    // Desktop split panes: hops into active pane's selected tab face.
+    await page.setViewport(VIEWPORTS.desktop);
+    await page.evaluate(`(await import('/sessions/panes/panes.js')).openBeside(${anchor})`);
+    await wait(`document.querySelectorAll('.session-pane').length === 2`);
+    await expectJump(
+        `.session-pane[data-active][data-id="${target}"] .pane-tab-item.selected[data-tab-id="${target}"] .pane-head-face`,
+    );
+
+    // Narrow desktop split panes (<848px container): faceless .session-pane-tabs aborts without jumping or hanging.
+    await page.setViewport({ ...VIEWPORTS.desktop, width: 800, height: 800 });
+    await page.navigate(`${base}/s/draft/${anchor}`);
+    await page.evaluate(`window.__jumped = false; const a = Element.prototype.animate; Element.prototype.animate = function (...args) {
+        if (this.classList?.contains('bot-flight-overlay')) window.__jumped = true;
+        return a.apply(this, args);
+    };`);
+    await tap(`.bw-card.is-infinite`);
+    await wait(
+        `location.pathname === '/s/${anchor}' && (document.querySelector('.session-pane-tabs')?.getBoundingClientRect().height ?? 0) > 0`,
+    );
+    await wait(
+        `!document.documentElement.dataset.botLanding && !document.querySelector('.bot-flight-overlay')`,
+    );
+    assert.equal(await read(`window.__jumped`), false);
+    await page.evaluate(
+        `localStorage.removeItem('nadi.panes.v2'); localStorage.removeItem('nadi.panes.v1');`,
+    );
+}
 
 async function checkOmPortada(
     page: BrowserPage,

@@ -265,6 +265,7 @@ test("setup and capability routes are owner-only; phone checks never return a UR
         assert.equal((await call(`${setup}/restart`, {}, token)).status, 403);
         assert.equal((await call(`${setup}/finish-later`, {}, token)).status, 403);
         assert.equal((await call(`${setup}/dismiss-reminder`, {}, token)).status, 403);
+        assert.equal((await call("skill-folders/detect", undefined, token)).status, 403);
         assert.equal(
             (await call(`${setup}/om-placement`, { placement: "host" }, token)).status,
             403,
@@ -285,6 +286,7 @@ test("setup and capability routes are owner-only; phone checks never return a UR
     });
     assert.equal(info.where.linuxEngineReachable, false);
     assert.equal(info.memory.samskaraBundled, true);
+    assert.ok(Array.isArray((await result("skill-folders/detect")).candidates));
     assert.equal((await result()).state, null);
 });
 

@@ -22,7 +22,11 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { type ConversationId, InboxDoc } from "@earendil-works/pi-durable";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/faux";
-import { LinkedSessionCallsDoc, TurnsDoc } from "../../../../src/server/storage/docs.ts";
+import {
+    LinkedSessionCallsDoc,
+    SessionsDoc,
+    TurnsDoc,
+} from "../../../../src/server/storage/docs.ts";
 
 let app: App;
 
@@ -77,6 +81,46 @@ test("a repeated start or send makes one session or one message", async () => {
     await send(id, address, "send-key");
     await until(async () => (await sent(target)) > 1, "the messages");
     assert.equal(await sent(target), 2);
+});
+
+test("send follows current links without rebuilding the session list", async (t) => {
+    const id = await source();
+    const { session, address } = await start(id);
+    const list = t.mock.method(app, "sessions");
+
+    await send(id, address);
+    assert.equal(list.mock.callCount(), 0);
+
+    await app.harness.commit(async (tx) => {
+        delete (await tx.doc(SessionsDoc)).items[String(session)]!.linkedFrom;
+    }, context);
+    await assert.rejects(send(id, address), /not linked/);
+});
+
+test("cold links retain archived peers and drop removed ones", async () => {
+    const dir = join(root, "cold-links");
+    const first = await openApp(scriptedModel(), dir);
+    const id = await newSession(first);
+
+    await say(first, id, "hello");
+    const { session } = await first.linkedSessions.start(id, { message: "work" }, "cold");
+
+    await first.close();
+    const copy = await openApp(scriptedModel(), dir);
+
+    try {
+        assert.equal((await copy.linkedSessions.list(id)).length, 1);
+        await copy.harness.commit(async (tx) => {
+            (await tx.doc(SessionsDoc)).items[String(session)]!.archived = true;
+        }, context);
+        assert.equal((await copy.linkedSessions.list(id))[0]?.archived, true);
+        await copy.harness.commit(async (tx) => {
+            delete (await tx.doc(SessionsDoc)).items[String(session)];
+        }, context);
+        assert.deepEqual(await copy.linkedSessions.list(id), []);
+    } finally {
+        await copy.close();
+    }
 });
 
 test("someone who cannot see the origin learns nothing of it and cannot reach it", async () => {
@@ -207,6 +251,22 @@ test("only the session that started one hears its answer by itself: a message th
 
     assert.match(up.at(-1)!, asks);
     assert.doesNotMatch(up.at(-1)!, comes);
+});
+
+test("a released linked worker refuses follow-up sends", async () => {
+    const id = await source();
+    const { session: target, address } = await start(id);
+
+    await until(async () => (await sent(target)) === 1 && !app.isBusy(target), "worker settled");
+    await app.harness.commit(async (tx) => {
+        (await tx.doc(SessionsDoc)).items[String(target)]!.worktree = {
+            path: join(root, "gone"),
+            branch: "nadi/gone",
+            source: root,
+            release: "released",
+        };
+    }, context);
+    await assert.rejects(send(id, address), /read-only/);
 });
 
 test("a linked session that fails or is stopped says so to the session that started it", async () => {

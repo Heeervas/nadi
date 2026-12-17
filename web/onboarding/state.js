@@ -125,6 +125,29 @@ export async function connectHistory(candidates) {
     );
 }
 
+export async function connectSkillFolders(candidates) {
+    const picked = candidates.filter((c) => !c.builtin && !c.alreadyConfigured && c.checked);
+
+    if (!picked.length) {
+        return false;
+    }
+
+    const current = await api("skill-folders");
+    const existing = (current?.folders ?? []).map((each) => each.path);
+    const next = [...new Set([...existing, ...picked.map((c) => c.path)])].slice(
+        0,
+        current?.limits?.max ?? 16,
+    );
+
+    if (next.length === existing.length) {
+        return false;
+    }
+
+    await api("skill-folders", { revision: current.revision, folders: next }, { method: "PUT" });
+
+    return true;
+}
+
 export function stepById(id) {
     return ONBOARDING_STEPS.find((step) => step.id === id) ?? ONBOARDING_STEPS[0];
 }

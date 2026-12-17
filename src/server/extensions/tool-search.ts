@@ -17,6 +17,7 @@ import { toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import {
     type ConversationId,
+    LiveDoc,
     type PromptSection,
     defineExtension,
     type ToolExecutionApi,
@@ -161,7 +162,7 @@ function explain(host: NadiHost, names: string[], agent: Agent, conversationId: 
 }
 
 function deferredSection(host: NadiHost): PromptSection {
-    return section("deferred_tools", async ({ agent: original, conversationId }, context) => {
+    return section("deferred_tools", async ({ agent: original, conversationId, read }, context) => {
         const view = host.trialToolView?.(conversationId);
         const agent = projectTrialTools(original, view);
 
@@ -172,7 +173,20 @@ function deferredSection(host: NadiHost): PromptSection {
             return undefined;
         }
 
-        const allowed = await host.toolsAllowed(conversationId, context);
+        const live = await read?.snapshot?.(LiveDoc, conversationId, context);
+        const taskId = live?.run?.taskId;
+        const allowed =
+            taskId !== undefined && host.inspectTurnTools !== undefined
+                ? (
+                      await host.inspectTurnTools(
+                          conversationId,
+                          taskId,
+                          "generation",
+                          agent.deferred.map(({ name }) => name),
+                          context,
+                      )
+                  ).allowed
+                : await host.toolsAllowed(conversationId, context);
         const deferred = agent.deferred.filter(({ name }) => allowed(name));
 
         if (!allowed(TOOL_SEARCH_TOOL_NAME) || deferred.length === 0) {

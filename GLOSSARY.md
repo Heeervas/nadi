@@ -39,7 +39,7 @@ The guidelines every session gets from Nadi itself, before a bot's instructions 
 _Avoid_: system prompt, default prompt
 
 **Subagent**:
-A short-lived helper that a session starts for one job inside its own run. Its report comes back to that session.
+A short-lived helper that a session starts for one job inside its own run. Its report comes back to that session. `team`'s quick mode starts one; the older `subagent` tool still does.
 _Avoid_: worker, child bot
 
 ### Sessions
@@ -65,7 +65,7 @@ A bot reading its own other sessions, read-only, in a message the owner wrote in
 _Avoid_: cross-chat memory, transcript access
 
 **Linked session**:
-A session started from another session through session tools, which reports back to it.
+A session started from another session, by `team` (session mode) or the main bot's `session_start`, which reports back to it.
 _Avoid_: child session, sub-session
 
 **Session title**:
@@ -89,6 +89,10 @@ Undo a retire.
 _Avoid_: unarchive (for bots), revive
 
 ### Work between bots
+
+**Orchestration tools**:
+The two tools a bot uses to hand out work, sharing the verbs `start`, `send`, `ask`, `reply`, `list`, `status`, `stop` and `read`. `team` runs workers in the caller's own folder and permissions (quick subagents or linked sessions, plus `accept` for worktrees). `bot_delegate` works with the owner's other bots: delegations, bot messages, and listing bots and their chats. Each verb keeps the permission it had before: a bot message needs Bot mail (`bot_intercom`), a delegation the delegates list. `bot_intercom`, `bots` and `bot_sessions` stay callable for older chats but are not offered beside `bot_delegate`, nor `subagent` beside `team`. `session_start` and `session_send` belong to the main bot and bot-less owner sessions; Session tools give other bots the rest (`sessions`, `session_read`, ...), however granted.
+_Avoid_: four surfaces, intercom tool (in prose)
 
 **Delegation**:
 A piece of work one bot sends to a fresh or existing session of another bot. Its final answer goes back only to the direct parent session as a requested result. Delegations can run in parallel and nest up to three hops.
@@ -115,7 +119,7 @@ A bot can start up to 20 delegations in automatic turns until the owner messages
 _Avoid_: hand-off cap, budget
 
 **Bot message**:
-A one-off message one bot sends to another bot's session, with no result tracked.
+A one-off message one bot sends to another bot's session, with no result tracked: `bot_delegate` `send`, `ask` or `reply` (formerly `bot_intercom`). Sending by bot name needs the separate direct intercom permission.
 _Avoid_: mail, correo, botmail, DM
 
 **Group**:

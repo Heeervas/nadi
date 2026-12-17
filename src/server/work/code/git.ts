@@ -7,15 +7,35 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { execFile } from "node:child_process";
-import { lstat, rm } from "node:fs/promises";
+import { lstat, mkdtemp, rm } from "node:fs/promises";
 import { readFileSync, statSync } from "node:fs";
-import { devNull } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 /** The settings every git command of Nadi runs with (see the top of this file). */
 const GIT_ENV = { GIT_LITERAL_PATHSPECS: "1", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" };
 
+const REPO_OVERRIDES = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_SUPER_PREFIX",
+];
+
+// Only withTemporaryIndex supplies this; never inherit a calling hook's index.
+const INDEX = Symbol("temporary index");
+const INDEX_PREFIX = "nadi-changes-";
+
+// Even intent-to-add writes the empty blob. Keep that object beside the temporary index, too.
+function temporaryIndex(dir: string): GitOptions {
+    return { [INDEX]: { GIT_INDEX_FILE: join(dir, "index"), GIT_OBJECT_DIRECTORY: dir } };
+}
+
 export type GitOptions = {
+    [INDEX]?: { GIT_INDEX_FILE: string; GIT_OBJECT_DIRECTORY: string };
     /** Exit codes besides 0 that still mean success. */
     allowExit?: number[];
     timeoutMs?: number;
@@ -34,22 +54,14 @@ export class GitError extends Error {
 }
 
 /** A server started from a Git hook must still use the repository at cwd. */
-function gitEnvironment(): NodeJS.ProcessEnv {
+function gitEnvironment(options: GitOptions): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env, ...GIT_ENV };
 
-    for (const key of [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_SUPER_PREFIX",
-    ]) {
+    for (const key of REPO_OVERRIDES) {
         delete env[key];
     }
 
-    return env;
+    return Object.assign(env, options[INDEX]);
 }
 
 /** Run git in `cwd` and return what it printed. */
@@ -64,7 +76,7 @@ export function git(cwd: string, args: string[], options: GitOptions = {}): Prom
                 cwd,
                 timeout: timeoutMs,
                 maxBuffer,
-                env: gitEnvironment(),
+                env: gitEnvironment(options),
             },
             (error, stdout, stderr) => {
                 const code = typeof error?.code === "number" ? error.code : undefined;
@@ -85,6 +97,8 @@ export function git(cwd: string, args: string[], options: GitOptions = {}): Prom
  */
 export type GitPlace = {
     git(cwd: string, args: string[], options?: GitOptions): Promise<string>;
+    /** An initially empty index in a private folder where git runs. */
+    withTemporaryIndex<T>(use: (options: GitOptions) => Promise<T>): Promise<T>;
     /** What `cwd` has checked out; undefined outside a repository. Throws when git cannot be asked. */
     head(cwd: string): Promise<Head | undefined>;
     /** A file's size and modification time; throws when it is not there. */
@@ -150,6 +164,15 @@ export function headOf(gitDir: string): Head | undefined {
 
 export const HOST_GIT: GitPlace = {
     git,
+    async withTemporaryIndex(use) {
+        const dir = await mkdtemp(join(tmpdir(), INDEX_PREFIX));
+
+        try {
+            return await use(temporaryIndex(dir));
+        } finally {
+            await rm(dir, { recursive: true, force: true });
+        }
+    },
     // Read from the HEAD file, without running git: views ask on every update.
     head: async (cwd) => {
         const gitDir = gitDirOf(cwd);
@@ -168,13 +191,26 @@ const notARepository = (error: unknown) =>
     error.exitCode === 128 &&
     /not a git repository/i.test(error.message);
 
+/** Pass overrides as argv, not shell text, after clearing inherited repository settings. */
+function indexArgs(options: GitOptions): string[] {
+    const index = options[INDEX];
+
+    return index
+        ? [
+              "env",
+              `GIT_INDEX_FILE=${index.GIT_INDEX_FILE}`,
+              `GIT_OBJECT_DIRECTORY=${index.GIT_OBJECT_DIRECTORY}`,
+          ]
+        : [];
+}
+
 /**
  * Git in an environment, as `git` runs it here: the same settings, its failures as GitErrors. Its output comes back
  * as base64, which survives being cut into chunks anywhere (the environment decodes each chunk on its own, which
  * would break a character split between two), and a command past `maxBuffer` is stopped, as execFile stops one here.
  */
-export function gitIn(env: ExecutionEnv, context: Context): GitPlace {
-    const run: GitPlace["git"] = async (cwd, args, options = {}) => {
+function computerGit(env: ExecutionEnv, context: Context): GitPlace["git"] {
+    return async (cwd, args, options = {}) => {
         const { allowExit = [], timeoutMs = 60_000, maxBuffer = 16 * 1024 * 1024 } = options;
         const out: string[] = [];
         const err: string[] = [];
@@ -184,8 +220,9 @@ export function gitIn(env: ExecutionEnv, context: Context): GitPlace {
             [
                 "bash",
                 "-c",
-                'set -o pipefail; "$@" | base64 -w0',
+                `set -o pipefail; unset ${REPO_OVERRIDES.join(" ")}; "$@" | base64 -w0`,
                 "git",
+                ...indexArgs(options),
                 "git",
                 "-c",
                 "core.fsmonitor=false",
@@ -230,9 +267,34 @@ export function gitIn(env: ExecutionEnv, context: Context): GitPlace {
 
         return Buffer.from(out.join(""), "base64").toString("utf8");
     };
+}
+
+export function gitIn(env: ExecutionEnv, context: Context): GitPlace {
+    const run = computerGit(env, context);
 
     return {
         git: run,
+        async withTemporaryIndex(use) {
+            const dir = await env.createTempDir(INDEX_PREFIX, context);
+
+            if (!dir.ok) {
+                throw dir.error;
+            }
+
+            try {
+                return await use(temporaryIndex(dir.value));
+            } finally {
+                const removed = await env.remove(
+                    dir.value,
+                    { recursive: true, force: true },
+                    context,
+                );
+
+                if (!removed.ok) {
+                    throw removed.error;
+                }
+            }
+        },
         head: async (cwd) => {
             let branch: string;
 

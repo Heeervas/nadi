@@ -1,4 +1,5 @@
 import { clipMiddle } from "../../nadi/tools/approvals.ts";
+import { CODEMODE_HINT } from "./config.ts";
 import type { Artifact } from "./artifacts.ts";
 import type { CommandCheck } from "./checks.ts";
 import {
@@ -33,6 +34,7 @@ export const EVAL_GUIDE = [
     "Bot-only cases[].recall: seed synthetic originals, not live history. Select only chat_search (sessionId + chat), session_read (sessions) or bot_delegate (receipts). Require answerChecks and traceChecks [{source:{tool,sessionId,entryId,end}}] for an earlier search then reads through end (exclusive UTF-16). Reports also require receipt id; for missing reports use {tool,id,unavailable:true}.",
     "Optional cases[].history requires harness: 'bot' on every arm: 1–100 synthetic messages {role: 'user'|'assistant', text}, oldest first, up to 300 UTF-16 units per text. This seeds chat_search (query and optional limit only), not real Recall.",
     "Use one arm for a smoke run. EV1b accepts local tools read, write, edit, bash, find, grep, ls, vision_analyze, classify; `tools.agent: []` clears inherited local tools.",
+    CODEMODE_HINT + " Only bot arms with Codemode enabled may list it explicitly.",
     "Use `tools.descriptions: {toolName: wording}` to override descriptions only for tools that arm loads.",
     "EV1b `limits.preset` is `quick`, `standard` (when limits are omitted), or `deep`, with explicit values overriding the preset. `maxTokens` counts total tokens including cache; `maxOutputTokens` counts output only. Both are cumulative across a trial. In EV1a they are aliases for one per-call output cap. Opt-in compaction counts towards EV1b time and token limits.",
     'Use `skills.include` to freeze host packages for on-demand reading; it does not preload them by itself. Pass `tools.agent: ["read"]` if read is not inherited, and `skills.preload: []` to clear inherited profile preloads.',

@@ -7,7 +7,7 @@ import { MAX_SOURCES, unavailable } from "../bounds.ts";
 import { canonical, exactPath, outsideData } from "../paths.ts";
 import type { HistoryHarness, HistorySettings, HistorySource } from "../types.ts";
 
-import { requireHermesPlatform } from "./hermes-sqlite.ts";
+import { requireSnapshotDir } from "./hermes-sqlite.ts";
 
 const HARNESSES = new Set<HistoryHarness>([
     "hermes-sqlite",
@@ -69,7 +69,9 @@ function snapshotSettings(
         throw new HttpError(400, "Snapshots require a Hermes SQLite source and an EH0 directory.");
     }
 
-    const standard = /\/profiles\/[^/]+\/[^/]+$/.exec(path)?.[0].slice(1) ?? basename(path);
+    const standard =
+        /[\\/]profiles[\\/][^\\/]+[\\/][^\\/]+$/.exec(path)?.[0].slice(1).replaceAll("\\", "/") ??
+        basename(path);
 
     return {
         snapshotDir,
@@ -114,7 +116,7 @@ function parseSource(input: unknown, dataDir: string) {
     const sqlite = base.harness === "hermes-sqlite";
 
     if (sqlite) {
-        requireHermesPlatform();
+        requireSnapshotDir(fields.snapshotDir);
     }
 
     const path = exactPath(fields.path);

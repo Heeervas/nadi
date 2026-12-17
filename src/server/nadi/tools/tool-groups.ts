@@ -65,8 +65,9 @@ const BUILT_IN_GROUPS: Readonly<Record<string, ToolGroup>> = {
         ],
     },
     "nadi-subagent-tools": {
-        label: "Subagents",
-        description: "Start subagents.",
+        label: "Quick workers",
+        description:
+            "Quick helper workers in this folder: team's quick mode (with team) or the older subagent tool.",
         tools: ["subagent"],
     },
     "nadi-memory-tools": {

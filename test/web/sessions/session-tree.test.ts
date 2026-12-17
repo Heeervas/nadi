@@ -3,7 +3,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 // @ts-expect-error: a browser module, without types.
-import { sessionForest, unfolded } from "../../../web/sessions/list/session-tree.js";
+import * as sessionTree from "../../../web/sessions/list/session-tree.js";
+
+const {
+    compactFolder,
+    delegatedActionsOf,
+    delegatedContextOf,
+    delegatedCostOf,
+    delegatedDetailsOf,
+    delegatedEnvOf,
+    delegatedKindOf,
+    formatCost,
+    sessionForest,
+    unfolded,
+} = sessionTree;
 
 type Row = { session: { id: number }; branches: boolean[]; descendants: number };
 
@@ -125,4 +138,125 @@ test("a chat a bot started hangs under the chat that started it", () => {
         rows.get(1)!.map((row) => row.session.id),
         [1, 2],
     );
+});
+
+test("unified delegated node helpers resolve kind, env, cost, folder, and safe details", () => {
+    assert.deepEqual(delegatedKindOf({ edge: "subagent" }), { key: "quick", label: "Quick" });
+    assert.deepEqual(
+        delegatedKindOf({ edge: "linked", live: { linkedFrom: { role: "builder" } } }),
+        {
+            key: "session",
+            label: "Session",
+            role: "builder",
+        },
+    );
+    assert.deepEqual(delegatedKindOf({ edge: "delegation", botName: "Reviewer" }), {
+        key: "bot",
+        label: "Bot",
+        target: "Reviewer",
+    });
+    assert.equal(delegatedKindOf({ edge: "fork" }), null);
+
+    assert.equal(delegatedEnvOf({ place: "Host" }), "Host");
+    assert.equal(delegatedEnvOf({ live: { placement: { env: "computer" } } }), "Computer");
+    assert.equal(delegatedEnvOf({ live: { worktree: { environment: "host" } } }), "Host");
+    assert.equal(delegatedEnvOf({ live: {} }), null);
+
+    assert.equal(formatCost(0.145), "$0.14");
+    assert.equal(formatCost(125.4), "$125");
+    assert.equal(formatCost(0), "");
+    assert.equal(
+        compactFolder("/home/alberto/projects/workspace/deep/repo-name", "/home/alberto"),
+        "…/deep/repo-name",
+    );
+    assert.equal(compactFolder("/home/alberto/nadi", "/home/alberto"), "~/nadi");
+
+    assert.deepEqual(delegatedCostOf({ live: { spent: 0.42, budget: 2 } }), {
+        amount: 0.42,
+        budget: 2,
+    });
+    assert.deepEqual(
+        delegatedCostOf({}, { isCurrent: true, currentSpend: { spent: 1.5, budget: 5 } }),
+        { amount: 1.5, budget: 5 },
+    );
+
+    const node = {
+        edge: "linked",
+        title: "Build PR",
+        state: "idle",
+        memory: "private memory text should never leak",
+        permissions: ["read", "edit"],
+        live: {
+            cwd: "/home/alberto/projects/nadi",
+            placement: { env: "host", folder: "/home/alberto/projects/nadi" },
+            linkedFrom: { id: 1, role: "builder" },
+            worktree: {
+                branch: "feat/tree",
+                source: "/home/alberto/projects/nadi",
+                release: "released",
+            },
+            samskaraOff: true,
+            spent: 0.31,
+        },
+    };
+    const ctx = delegatedContextOf(node, "/home/alberto");
+
+    assert.equal(ctx.env, "Host");
+    assert.equal(ctx.branch, "feat/tree");
+    assert.equal(ctx.worktree?.released, true);
+
+    const details = delegatedDetailsOf(node, { home: "/home/alberto" }) as {
+        key: string;
+        value: string;
+    }[];
+    const byKey = Object.fromEntries(details.map((row) => [row.key, row.value]));
+
+    assert.equal(byKey.role, "builder");
+    assert.equal(byKey.env, "Host");
+    assert.equal(byKey.worktree, "feat/tree · released (read-only)");
+    assert.equal(byKey.memory, "Off");
+    assert.equal(byKey.permissions, "read, edit");
+    assert.equal(byKey.cost, "$0.31");
+});
+
+test("delegatedActionsOf unifies Stop, Reply, and Accept across quick, session, and bot nodes", () => {
+    const quickWorking = delegatedActionsOf(
+        { edge: "subagent", state: "working", agent: { name: "scout", busy: true } },
+        { opens: true, isCurrent: false, host: false, steers: true },
+    );
+
+    assert.equal(quickWorking.canStopAgent, true);
+    assert.equal(quickWorking.canStop, true);
+    assert.equal(quickWorking.canReply, true);
+    assert.equal(quickWorking.canAccept, false);
+
+    const sessionWorking = delegatedActionsOf(
+        { edge: "linked", state: "working", live: { worktree: { branch: "b1" } } },
+        { opens: true, isCurrent: false, host: false, steers: true },
+    );
+
+    assert.equal(sessionWorking.canStopSession, true);
+    assert.equal(sessionWorking.canStop, true);
+    assert.equal(sessionWorking.canAccept, false);
+
+    const sessionDone = delegatedActionsOf(
+        { edge: "linked", state: "idle", live: { worktree: { branch: "b1" } } },
+        { opens: true, isCurrent: false, host: false, steers: true },
+    );
+
+    assert.equal(sessionDone.canStop, false);
+    assert.equal(sessionDone.canAccept, true);
+    assert.equal(sessionDone.canReply, true);
+
+    const released = delegatedActionsOf(
+        {
+            edge: "linked",
+            state: "idle",
+            live: { worktree: { branch: "b1", release: "released" } },
+        },
+        { opens: true, isCurrent: false, host: false, steers: true },
+    );
+
+    assert.equal(released.canAccept, false);
+    assert.equal(released.canReply, false);
 });

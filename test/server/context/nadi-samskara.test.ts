@@ -782,10 +782,12 @@ function eligibilityModel(requestsByText: RecordedTurn[]) {
         if (role === "user" && ask.includes("TRIGGER_SUBAGENT")) {
             return fauxAssistantMessage(
                 [
+                    // Its own profile: a worker, which reads by default (`worker-context.test.ts`); here, none.
                     fauxToolCall("subagent", {
                         action: "spawn",
                         name: "helper",
                         agent: "General Purpose",
+                        memory: "none",
                         message: "SUBAGENT_TASK_CHECK",
                     }),
                 ],

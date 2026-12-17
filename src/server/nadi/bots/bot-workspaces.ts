@@ -209,20 +209,8 @@ export function profileStartCwd(app: NadiApp, bot: BotProfile, anchorCwd: string
     return validateHostWorkspace(app, bot.workspacePath);
 }
 
-/** The existing, readable project folder a hand-off asks a Host bot to start in. Never a way to move a Computer bot. */
-export function delegationFolder(
-    app: NadiApp,
-    bot: BotProfile,
-    anchorCwd: string,
-    input: string,
-): string {
-    if (bot.kind !== "host" || app.claims(anchorCwd)) {
-        throw new HttpError(
-            400,
-            `${bot.name} works on the Computer, so it cannot start in a Host folder. Leave folder out, or choose a Host bot.`,
-        );
-    }
-
+/** The existing, readable Host project folder a hand-off asks a Host bot to start in (`resolveTaskFolder`). */
+export function hostDelegationFolder(app: NadiApp, bot: BotProfile, input: string): string {
     try {
         const folder = validateHostWorkspace(app, input);
 
@@ -468,26 +456,20 @@ function computerManagedSegments(bot: BotProfile, anchorCwd: string): string[] |
 }
 
 /**
- * Synchronously read a Computer bot's Host-backed workspace AGENTS.md (`~/Nadi/computer/bots/<slug>`)
- * when a Host session spawns it as a local subagent. Traverses every segment from `app.home` through
- * held directory descriptors with `O_NOFOLLOW`, never reads Host workspaces for Computer callers,
- * and never wakes Docker.
+ * A bot's workspace AGENTS.md, read on Host whichever side asks: a Host bot's own folder, or a Computer bot's
+ * Host-backed `~/Nadi/computer/...` workspace. Every segment goes through held directory descriptors with
+ * `O_NOFOLLOW`, at most 32 KiB, and Docker is never woken: a workspace only in the Computer's volume is not read.
  */
-export function readNamedBotAgentsMd(
+export function readBotWorkspaceFile(
     app: NadiApp,
-    source: ConversationId,
     bot: BotProfile,
     anchorCwd: string,
 ): { label: string; content: string } | undefined {
-    if (!app.onHost(source) || bot.kind !== "computer") {
-        return undefined;
+    if (bot.kind === "host" && !app.claims(anchorCwd)) {
+        return readConfinedBotContextFile(bot.workspacePath ?? anchorCwd, []);
     }
 
     const segments = computerManagedSegments(bot, anchorCwd);
 
-    if (segments === undefined) {
-        return undefined;
-    }
-
-    return readConfinedBotContextFile(app.home, segments);
+    return segments === undefined ? undefined : readConfinedBotContextFile(app.home, segments);
 }

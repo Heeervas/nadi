@@ -564,9 +564,7 @@ export function SkillFoldersPage() {
         setStaleMessage("");
 
         try {
-            const data = await api("skill-folders");
-
-            setView(data);
+            setView(await api("skill-folders"));
         } catch (caught) {
             setLoadError(caught.message ?? "Could not load skill folders.");
         } finally {
@@ -697,6 +695,7 @@ export function SkillFoldersPage() {
                 </div>`
             }
         </div>
+        <${DetectedSkillFolders} view=${view} busy=${saving} onAdd=${saveList} />
         <${SkillFoldersList}
             title="Extra folders"
             info="Checked before saving. Missing folders are kept and skipped until present. Global folders load after project, bot and built-in places."
@@ -717,6 +716,78 @@ export function SkillFoldersPage() {
         <${DownloadedSkills} form=${form} trusted=${view.downloads?.trusted ?? []} />
         <${SaveBar} form=${form} />
     </div>`;
+}
+
+function DetectedSkillFolders({ view, busy, onAdd }) {
+    const [detected, setDetected] = useState([]);
+    const [error, setError] = useState("");
+
+    useEffect(() => {
+        let active = true;
+
+        setError("");
+        api("skill-folders/detect")
+            .then((res) => {
+                if (active) {
+                    setDetected(Array.isArray(res?.candidates) ? res.candidates : []);
+                }
+            })
+            .catch(() => {});
+
+        return () => {
+            active = false;
+        };
+    }, [view]);
+
+    useEffect(() => {
+        if (busy) {
+            setError("");
+        }
+    }, [busy]);
+
+    const currentPaths = (view.folders ?? []).map((each) => each.path);
+    const atLimit = currentPaths.length >= (view.limits?.max ?? 16);
+    const candidates = detected.filter(
+        (each) => !each.builtin && !each.alreadyConfigured && !currentPaths.includes(each.path),
+    );
+
+    if (candidates.length === 0) {
+        return null;
+    }
+
+    const add = async (entry) => {
+        try {
+            await onAdd([...currentPaths, entry.path], "Skill folder added.");
+        } catch (caught) {
+            setError(caught.message ?? "Could not add this folder.");
+        }
+    };
+
+    return html`<section class="sf-section sf-detected">
+        <div class="sf-head">
+            <span class="label">Detected on this computer</span>
+            <span class="sf-count mono">${candidates.length}</span>
+        </div>
+        ${error && html`<p class="error small sf-error" role="alert">${error}</p>`}
+        <div class="sheet-list">
+            ${candidates.map(
+                (e) => html`<div class="setting-row" key=${e.path}>
+                    <div class="setting-text">
+                        <span>${e.label}</span>
+                        <span class="mono">${`${e.path} · ${skillCount(e.skills)}`}</span>
+                    </div>
+                    <button
+                        type="button"
+                        class="button small"
+                        disabled=${busy || atLimit}
+                        onClick=${() => void add(e)}
+                    >
+                        Add
+                    </button>
+                </div>`,
+            )}
+        </div>
+    </section>`;
 }
 
 /** Where folders of others' skills go once the owner trusts them on a card, and the ones trusted so far. */

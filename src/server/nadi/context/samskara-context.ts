@@ -30,11 +30,22 @@ import {
     TurnsDoc,
 } from "../../storage/docs.ts";
 import type { CutoffUserEntry, SamskaraCutoffView } from "./samskara-snapshot.ts";
-import { EXTERNAL_EVENT_REQUEST, requestPerson } from "../../sessions/submissions/requests.ts";
+import {
+    EXTERNAL_EVENT_REQUEST,
+    peerInfluence,
+    requestPerson,
+} from "../../sessions/submissions/requests.ts";
 import type { BotProfile } from "../bots/bots.ts";
 import { readAgentMemorySetting } from "../agent-files/agent-file-edit.ts";
-import { delegatedInput } from "../bots/coordination/delegations.ts";
+import { delegatedInput, groupWork } from "../bots/coordination/delegations.ts";
 import { groupRoomProfile } from "../bots/coordination/profile-sessions.ts";
+import {
+    inputsEligible,
+    liveBot,
+    spawnRunEligible,
+    workerTurnProfile,
+} from "../bots/coordination/worker-admission.ts";
+import { type WorkerMemoryAccess, workerOf } from "../bots/coordination/worker-context.ts";
 import { findEligibleComputerSamskaraProject } from "./samskara-computer-project.ts";
 import {
     bundledSamskaraLaunch,
@@ -56,6 +67,7 @@ export const SAMSKARA_SNAPSHOT_CACHE_MAX = 256;
 const SAMSKARA_PROBE_TIMEOUT_MS = 2_000;
 const SAMSKARA_CAPABILITY_CACHE_MAX = 32;
 const indexSupportCache = new Map<string, boolean>();
+const indexSupportInFlight = new Map<string, Promise<boolean>>();
 
 const KILL_ESCALATION_MS = 500;
 const PROFILE_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -275,6 +287,12 @@ function resolveSessionBot(
 
 /** The opt-out stays with this chat; the profile memory setting comes from the current anchor. */
 export function samskaraInjectionAllowed(app: NadiApp, id: ConversationId): boolean {
+    const worker = workerProfile(app, id);
+
+    if (worker !== null) {
+        return worker !== undefined && profileSamskaraEnabled(worker);
+    }
+
     const resolved = resolveSessionBot(app.sessionCatalogue(), id);
 
     return resolved !== undefined && automaticSamskara(resolved);
@@ -282,6 +300,12 @@ export function samskaraInjectionAllowed(app: NadiApp, id: ConversationId): bool
 
 /** Cache keeper may bypass the generation hook; only stop warms with an explicit restriction here. */
 export function samskaraOptedOut(app: NadiApp, id: ConversationId): boolean {
+    const worker = workerProfile(app, id);
+
+    if (worker !== null) {
+        return worker === undefined || !profileSamskaraEnabled(worker);
+    }
+
     const resolved = resolveSessionBot(app.sessionCatalogue(), id);
 
     return resolved !== undefined && !automaticSamskara(resolved);
@@ -641,6 +665,181 @@ function isPrivateOwnerBotSession(app: NadiApp, id: ConversationId): string | un
     return owner.id;
 }
 
+/**
+ * The owner a worker's memory reads for (`worker-context.ts`): a subagent bound with memory `read` or `write` whose
+ * root chat is a private, not incognito, owner bot chat. Group rooms, shared and guest roots never qualify; Group
+ * hand-off work is refused in the commit (`readWorkerGrant`).
+ */
+function workerOwner(app: NadiApp, id: ConversationId): string | undefined {
+    const root = app.rootOf(id);
+    const child = workerOf(app, id)?.child;
+    const meta = app.sessionMeta(root);
+
+    if (root === id || child === undefined || child.memory === "none") {
+        return undefined;
+    }
+
+    return meta?.samskaraOff === true || meta?.groupRoom !== undefined
+        ? undefined
+        : isPrivateOwnerBotSession(app, root);
+}
+
+/**
+ * The profile a worker reads memory as: `null` when the conversation is no worker (earlier rules apply), `undefined`
+ * when its memory is off here (`none`, incognito root, not a private owner chain, or a retired profile).
+ */
+function workerProfile(app: NadiApp, id: ConversationId): BotProfile | undefined | null {
+    const worker = workerOf(app, id);
+
+    if (worker === undefined) {
+        return null;
+    }
+
+    return workerOwner(app, id) === undefined
+        ? undefined
+        : liveBot(app.sessionCatalogue(), worker.child.bot);
+}
+
+/** Whoever a turn's memory reads for: the private owner chat itself, or a worker's private owner root. */
+function turnOwner(app: NadiApp, id: ConversationId): string | undefined {
+    return isPrivateOwnerBotSession(app, id) ?? workerOwner(app, id);
+}
+
+/**
+ * A worker's grant in one commit, for Samskara and native lessons alike: its binding and profile as they stand, no
+ * Group's work, a spawn and live inputs with only its owner's own provenance (`worker-admission.ts`). `turnKind`: the
+ * live run's, if any.
+ */
+async function readWorkerGrant(tx: Tx, app: NadiApp, id: ConversationId, ownerId: string) {
+    const profile = await workerTurnProfile(app, tx, id);
+    const live = await tx.doc(LiveDoc, id);
+
+    if (
+        profile === undefined ||
+        (await groupWork(app, tx, id)) !== undefined ||
+        (await peerInfluence(tx, id, live.run?.inputs[0]))?.external === true ||
+        !(await spawnRunEligible(tx, profile.spawnInputs, ownerId)) ||
+        !(await inputsEligible(tx, live.run?.inputs ?? [], ownerId))
+    ) {
+        return undefined;
+    }
+
+    const turnKind =
+        live.run === undefined
+            ? undefined
+            : await classifyRunInputs(app, tx, id, live, ownerId, undefined);
+
+    return { profile, running: live.run !== undefined, turnKind };
+}
+
+/** What a worker may do with native lessons now (`workerMemoryGate`); `null` for a conversation that is no worker. */
+export async function workerNativeAccess(
+    app: NadiApp,
+    id: ConversationId,
+    ctx: Context,
+): Promise<WorkerMemoryAccess | null> {
+    if (workerOf(app, id) === undefined) {
+        return null;
+    }
+
+    // A worker that is its own root (its parent gone) has no owner chain: no lessons.
+    const ownerId = workerOwner(app, id);
+
+    const decided = (grant: Awaited<ReturnType<typeof readWorkerGrant>>) => {
+        // In a run, only input it may act on; between runs, what its binding allows.
+        const read = grant !== undefined && (!grant.running || grant.turnKind !== undefined);
+
+        return {
+            read,
+            inject: read && profileSamskaraEnabled(grant!.profile.bot),
+            write: read && grant!.profile.writes && grant!.turnKind === "writable",
+        };
+    };
+
+    // Decided inside the commit: its documents are not readable once it settles.
+    return ownerId === undefined
+        ? decided(undefined)
+        : app.harness.commit(
+              async (tx) => decided(await readWorkerGrant(tx, app, id, ownerId)),
+              ctx,
+          );
+}
+
+/**
+ * A worker's turn, read in one commit (`readWorkerGrant`) for its live task. A borrowed profile only reads; `self`
+ * with `write` writes on a direct owner turn. Never global.
+ */
+async function readWorkerAdmission(
+    tx: Tx,
+    app: NadiApp,
+    id: ConversationId,
+    taskId: TaskId,
+    ownerId: string,
+    phase: "tool" | "generation",
+): Promise<AdmittedSamskaraTurn | undefined> {
+    const grant = await readWorkerGrant(tx, app, id, ownerId);
+    const live = await tx.doc(LiveDoc, id);
+    const active =
+        grant !== undefined && (await isSamskaraTurnActive(tx, id, taskId, ownerId, live, phase));
+    const turnKind = active ? grant.turnKind : undefined;
+    const cwd = (await tx.doc(AgentDoc, id)).cwd ?? app.cwdOf(id);
+
+    if (grant === undefined || turnKind === undefined || cwd !== app.cwdOf(id)) {
+        return undefined;
+    }
+
+    const { bot, writes } = grant.profile;
+
+    return {
+        ownerId,
+        bot: { ...bot },
+        cwd,
+        turnKind,
+        canWriteProfile:
+            writes && turnKind === "writable" && resolveCanonicalProfile(app, bot) !== undefined,
+        canProposeGlobal: false,
+    };
+}
+
+async function admitWorkerTurn(
+    app: NadiApp,
+    id: ConversationId,
+    taskId: TaskId,
+    phase: "tool" | "generation",
+    ctx: Context,
+): Promise<AdmittedSamskaraTurn | undefined> {
+    const ownerId = workerOwner(app, id);
+
+    if (ownerId === undefined) {
+        return undefined;
+    }
+
+    const admitted = await app.harness.commit(
+        (tx) => readWorkerAdmission(tx, app, id, taskId, ownerId, phase),
+        ctx,
+    );
+
+    return admitted !== undefined && workerOwner(app, id) === ownerId ? admitted : undefined;
+}
+
+/** Injection for a worker: read-only, private tier, and only if its profile injects memory (not `Reviewer`). */
+async function resolveWorkerTarget(
+    app: NadiApp,
+    id: ConversationId,
+    taskId: TaskId,
+    ctx: Context,
+): Promise<SamskaraTarget | undefined> {
+    const admitted = await admitWorkerTurn(app, id, taskId, "generation", ctx);
+
+    if (admitted === undefined || !profileSamskaraEnabled(admitted.bot)) {
+        return undefined;
+    }
+
+    return buildSamskaraTarget(app, id, admitted.bot, admitted.cwd, "private", () =>
+        samskaraInjectionAllowed(app, id),
+    );
+}
+
 function resolveCanonicalProfile(app: NadiApp, bot: BotProfile): string | undefined {
     if (bot.fileGone === true || bot.fileClaimReleased === true) {
         return undefined;
@@ -810,7 +1009,11 @@ async function buildSamskaraTarget(
 ): Promise<SamskaraTarget | undefined> {
     const { agentsHome, globalDir, allowProject } = resolveSamskaraRoot(app.home);
     const profile = resolveCanonicalProfile(app, bot);
-    const placement = bot.kind === "host" && app.onHost(id) ? "host" : "computer";
+    // A worker reads its project where it works, whichever side its profile lives on.
+    const onHost = app.onHost(id);
+    const placement = (workerOf(app, id) === undefined ? bot.kind === "host" && onHost : onHost)
+        ? "host"
+        : "computer";
 
     if (privacyTier === "shareable_only") {
         return profile === undefined
@@ -890,6 +1093,10 @@ export async function resolveSamskaraTarget(
     taskId: TaskId,
     ctx: Context = BACKGROUND_CONTEXT,
 ): Promise<SamskaraTarget | undefined> {
+    if (workerOf(app, id) !== undefined) {
+        return resolveWorkerTarget(app, id, taskId, ctx);
+    }
+
     if (!samskaraInjectionAllowed(app, id)) {
         return undefined;
     }
@@ -1053,6 +1260,121 @@ export function ownerSamskaraEnv(app: NadiApp): {
     return { home: app.home, agentsHome, globalDir };
 }
 
+type AdmittedSamskaraTurn = {
+    ownerId: string;
+    bot: BotProfile;
+    cwd: string;
+    turnKind: RunInputClass;
+    canWriteProfile: boolean;
+    canProposeGlobal: boolean;
+};
+
+async function isSamskaraTurnActive(
+    tx: Tx,
+    id: ConversationId,
+    taskId: TaskId,
+    ownerId: string,
+    live: LiveState,
+    phase: "tool" | "generation",
+): Promise<boolean> {
+    if (phase === "generation") {
+        return (
+            live.run?.taskId === taskId && (await isRunningGenerationTask(tx, id, taskId, ownerId))
+        );
+    }
+
+    return (await runningToolAnchor(tx, id, live, taskId)) !== undefined;
+}
+
+async function readSamskaraTurnAdmission(
+    tx: Tx,
+    app: NadiApp,
+    id: ConversationId,
+    taskId: TaskId,
+    ownerId: string,
+    options: { phase: "tool" | "generation"; needFacts: boolean },
+): Promise<AdmittedSamskaraTurn | undefined> {
+    if (isPrivateOwnerBotSession(app, id) !== ownerId) {
+        return undefined;
+    }
+
+    const resolved = resolveSessionBot((await tx.doc(SessionsDoc)).items, id);
+    const turns = await tx.doc(TurnsDoc, id);
+
+    if (resolved === undefined || (turns.on && turns.driver !== ownerId)) {
+        return undefined;
+    }
+
+    const { phase, needFacts } = options;
+    const live = await tx.doc(LiveDoc, id);
+    const active = await isSamskaraTurnActive(tx, id, taskId, ownerId, live, phase);
+    const turnKind = active
+        ? await classifyRunInputs(app, tx, id, live, ownerId, resolved.meta.routine)
+        : undefined;
+    const cwd = (await tx.doc(AgentDoc, id)).cwd ?? resolved.meta.cwd;
+
+    if (turnKind === undefined || cwd !== app.cwdOf(id)) {
+        return undefined;
+    }
+
+    const facts = needFacts ? await turnFacts(app, tx, id, taskId, phase) : undefined;
+    const profile = resolveCanonicalProfile(app, resolved.bot);
+
+    return {
+        ownerId,
+        bot: { ...resolved.bot },
+        cwd,
+        turnKind,
+        canWriteProfile: turnKind === "writable" && profile !== undefined,
+        canProposeGlobal: facts?.origin === "direct-owner" && facts.written,
+    };
+}
+
+async function admitSamskaraTurn(
+    app: NadiApp,
+    id: ConversationId,
+    taskId: TaskId,
+    phase: "tool" | "generation",
+    needFacts: boolean,
+    ctx: Context,
+): Promise<AdmittedSamskaraTurn | undefined> {
+    const ownerId = isPrivateOwnerBotSession(app, id);
+
+    if (ownerId === undefined) {
+        return admitWorkerTurn(app, id, taskId, phase, ctx);
+    }
+
+    const admitted = await app.harness.commit(
+        (tx) => readSamskaraTurnAdmission(tx, app, id, taskId, ownerId, { phase, needFacts }),
+        ctx,
+    );
+
+    return admitted !== undefined && isPrivateOwnerBotSession(app, id) === ownerId
+        ? admitted
+        : undefined;
+}
+
+/** Upfront tool eligibility for `samsk_*` across direct, `tool_search`, and Codemode calls. */
+export async function samskaraTurnEligibility(
+    app: NadiApp,
+    id: ConversationId,
+    taskId: TaskId,
+    phase: "tool" | "generation",
+    ctx: Context = BACKGROUND_CONTEXT,
+): Promise<{ canRead: boolean; canWriteProfile: boolean; canProposeGlobal: boolean }> {
+    const admitted = await admitSamskaraTurn(app, id, taskId, phase, true, ctx);
+
+    if (admitted === undefined) {
+        return { canRead: false, canWriteProfile: false, canProposeGlobal: false };
+    }
+
+    return {
+        canRead: true,
+        canWriteProfile: admitted.canWriteProfile,
+        canProposeGlobal: admitted.canProposeGlobal,
+    };
+}
+
 /**
  * Tool-execution guard for `samsk_*` tools: verifies private owner bot session, live tool/parent
  * round, effective `toolsAllowed`, and direct-owner vs read-only turn scope.
@@ -1064,7 +1386,7 @@ export async function resolveSamskaraToolAccess(
     toolName: string,
     ctx: Context = BACKGROUND_CONTEXT,
 ): Promise<SamskaraToolAccess> {
-    const ownerId = isPrivateOwnerBotSession(app, id);
+    const ownerId = turnOwner(app, id);
 
     if (ownerId === undefined) {
         return {
@@ -1079,43 +1401,16 @@ export async function resolveSamskaraToolAccess(
         return { ok: false, reason: `Tool ${toolName} is not allowed in this conversation.` };
     }
 
-    const admitted = await app.harness.commit(async (tx) => {
-        if (isPrivateOwnerBotSession(app, id) !== ownerId) {
-            return undefined;
-        }
+    const admitted = await admitSamskaraTurn(
+        app,
+        id,
+        taskId,
+        "tool",
+        toolName === "samsk_add",
+        ctx,
+    );
 
-        const resolved = resolveSessionBot((await tx.doc(SessionsDoc)).items, id);
-        const turns = await tx.doc(TurnsDoc, id);
-
-        if (resolved === undefined || (turns.on && turns.driver !== ownerId)) {
-            return undefined;
-        }
-
-        const live = await tx.doc(LiveDoc, id);
-        const anchor = await runningToolAnchor(tx, id, live, taskId);
-        const turnKind =
-            anchor === undefined
-                ? undefined
-                : await classifyRunInputs(app, tx, id, live, ownerId, resolved.meta.routine);
-
-        if (turnKind === undefined) {
-            return undefined;
-        }
-
-        const agent = await tx.doc(AgentDoc, id);
-        const cwd = agent.cwd ?? resolved.meta.cwd;
-
-        if (cwd !== app.cwdOf(id)) {
-            return undefined;
-        }
-
-        const facts = toolName === "samsk_add" ? await turnFacts(app, tx, id, taskId) : undefined;
-        const canProposeGlobal = facts?.origin === "direct-owner" && facts.written;
-
-        return { bot: { ...resolved.bot }, cwd, turnKind, canProposeGlobal };
-    }, ctx);
-
-    if (admitted === undefined || isPrivateOwnerBotSession(app, id) !== ownerId) {
+    if (admitted === undefined || turnOwner(app, id) !== ownerId) {
         return {
             ok: false,
             reason: "Samskara tools require an active private owner bot turn.",
@@ -1128,10 +1423,10 @@ export async function resolveSamskaraToolAccess(
         admitted.bot,
         admitted.cwd,
         "private",
-        () => isPrivateOwnerBotSession(app, id) === ownerId,
+        () => turnOwner(app, id) === ownerId,
     );
 
-    if (target === undefined || isPrivateOwnerBotSession(app, id) !== ownerId) {
+    if (target === undefined || turnOwner(app, id) !== ownerId) {
         return {
             ok: false,
             reason: "Samskara tools require an active private owner bot turn.",
@@ -1141,7 +1436,7 @@ export async function resolveSamskaraToolAccess(
     return {
         ok: true,
         target,
-        canWriteProfile: admitted.turnKind === "writable" && target.profile !== undefined,
+        canWriteProfile: admitted.canWriteProfile,
         canProposeGlobal: admitted.canProposeGlobal,
         canPinGlobal: admitted.canProposeGlobal && allowed("samsk_update"),
     };
@@ -1935,6 +2230,32 @@ function rememberIndexSupport(key: string, supported: boolean): void {
     }
 }
 
+function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, aborted: T) {
+    if (!signal) {
+        return promise;
+    }
+
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = () => resolve(aborted);
+
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.finally(() => signal.removeEventListener("abort", onAbort)).then(resolve, reject);
+    });
+}
+
+async function probeIndexSupport(key: string, env: NodeJS.ProcessEnv, cwd: string) {
+    const outcome = await runSamskaraCli(["context", "--help"], env, cwd, undefined, {
+        timeoutMs: SAMSKARA_PROBE_TIMEOUT_MS,
+    });
+    const supported = outcome.ok && /--index\b/.test(outcome.stdout);
+
+    if (outcome.ok || outcome.reason === "exit") {
+        rememberIndexSupport(key, supported);
+    }
+
+    return supported;
+}
+
 /** Probe once per binary path/mtime/size whether the selected CLI supports `context --index`. */
 export async function samskaraSupportsIndex(
     env: NodeJS.ProcessEnv,
@@ -1949,33 +2270,22 @@ export async function samskaraSupportsIndex(
     const cached = indexSupportCache.get(key);
 
     if (cached !== undefined) {
-        indexSupportCache.delete(key);
-        indexSupportCache.set(key, cached);
+        rememberIndexSupport(key, cached);
 
         return cached;
     }
 
-    const outcome = await runSamskaraCli(["context", "--help"], env, cwd, signal, {
-        timeoutMs: SAMSKARA_PROBE_TIMEOUT_MS,
-    });
+    const pending =
+        indexSupportInFlight.get(key) ??
+        probeIndexSupport(key, env, cwd).finally(() => {
+            if (indexSupportInFlight.get(key) === pending) {
+                indexSupportInFlight.delete(key);
+            }
+        });
 
-    if (signal?.aborted) {
-        return false;
-    }
+    indexSupportInFlight.set(key, pending);
 
-    if (outcome.ok) {
-        const supported = /--index\b/.test(outcome.stdout);
-
-        rememberIndexSupport(key, supported);
-
-        return supported;
-    }
-
-    if (outcome.reason === "exit") {
-        rememberIndexSupport(key, false);
-    }
-
-    return false;
+    return awaitWithAbort(pending, signal, false);
 }
 
 /** Fetch and validate context from the selected Samskara CLI. */

@@ -296,6 +296,96 @@ function canShowWork(app: NadiApp, user: User, id: ConversationId): boolean {
     return !app.scratch.contains(id) && app.canSee(user, id);
 }
 
+async function runningTask(
+    app: NadiApp,
+    user: User,
+    node: TaskGraphNode,
+    since: number,
+): Promise<RunningTask | undefined> {
+    if (node.kind === "pocket.subagent-anchor" || !canShowWork(app, user, node.conversationId)) {
+        return undefined;
+    }
+
+    const description = await describeTask(app, node, user);
+
+    if (description === undefined) {
+        return undefined;
+    }
+
+    const parent = app.parentOf(node.conversationId);
+    const subagent =
+        parent === undefined
+            ? undefined
+            : Object.entries(
+                  (await app.harness.snapshot(SubagentsDoc, parent, context))?.agents ?? {},
+              ).find(([, record]) => record.conversationId === node.conversationId)?.[0];
+
+    return {
+        id: Number(node.id),
+        kind: node.kind,
+        status: node.state.status,
+        conversationId: Number(node.conversationId),
+        since,
+        ...(subagent === undefined ? {} : { subagent }),
+        ...description,
+    };
+}
+
+async function readRunningTasks(
+    app: NadiApp,
+    user: User,
+    nodes: TaskGraphNode[],
+    since: Map<string, number>,
+) {
+    const tasks = new Array<RunningTask | undefined>(nodes.length);
+    const pending = nodes.entries();
+
+    async function worker() {
+        for (const [index, node] of pending) {
+            try {
+                tasks[index] = await runningTask(
+                    app,
+                    user,
+                    node,
+                    since.get(String(node.id)) ?? Date.now(),
+                );
+            } catch {
+                // A failed document read leaves just this task out until the next poll.
+            }
+        }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(4, nodes.length) }, worker));
+
+    return tasks;
+}
+
+async function runningSession(
+    app: NadiApp,
+    sessions: Map<ConversationId, RunningSession>,
+    conversationId: ConversationId,
+): Promise<RunningSession> {
+    const root = app.rootOf(conversationId);
+    let entry = sessions.get(root);
+
+    if (entry === undefined) {
+        entry = {
+            id: Number(root),
+            title: await app.conversationTitle(root),
+            busy: false,
+            approvals: 0,
+            tasks: [],
+        };
+        sessions.set(root, entry);
+    }
+
+    if (app.isBusy(conversationId)) {
+        entry.busy = true;
+    }
+
+    return entry;
+}
+
 /**
  * The sessions this person can see that have something at work, busiest first; from `nodes`, the live tasks, when the
  * caller has read them already.
@@ -306,64 +396,18 @@ export async function runningNow(
     nodes?: TaskGraphNode[],
 ): Promise<RunningSession[]> {
     const sessions = new Map<ConversationId, RunningSession>();
-
-    const session = async (conversationId: ConversationId): Promise<RunningSession> => {
-        const root = app.rootOf(conversationId);
-        let entry = sessions.get(root);
-
-        if (entry === undefined) {
-            entry = {
-                id: Number(root),
-                title: await app.conversationTitle(root),
-                busy: false,
-                approvals: 0,
-                tasks: [],
-            };
-            sessions.set(root, entry);
-        }
-
-        if (app.isBusy(conversationId)) {
-            entry.busy = true;
-        }
-
-        return entry;
-    };
+    const session = (id: ConversationId) => runningSession(app, sessions, id);
 
     const live = nodes ?? (await liveTasks(app));
     const since = seenSince(live, Date.now());
 
-    for (const node of live) {
-        // A subagent's anchor stays for as long as the subagent does, doing nothing: its work shows on its own.
-        if (
-            node.kind === "pocket.subagent-anchor" ||
-            !canShowWork(app, user, node.conversationId)
-        ) {
-            continue;
+    const tasks = await readRunningTasks(app, user, live, since);
+
+    // Only the ordered fold mutates sessions, so simultaneous siblings cannot overwrite one another.
+    for (const task of tasks) {
+        if (task !== undefined) {
+            (await session(task.conversationId as unknown as ConversationId)).tasks.push(task);
         }
-
-        const description = await describeTask(app, node, user);
-
-        if (description === undefined) {
-            continue;
-        }
-
-        const parent = app.parentOf(node.conversationId);
-        const subagent =
-            parent === undefined
-                ? undefined
-                : Object.entries(
-                      (await app.harness.snapshot(SubagentsDoc, parent, context))?.agents ?? {},
-                  ).find(([, record]) => record.conversationId === node.conversationId)?.[0];
-
-        (await session(node.conversationId)).tasks.push({
-            id: Number(node.id),
-            kind: node.kind,
-            status: node.state.status,
-            conversationId: Number(node.conversationId),
-            since: since.get(String(node.id)) ?? Date.now(),
-            ...(subagent === undefined ? {} : { subagent }),
-            ...description,
-        });
     }
 
     for (const approval of app.approvals.all()) {

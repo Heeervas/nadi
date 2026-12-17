@@ -10,12 +10,14 @@ import {
     str,
     union,
     unknown,
+    type ParseResult,
     type Static,
     type Schema,
 } from "@earendil-works/pi-schema";
 import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
-import { validateAnswerChecks } from "./config.ts";
+import { evaluatorPaths, excludedPath, protectedInput } from "./inputs.ts";
+import { CODEMODE_HINT, validateAnswerChecks } from "./config.ts";
 import { recallSchema, sourceSchema } from "./trial-recall.ts";
 import { HISTORY_MESSAGE_UNITS } from "./trial-stubs.ts";
 import { evalError, evalName, evalPath, evalSkillName, sha256 } from "./shared.ts";
@@ -227,10 +229,21 @@ export function mergeConfiguration(
     return merge(base, patch);
 }
 
-function validateConfiguration(config: TrialConfiguration) {
-    if (!configuration.check(config)) {
-        evalError("Invalid trial configuration (plugins are unsupported)");
+function validateInputPath(path: string, exclusions: string[]) {
+    evalPath(path);
+    const conflict = excludedPath(exclusions, path, true);
+
+    if (conflict) {
+        evalError(`Input path ${path} overlaps evaluator-only path ${conflict}.`);
     }
+
+    if (protectedInput(path)) {
+        evalError(`Protected input path: ${path}`);
+    }
+}
+
+function validateConfiguration(config: TrialConfiguration, exclusions: string[]) {
+    validated(configuration.validate(config));
 
     const { replace, add, remove = [], include = [], preload = [] } = config.skills ?? {};
 
@@ -244,7 +257,7 @@ function validateConfiguration(config: TrialConfiguration) {
     }
 
     for (const path of Object.keys(config.instructions?.files ?? {})) {
-        evalPath(path);
+        validateInputPath(path, exclusions);
 
         if (!(path === "AGENTS.md" || path.endsWith("/AGENTS.md"))) {
             evalError("Instruction files must be AGENTS.md");
@@ -468,8 +481,10 @@ function readSpec(source: string, allowLegacyFence: boolean): RawSpec {
     checkJsonDepth(value);
     checkJsonKeys(json);
 
-    const result = validator.validate(value);
+    return validated(validator.validate(value));
+}
 
+function validated<T>(result: ParseResult<T>): T {
     if (!result.ok) {
         const issues = result.errors.slice(0, 3).map(({ path, keyword, message }) => {
             const field = fieldPath(path);
@@ -534,8 +549,6 @@ export function parseEval(source: string, { allowLegacyFence = true } = {}): Eva
     const value = readSpec(source, allowLegacyFence);
     const { arms, baseline } = selectArms(value);
 
-    validateConfiguration(value.base);
-
     if (arms.length * value.cases.length * value.runs > 256) {
         evalError("Eval exceeds 256 trials; split the experiment before approval");
     }
@@ -556,14 +569,14 @@ export function parseEval(source: string, { allowLegacyFence = true } = {}): Eva
     return spec;
 }
 
-function validateStart(start: RawSpec["cases"][number]["start"]) {
+function validateStart(start: RawSpec["cases"][number]["start"], exclusions: string[]) {
     if (start && "fixture" in start) {
         evalPath(start.fixture);
     }
 
     if (start && "files" in start) {
         for (const path of Object.keys(start.files)) {
-            evalPath(path);
+            validateInputPath(path, exclusions);
         }
     }
 }
@@ -605,6 +618,15 @@ function recallTool(spec: EvalSpec, testCase: EvalSpec["cases"][number]) {
     return tool;
 }
 
+function validateAgentCodemode(config: TrialConfiguration) {
+    if (
+        config.tools?.agent?.includes("codemode") &&
+        !(config.harness === "bot" && config.settings?.codemode)
+    ) {
+        evalError(CODEMODE_HINT);
+    }
+}
+
 function validateBotInputs(spec: EvalSpec, testCase: EvalSpec["cases"][number]) {
     if (testCase.image) {
         evalPath(testCase.image);
@@ -618,6 +640,9 @@ function validateBotInputs(spec: EvalSpec, testCase: EvalSpec["cases"][number]) 
 
     for (const arm of spec.arms) {
         const { config } = caseConfiguration(spec, arm, testCase);
+
+        validateAgentCodemode(config);
+
         const { tools = {}, settings: flags = {}, subagents, profile, mcp = [], network } = config;
         const { codemode, toolSearch } = flags;
         const extra = [codemode, toolSearch, subagents, profile, mcp.length, network === "allow"];
@@ -637,17 +662,21 @@ function validateBotInputs(spec: EvalSpec, testCase: EvalSpec["cases"][number]) 
 }
 
 function validateSuiteInputs(value: EvalSpec) {
+    const exclusions = evaluatorPaths(value);
+
+    validateConfiguration(value.base, exclusions);
+
     for (const arm of value.arms) {
-        validateConfiguration(mergeConfiguration(value.base, arm.overrides));
+        validateConfiguration(mergeConfiguration(value.base, arm.overrides), exclusions);
     }
 
     for (const evalCase of value.cases) {
-        validateStart(evalCase.start);
+        validateStart(evalCase.start, exclusions);
         validateHistory(value, evalCase);
         validateBotInputs(value, evalCase);
 
         if (evalCase.requirements) {
-            validateConfiguration(evalCase.requirements);
+            validateConfiguration(evalCase.requirements, exclusions);
         }
 
         validateAnswerChecks([...(value.answerChecks ?? []), ...(evalCase.answerChecks ?? [])]);
@@ -665,10 +694,9 @@ function validateSuiteInputs(value: EvalSpec) {
         }
     });
 
-    const evaluatorPaths = value.evaluatorOnly ?? [];
     const assertionPaths = value.assertions?.map((assertion) => assertion.path) ?? [];
 
-    for (const path of [...evaluatorPaths, ...assertionPaths, ...(value.artifacts?.paths ?? [])]) {
+    for (const path of [...exclusions, ...assertionPaths, ...(value.artifacts?.paths ?? [])]) {
         evalPath(path);
     }
 }

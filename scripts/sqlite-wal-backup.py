@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Publish and rotate verified, per-database SQLite snapshots on Linux."""
+"""Publish and rotate verified, per-database SQLite snapshots."""
 
 import argparse
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -19,6 +18,12 @@ import sys
 import tempfile
 import time
 
+
+IS_WINDOWS = os.name == "nt"
+if IS_WINDOWS:
+    import msvcrt
+else:
+    import fcntl
 
 HERMES_NAMES = ("state.db", "lcm.db", "response_store.db")
 GENERATION_FORMAT = "%Y%m%dT%H%M%S.%fZ"
@@ -147,7 +152,9 @@ def private_directory(path):
     info = entry_info(path)
     if info is None:
         return False
-    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
+    if not stat.S_ISDIR(info.st_mode):
+        raise BackupError(f"expected a directory: {path}")
+    if not IS_WINDOWS and (stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid()):
         raise BackupError(f"expected a directory owned by the backup UID with mode 0700: {path}")
     return True
 
@@ -169,11 +176,19 @@ def check_space(dest, incoming, reserve_mib):
 def locked_destination(dest):
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)
     private_directory(dest)
-    fd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    if IS_WINDOWS:
+        lock = dest / ".lock"
+        entry_info(lock)
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR)
+    else:
+        fd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
+            if IS_WINDOWS:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as exc:
             raise BackupError("another backup is running for this destination") from exc
         yield
     finally:
@@ -188,15 +203,27 @@ def generation_time(generation):
     return datetime.strptime(generation, GENERATION_FORMAT).replace(tzinfo=timezone.utc)
 
 
+def latest_pointer(path):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        value = os.readlink(path)
+    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 128:
+        with path.open("rb") as stream:
+            value = stream.read(128).decode("utf-8").strip()
+    else:
+        raise BackupError("invalid latest pointer")
+    if not re.fullmatch("generations/" + GENERATION_NAME.pattern, value):
+        raise BackupError("invalid latest pointer (expected generations/<timestamp>)")
+    return Path(value)
+
+
 def latest_status(dest):
     if not private_directory(dest):
         return None
     try:
-        target = (dest / "latest").readlink()
+        target = latest_pointer(dest / "latest")
     except FileNotFoundError:
         return None
-    if target.parent != Path("generations") or not GENERATION_NAME.fullmatch(target.name):
-        raise BackupError("invalid latest pointer (expected generations/<timestamp>)")
     published = dest / target
     if not private_directory(dest / "generations") or not private_directory(published):
         raise BackupError("latest does not point to a private generation directory")
@@ -218,7 +245,9 @@ def latest_status(dest):
 
 
 def sync_path(path):
-    fd = os.open(path, os.O_RDONLY)
+    if IS_WINDOWS and path.is_dir():
+        return
+    fd = os.open(path, os.O_RDWR if IS_WINDOWS else os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
@@ -264,7 +293,8 @@ def stage_databases(staging, sources):
             verified = verify_database(target)
         except (OSError, BackupError, sqlite3.Error) as exc:
             raise BackupError(f"source {label!r}: {exc}") from exc
-        source_path_sha256 = hashlib.sha256(os.fsencode(source)).hexdigest()
+        binding = str(source.resolve(strict=True)).lower().encode("utf-8") if IS_WINDOWS else os.fsencode(source)
+        source_path_sha256 = hashlib.sha256(binding).hexdigest()
         entries.append({"label": label, "source_path_sha256": source_path_sha256,
                         "file": target.name, "status": "verified", **verified})
     return entries
@@ -288,7 +318,11 @@ def publish(dest, generations, pending, entries):
     receipt.write_text(json.dumps(manifest, separators=(",", ":")) + "\n", encoding="utf-8")
     sync_path(receipt)
     pointer = pending / "latest"
-    pointer.symlink_to(Path("generations") / name)
+    if IS_WINDOWS:
+        pointer.write_bytes(f"generations/{name}\n".encode("ascii"))
+        sync_path(pointer)
+    else:
+        pointer.symlink_to(Path("generations") / name)
     final = dest / "generations" / name
     sync_path(staged)
     try:
@@ -297,7 +331,7 @@ def publish(dest, generations, pending, entries):
         os.replace(pointer, dest / "latest")
     except (OSError, KeyboardInterrupt):
         # If the pointer was not moved, remove only this run's unreferenced generation.
-        if not staged.exists() and pointer.is_symlink():
+        if not staged.exists() and os.path.lexists(pointer):
             shutil.rmtree(final)
         raise
     sync_path(dest)
@@ -357,7 +391,7 @@ def report_failure(args, dest, exc):
     report = {"ok": False, "error": str(exc), "hint": hint, "last_good": None}
     try:
         report["last_good"] = latest_status(dest)
-    except (OSError, BackupError) as status_error:
+    except (OSError, BackupError, ValueError) as status_error:
         report["status_error"] = str(status_error)
     if args.json:
         print(json.dumps(report))
@@ -384,8 +418,9 @@ def interrupt(_signum, _frame):
 
 def main():
     args = parse_args()
-    os.umask(0o077)
-    signal.signal(signal.SIGTERM, interrupt)
+    if not IS_WINDOWS:
+        os.umask(0o077)
+        signal.signal(signal.SIGTERM, interrupt)
     dest = args.dest.expanduser().absolute()
     try:
         private_directory(dest)

@@ -10,6 +10,8 @@ import { folderColor } from "../bots/avatar.js";
 import { useBack } from "../shell/back.js";
 import { useOnScreen } from "../shell/peeks.js";
 import { fromServer } from "../sessions/list/seen.js";
+import { CostTag, StopActionButton } from "../sessions/list/session-row-parts.js";
+import { delegatedEnvOf } from "../sessions/list/session-tree.js";
 import { api, attempt, canSteer, navigate, notify, store } from "../sessions/stream/store.js";
 import {
     dismiss,
@@ -295,6 +297,21 @@ function openSession(id) {
     navigate(id);
 }
 
+function DetailMeta({ agent }) {
+    const env = delegatedEnvOf({ agent });
+    const cost = agent.cost ?? agent.spent;
+    const hasCost = typeof cost === "number" && cost > 0;
+
+    return html`<span>Kind</span>
+        <span>Quick${env ? ` · ${env}` : ""}</span>
+        ${
+            agent.runsOn &&
+            html`<span>Model</span>
+                <span class="board-model">${modelText(agent)}</span>`
+        }
+        ${hasCost && html`<span>Cost</span><${CostTag} amount=${cost} />`}`;
+}
+
 /** The selected subagent, in the side panel: where it works, for how long, what it was asked and does now. */
 function Detail({ agent, title }) {
     const state = boardState(agent);
@@ -309,11 +326,7 @@ function Detail({ agent, title }) {
         <div class="board-facts">
             <span>Session</span>
             <button class="board-link" onClick=${() => openSession(agent.id)}>${title}</button>
-            ${
-                agent.runsOn &&
-                html`<span>Model</span>
-                    <span class="board-model">${modelText(agent)}</span>`
-            }
+            <${DetailMeta} agent=${agent} />
             <span>${now ? "Running" : "Ended"}</span>
             <span class="board-when">${whenOf(agent) || "—"}</span>
             ${
@@ -340,9 +353,13 @@ function Detail({ agent, title }) {
             ${
                 now &&
                 canSteer() &&
-                html`<button class="button danger" onClick=${() => stop(agent)}>
-                    <${Icon} name="stop" size=${13} /> Stop
-                </button>`
+                html`<${StopActionButton}
+                    className="button danger"
+                    label=${`Stop ${agent.name}`}
+                    text="Stop"
+                    size=${13}
+                    onClick=${() => stop(agent)}
+                />`
             }
             <${Dismiss} agent=${agent} />
         </div>
@@ -399,9 +416,13 @@ function DetailBar({ agent, title, onClose }) {
             ${
                 live(state) &&
                 canSteer() &&
-                html`<button class="button danger" onClick=${() => stop(agent)}>
-                    <${Icon} name="stop" size=${13} /> Stop
-                </button>`
+                html`<${StopActionButton}
+                    className="button danger"
+                    label=${`Stop ${agent.name}`}
+                    text="Stop"
+                    size=${13}
+                    onClick=${() => stop(agent)}
+                />`
             }
             <${Dismiss} agent=${agent} />
         </div>

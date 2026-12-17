@@ -1460,6 +1460,22 @@ async function botModelSettings(
     throw new HttpError(404, "Unknown API route");
 }
 
+async function skillFolderGet(
+    app: ApiRequest["app"],
+    folders: typeof import("../nadi/skills/skill-folders.ts"),
+    action: string | undefined,
+) {
+    if (action === undefined) {
+        return folders.folderSettings(app);
+    }
+
+    if (action === "detect") {
+        return folders.detectSkillFolders(app);
+    }
+
+    throw new HttpError(404, "Unknown API route");
+}
+
 /** the owner's global skill folders (`nadi/skills/skill-folders.ts`); a refused folder is 400 `{ message, path }`. */
 async function skillFolderRoutes(
     { app, request, response, user }: ApiRequest,
@@ -1473,8 +1489,8 @@ async function skillFolderRoutes(
     const folders = await import("../nadi/skills/skill-folders.ts");
 
     try {
-        if (action === undefined && method === "GET") {
-            return json(response, 200, await folders.folderSettings(app));
+        if (method === "GET") {
+            return json(response, 200, await skillFolderGet(app, folders, action));
         }
 
         if (action === undefined && method === "PUT") {

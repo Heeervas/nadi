@@ -779,6 +779,12 @@ test("all starter packs parse cleanly and declare coherent, non-stale tools and 
         if (file === "dev-coordinator.md") {
             assert.match(body, /searching finds no analogue.*proceed/i);
             assert.match(body, /web access.*pause the dependent design/i);
+            assert.match(body, /explicitly asks.*antigravity.*independent review separate/i);
+            assert.equal(
+                tools.includes("antigravity"),
+                true,
+                "dev-coordinator.md includes antigravity by default",
+            );
         }
     }
 });

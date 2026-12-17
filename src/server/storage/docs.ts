@@ -98,7 +98,7 @@ export type SessionMeta = {
         };
     };
     /** The session that started this one (`linked-sessions.ts`): a link only, which gives no access and owns nothing. */
-    linkedFrom?: { id: number };
+    linkedFrom?: { id: number; role?: WorkRole };
     /** The most Pi may spend here, in dollars, subagents included. */
     budget?: number;
     /** Optional token spend cap for this session, subagents included (`spend.ts`). */
@@ -128,12 +128,17 @@ export type SessionMeta = {
     groupRoom?: { groupId: string; botId: string };
     /** Owner-only tangent fork, hidden from the normal session lists. */
     scratch?: { of: number; at: number; effects?: true; ended?: "discarded" | "returned" };
-    /** The git worktree the session works in, when it has one of its own. */
+    /** Its own checkout, retained as read-only history after release. */
     worktree?: Worktree;
     /** The session of Pi's in the terminal this one continues, and how many messages its file had then. */
     fromPi?: { session: string; count: number };
     /** Owner-created chat that never automatically includes Samskara. Set only at creation. */
     samskaraOff?: true;
+    /**
+     * Where an explicit task folder was placed at creation, so a path both sides may have (`/srv/x`) never flips side
+     * on replay or restart. Applies while the session works at or inside `folder`; absent: placement by path.
+     */
+    placement?: { env: "host" | "computer"; folder: string };
     /** The bot definition and its original chat. */
     bot?: BotProfile;
     /** Owner request for the original Om; applied before startup resumes Durable. */
@@ -254,6 +259,34 @@ export type BotPolicies = {
             skills?: string[];
             excludeSkills?: string[];
             preloadSkills?: string[];
+            /**
+             * Worker memory (`worker-context.ts`): `read`, `none`, or `write` only with `self` (the caller's own
+             * profile). Absent on older children, which keep their behaviour, workspace notes included.
+             */
+            memory?: "read" | "none" | "write";
+            self?: true;
+            /** The run that spawned it: a worker reads Samskara only if none of these was outside input. */
+            spawnInputs?: SubmissionId[];
+            /** The agent file opted out of its workspace `AGENTS.md`. */
+            agentsMd?: false;
+            /**
+             * Bound under the live worker policy (`nadi/tools/worker-policy.ts`): the target's own list, the caller's
+             * MCP and the target's explicit read-only MCP. Absent on older children, which keep intersecting all.
+             */
+            composition?: 1;
+        }
+    >;
+    /**
+     * Workers spawned as their caller's own profile (`agent: "self"`, `worker-context.ts`): their memory only. Not
+     * named children, so tool policy never reads them. Self children spawned before this have none.
+     */
+    selfWorkers?: Record<
+        string,
+        {
+            bot: string;
+            memory: "read" | "none" | "write";
+            self: true;
+            spawnInputs?: SubmissionId[];
         }
     >;
 };
@@ -696,6 +729,85 @@ export const SubagentsDoc = defineDoc<{
     // A fork starts without subagents: they belong to the conversation that spawned them.
     fork: "initial",
     initial: () => ({ agents: {}, reporters: {} }),
+});
+
+export type TeamEngine = "quick" | "session";
+
+export type TeamOperationStatus =
+    "admitting" | "running" | "reporting" | "delivered" | "failed" | "stopped" | "held";
+
+/**
+ * One durable worker operation owned by a coordinator (`team-router.ts`).
+ * Operation-scoped rather than chat-wide, so unrelated historical linked sessions never block settlement.
+ */
+export type TeamWorkerOperation = {
+    id: string;
+    engine: TeamEngine;
+    /** Target worker handle: subagent name for `quick`, linked address (`session-...`) for `session`. */
+    handle: string;
+    worker?: ConversationId;
+    origin?: HelperOrigin;
+    ownerDirect?: true;
+    ownerId?: string;
+    requestedBy?: string;
+    /** Native worker submission request id, used to reconcile interrupted admission across restarts. */
+    requestId: string;
+    submission?: SubmissionId;
+    reporter?: TaskId;
+    status: TeamOperationStatus;
+    /** Exact assistant answer entry of the completed run (never "latest transcript entry"). */
+    answerEntry?: EntryId;
+    reportRequestId?: string;
+    wakeSubmission?: SubmissionId;
+    error?: string;
+    role?: WorkRole;
+    resourceKey?: string;
+    createdAt: number;
+    updatedAt: number;
+    stoppedBy?: { by: "person" | "parent"; at: number };
+};
+
+export type TeamCallOutcome = {
+    action: "start" | "send" | "ask" | "reply" | "stop" | "accept";
+    engine: TeamEngine;
+    handle?: string;
+    worker?: ConversationId;
+    operationId?: string;
+    /** Exact run task id bound by `stop`, so replay never aborts newer work. */
+    boundRunTaskId?: TaskId;
+    by?: string;
+    result?: string;
+    at: number;
+};
+
+export type TeamAskRecord = {
+    id: string;
+    from: ConversationId;
+    to: ConversationId;
+    fromAddress: string;
+    toAddress: string;
+    question: string;
+    answer?: string;
+    status: "pending" | "answered" | "stopped";
+    createdAt: number;
+    answeredAt?: number;
+};
+
+export type TeamWorkState = {
+    operations: Record<string, TeamWorkerOperation>;
+    calls: Record<string, TeamCallOutcome>;
+    asks?: Record<string, TeamAskRecord>;
+};
+
+/** Durable worker operations, replay bindings, and Q&A correlations for the unified `team` tool. */
+export const TeamWorkDoc = defineDoc<TeamWorkState>({
+    kind: "nadi.team-work",
+    version: 1,
+    ...rebased,
+    scope: "conversation",
+    history: "latest",
+    fork: "initial",
+    initial: () => ({ operations: {}, calls: {} }),
 });
 
 export type ChatMessage = {
@@ -1577,6 +1689,39 @@ export type TurnGrantState = {
  */
 export const TurnGrantsDoc = defineDoc<TurnGrantState>({
     kind: "nadi.turn-grants",
+    version: 1,
+    ...rebased,
+    scope: "conversation",
+    history: "latest",
+    fork: "initial",
+    initial: () => ({
+        tools: [],
+        mcp: [],
+        skills: [],
+        addedAgentTools: [],
+        addedAgentExtensions: [],
+    }),
+});
+
+/**
+ * A work-scoped capability grant ("For this task" on `request_capability`, `nadi/tools/origin-escalation.ts`): bound to
+ * one tracked hand-off (its receipt) or one worker chat, the bot it was granted for, and what was approved. It counts
+ * only while that work runs in this chat (checked at each call, so it survives the work's own wakes and restarts) and
+ * is cleared once it does not; `fork: "initial"` keeps it out of forks.
+ */
+export type WorkGrantState = TurnGrantState & {
+    /** A hand-off, or the one message a worker runs (its native submission): it ends with that. */
+    work?:
+        | { kind: "delegation"; receipt: string }
+        | { kind: "worker"; chat: number; submission: string };
+    /** The bot the work runs as, if any: never the chat that showed the card. */
+    beneficiary?: string;
+    /** Each granted MCP entry as approved (`server:tool` → generation, digest, access): a changed one is not granted. */
+    mcpPins?: Record<string, string>;
+};
+
+export const WorkGrantsDoc = defineDoc<WorkGrantState>({
+    kind: "nadi.work-grants",
     version: 1,
     ...rebased,
     scope: "conversation",

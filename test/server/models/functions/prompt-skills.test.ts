@@ -56,4 +56,10 @@ test("main bot gets the one-line om skill pointer only when om is visible", () =
         formatSkills([skill("om", "/repo/skills/om/SKILL.md", "Hidden.", true)], { mainBot: true }),
         "",
     );
+    // Preloaded, om needs no pointer to read it: the list says it is already there.
+    const preloaded = formatSkills([om, other], { mainBot: true, preloaded: new Set(["om"]) });
+
+    assert.doesNotMatch(preloaded, /read the `om` skill first/);
+    assert.match(preloaded, /- om \(already preloaded above — do not re-read SKILL\.md\): Operate/);
+    assert.match(preloaded, /- triage: Triage issues\./);
 });

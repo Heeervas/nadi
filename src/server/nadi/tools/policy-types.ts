@@ -8,6 +8,12 @@ export const MAIN_TOOLS = ["bot_brief", "bot_create", "bot_update", "bot_archive
 
 export const DELEGATION_TOOLS = ["bot_delegate", "bot_sessions"];
 
+/**
+ * Session dispatch outside `team`/`bot_delegate`: only the main bot and bot-less owner sessions use it. Session tools,
+ * however granted, bring another bot the rest (`sessions`, `session_read`, ...), never these.
+ */
+export const SESSION_DISPATCH_TOOLS = ["session_start", "session_send"];
+
 /** The tools each system capability brings. */
 export const SYSTEM = {
     mail: ["bots", "bot_intercom", ...MAIN_TOOLS, ...DELEGATION_TOOLS],
@@ -68,6 +74,8 @@ export type NamedToolSelection = {
     toolSelection: ToolSelection;
     requestedTools?: string[];
     includeAgentsMd?: boolean;
+    /** The worker's memory (`worker-context.ts`); left out, `read`. */
+    memory?: "read" | "none" | "write";
 };
 
 /**

@@ -4,6 +4,7 @@ description: Research products, competitors, markets, and technical prior art on
 tools:
     [
         browser,
+        codemode,
         read,
         find,
         grep,

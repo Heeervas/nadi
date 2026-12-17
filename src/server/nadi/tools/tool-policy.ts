@@ -23,6 +23,8 @@ import {
     LiveDoc,
     wrapTool,
     ToolTask,
+    type CommitPublication,
+    type HookApi,
     type ToolExecutionApi,
     type ToolRegistration,
     type Agent,
@@ -42,12 +44,17 @@ import {
     SubagentsDoc,
     TurnGrantsDoc,
     type TurnGrantState,
+    McpCatalogDoc,
+    McpServersDoc,
+    WorkGrantsDoc,
+    type WorkGrantState,
 } from "../../storage/docs.ts";
 import { CAPABILITY_REQUEST_TOOL, type ResolvedCapabilityGrant } from "./capability-request.ts";
 import { describe, HttpError } from "../../runtime/errors.ts";
 import { BUILT_IN_TOOLS } from "../../extension-runtime/reload.ts";
 import type { User } from "../../runtime/config.ts";
 import type { BotProfile } from "../bots/bots.ts";
+import { DelegationsDoc } from "../bots/coordination/delegations.ts";
 import { forkDelegates, ownerOf, ownerProfileStart, requireOwner } from "../bots/owner.ts";
 import {
     type AgentFile,
@@ -95,8 +102,18 @@ import {
     computerBotSlug,
     freshProfileCwd,
     noticeComputerFallback,
-    readNamedBotAgentsMd,
 } from "../bots/bot-workspaces.ts";
+import { namedWorker } from "../bots/coordination/worker-context.ts";
+import {
+    delegateCovers,
+    NO_WORKER_MCP,
+    permits,
+    profileExclusions,
+    WORKER_COMPOSITION,
+    workerAllows,
+    workerMcp,
+    workerMcpSelection,
+} from "./worker-policy.ts";
 import {
     COMPUTER_MAINTENANCE_EXTENSION,
     COMPUTER_MAINTENANCE_TOOL,
@@ -135,6 +152,7 @@ import {
 } from "./tool-templates.ts";
 import {
     DELEGATION_TOOLS,
+    SESSION_DISPATCH_TOOLS,
     MAIN_TOOLS,
     allSystemOff,
     parseSystemField,
@@ -145,11 +163,13 @@ import {
     type ToolSelection,
 } from "./policy-types.ts";
 import { mayStillDelegate } from "../bots/coordination/delegations.ts";
+import { workIsLive, workOpen, type WorkKey } from "./origin-escalation.ts";
 import { CHAT_SEARCH_EXTENSION, CHAT_SEARCH_TOOL } from "../context/chat-search.ts";
+import { SAMSKARA_TOOL_NAMES } from "../context/samskara-tools.ts";
 import { decideCapability, isPrivateOwnerChat } from "./turn-origin.ts";
 import type { McpManager } from "../mcp/manager.ts";
 import { MCP_FILE } from "../mcp/config.ts";
-import { mcpSubgroupsForListing } from "../mcp/subgroups.ts";
+import { accessClassifierForServer, mcpSubgroupsForListing } from "../mcp/subgroups.ts";
 import { mcpExtensionName, mcpToolName } from "../mcp/tools.ts";
 import {
     functionModelsForBot,
@@ -299,6 +319,9 @@ const unchangedHostTools = new Set([
     "session_title",
     CAPABILITY_REQUEST_TOOL,
 ]);
+/** A subagent of a bot's chat keeps `request_capability` when its caller and its spawn's list both have it. */
+const botWorker = (worker: boolean | undefined, origin: { bot?: unknown } | undefined) =>
+    worker === true && origin?.bot !== undefined;
 const EVAL_CHILD_OMIT_TOOLS = ["subagent", "eval_mcp", CAPABILITY_REQUEST_TOOL];
 const MINIMAL_EXTENSIONS = new Set([
     "coding-tools",
@@ -447,9 +470,6 @@ function concreteTools(policy: BotToolPolicy): string[] | undefined {
     // A raw group selection must never turn into defaults on a dispatch/read path.
     return usesGroups(selected) ? (policy.projectedTools ?? []) : selected?.tools;
 }
-
-const permits = (selection: AgentState["tools"], name: string): boolean =>
-    Array.isArray(selection) ? selection.includes(name) : !selection?.remove.includes(name);
 
 function autoVision(
     app: NadiApp,
@@ -799,6 +819,78 @@ function mcpPickerGrants(grants: string[], catalogue: ReturnType<typeof mcpRecom
     return { mcpExactGrants, mcpInherited };
 }
 
+type GrantRecord = Pick<
+    TurnGrantState,
+    "tools" | "mcp" | "skills" | "addedAgentTools" | "addedAgentExtensions"
+>;
+
+const addOnce = (list: string[], name: string) => {
+    if (!list.includes(name)) {
+        list.push(name);
+    }
+};
+
+/** Select a granted tool in the chat, remembering it was added so the grant's end takes it away again. */
+function addGrantTool(state: AgentState, record: GrantRecord, name: string) {
+    if (!permits(state.tools, name)) {
+        selectTools(state, [name], true);
+        addOnce(record.addedAgentTools, name);
+    }
+}
+
+function addGrantExtension(state: AgentState, record: GrantRecord, name: string) {
+    if (selectsExtension(state, name)) {
+        return;
+    }
+
+    if (Array.isArray(state.extensions)) {
+        state.extensions = [...state.extensions, name];
+    } else {
+        const remove = state.extensions?.remove?.filter((each) => each !== name);
+
+        state.extensions = {
+            ...state.extensions,
+            add: [...new Set([...(state.extensions?.add ?? []), name])],
+            ...(remove === undefined ? {} : { remove }),
+        };
+    }
+
+    addOnce(record.addedAgentExtensions, name);
+}
+
+/** Record a temporary (turn or work) grant and make it usable in the chat now. */
+function addGrant(
+    app: NadiApp,
+    state: AgentState,
+    record: GrantRecord,
+    grant: ResolvedCapabilityGrant,
+) {
+    if (grant.kind === "skill") {
+        addOnce(record.skills, grant.skillName);
+
+        return;
+    }
+
+    if (grant.kind === "mcp") {
+        const { granted, extensions } = app.mcp.selectionAll([grant.grants]);
+
+        record.mcp = [...new Set([...record.mcp, ...grant.grants])];
+        extensions.forEach((name) => addGrantExtension(state, record, name));
+        granted.forEach((name) => addGrantTool(state, record, name));
+
+        return;
+    }
+
+    if (grant.kind === "system") {
+        addGrantExtension(state, record, SYSTEM_EXTENSIONS[grant.systemKey]);
+    }
+
+    for (const name of grant.kind === "tool" ? [grant.toolName] : grant.agentToolNames) {
+        addOnce(record.tools, name);
+        addGrantTool(state, record, name);
+    }
+}
+
 /** Reproject only MCP state; /reload can call this after applying the new local tool list. */
 export async function syncBotMcpAgentState(
     tx: Tx,
@@ -817,8 +909,14 @@ async function syncBotMcpGrantSets(
     grantSets: readonly string[][],
     mcp: McpManager,
 ) {
-    const { granted, denied, extensions } = mcp.selectionAll(grantSets);
-    const state = await tx.doc(AgentDoc, id);
+    projectMcpSelection(await tx.doc(AgentDoc, id), mcp.selectionAll(grantSets));
+}
+
+/** Put exactly these MCP tools (and their servers' extensions) in a chat's selection, keeping its other tools. */
+function projectMcpSelection(
+    state: AgentState,
+    { granted, denied, extensions }: { granted: string[]; denied: string[]; extensions: string[] },
+) {
     const selected = state.extensions;
 
     if (Array.isArray(selected)) {
@@ -1098,6 +1196,9 @@ function intersectTools(filters: AgentState["tools"][]): NonNullable<AgentState[
 }
 
 type Policies = import("../../storage/docs.ts").BotPolicies;
+type NamedChild = NonNullable<Policies["namedChildren"]>[string];
+/** A named worker's caller and target bot as they stand now. */
+type NamedLive = { source: ConversationId; bot: BotProfile; policy: BotToolPolicy };
 
 function selectedToolNames(selection: AgentState["tools"]) {
     return Array.isArray(selection) ? selection : selection?.remove;
@@ -2362,9 +2463,11 @@ export class ToolPolicies {
     readonly #app: NadiApp;
     readonly #activeTurnGrantIds = new Set<ConversationId>();
     readonly #permanentLocks = new Map<string, Promise<void>>();
+    readonly #turnToolsMemo: TurnToolsMemoCache;
 
     constructor(app: NadiApp) {
         this.#app = app;
+        this.#turnToolsMemo = new TurnToolsMemoCache(app);
     }
 
     /** A room may correct only work it can still commission. Recheck inside the effect transaction. */
@@ -2442,12 +2545,15 @@ export class ToolPolicies {
         return this.#hostPilotAllows(id, name);
     }
 
-    async reconcileRecoveredTurnGrant(
+    /** On startup: keep this turn's grant if its turn still runs, and drop a work grant whose work ended meanwhile. */
+    async reconcileRecoveredGrants(
         id: ConversationId,
         liveTurnKey: string | undefined,
-        snap: TurnGrantState,
+        snap: TurnGrantState | undefined,
     ): Promise<void> {
-        if (snap.turnKey === undefined) {
+        await this.clearStaleWorkGrant(id);
+
+        if (snap?.turnKey === undefined) {
             return;
         }
 
@@ -2589,75 +2695,7 @@ export class ToolPolicies {
             }
 
             turn.turnKey = turnKey;
-
-            const addAgentTool = (name: string) => {
-                if (permits(state.tools, name)) {
-                    return;
-                }
-
-                selectTools(state, [name], true);
-
-                if (!turn.addedAgentTools.includes(name)) {
-                    turn.addedAgentTools.push(name);
-                }
-            };
-
-            const addAgentExtension = (extName: string) => {
-                if (selectsExtension(state, extName)) {
-                    return;
-                }
-
-                if (Array.isArray(state.extensions)) {
-                    state.extensions = [...state.extensions, extName];
-                } else {
-                    state.extensions = {
-                        ...state.extensions,
-                        add: [...new Set([...(state.extensions?.add ?? []), extName])],
-                        ...(state.extensions?.remove === undefined
-                            ? {}
-                            : {
-                                  remove: state.extensions.remove.filter((n) => n !== extName),
-                              }),
-                    };
-                }
-
-                if (!turn.addedAgentExtensions.includes(extName)) {
-                    turn.addedAgentExtensions.push(extName);
-                }
-            };
-
-            if (grant.kind === "tool") {
-                if (!turn.tools.includes(grant.toolName)) {
-                    turn.tools.push(grant.toolName);
-                }
-
-                addAgentTool(grant.toolName);
-            } else if (grant.kind === "system") {
-                addAgentExtension(SYSTEM_EXTENSIONS[grant.systemKey]);
-
-                for (const name of grant.agentToolNames) {
-                    if (!turn.tools.includes(name)) {
-                        turn.tools.push(name);
-                    }
-
-                    addAgentTool(name);
-                }
-            } else if (grant.kind === "mcp") {
-                turn.mcp = [...new Set([...turn.mcp, ...grant.grants])];
-                const { granted, extensions } = app.mcp.selectionAll([grant.grants]);
-
-                for (const ext of extensions) {
-                    addAgentExtension(ext);
-                }
-
-                for (const name of granted) {
-                    addAgentTool(name);
-                }
-            } else if (grant.kind === "skill") {
-                if (!turn.skills.includes(grant.skillName)) {
-                    turn.skills.push(grant.skillName);
-                }
-            }
+            addGrant(app, state, turn, grant);
         }, context);
 
         this.#activeTurnGrantIds.add(id);
@@ -2694,6 +2732,167 @@ export class ToolPolicies {
         }, context);
 
         this.#activeTurnGrantIds.delete(id);
+        this.#turnToolsMemo.invalidate(id);
+    }
+
+    /** What no temporary or work grant may give this chat (`#grantCeiling`): asked before any card is shown. */
+    async excludedFromGrants(id: ConversationId, names: readonly string[]): Promise<string[]> {
+        const policies = await this.#app.harness.snapshot(BotPoliciesDoc, context);
+
+        return names.filter(this.#grantCeiling(id, policies));
+    }
+
+    /**
+     * "For this task": a grant bound to one work in this chat (`WorkGrantsDoc`), never to the chat itself. Admitted only
+     * while that work is what the chat's live run does (`workIsLive`), in the same transaction; false otherwise.
+     */
+    async applyWorkGrant(
+        id: ConversationId,
+        work: WorkKey,
+        grant: ResolvedCapabilityGrant,
+        { beneficiary, mcpPins }: { beneficiary?: string; mcpPins?: Record<string, string> } = {},
+    ): Promise<boolean> {
+        const app = this.#app;
+        const admitted = await app.harness.commit(async (tx) => {
+            if (!(await workIsLive(app, tx, id, work))) {
+                return false;
+            }
+
+            const record = await tx.doc(WorkGrantsDoc, id);
+            const state = await tx.doc(AgentDoc, id);
+
+            if (record.work !== undefined && !isDeepStrictEqual(record.work, work)) {
+                await this.#revertWorkGrantInTx(id, record, state, await tx.doc(BotPoliciesDoc));
+            }
+
+            record.work = work;
+
+            if (beneficiary === undefined) {
+                delete record.beneficiary;
+            } else {
+                record.beneficiary = beneficiary;
+            }
+
+            if (mcpPins !== undefined) {
+                record.mcpPins = { ...record.mcpPins, ...mcpPins };
+            }
+
+            addGrant(app, state, record, grant);
+
+            return true;
+        }, context);
+
+        this.#turnToolsMemo.invalidate(id);
+
+        return admitted;
+    }
+
+    /** Clear a work grant whose work ended, was stopped or released: at each request and on startup. */
+    async clearStaleWorkGrant(id: ConversationId): Promise<void> {
+        const app = this.#app;
+        const record = await app.harness.snapshot(WorkGrantsDoc, id, context);
+        const work = record?.work;
+
+        // A worker's parent link is known only once its parent was read: until then, each call checks it.
+        if (work === undefined || (work.kind === "worker" && app.parentOf(id) === undefined)) {
+            return;
+        }
+
+        const cleared = await app.harness.commit(async (tx) => {
+            const live = await tx.doc(WorkGrantsDoc, id);
+
+            if (!isDeepStrictEqual(live.work, work) || (await workOpen(app, tx, id, work))) {
+                return false;
+            }
+
+            const policies = await tx.doc(BotPoliciesDoc);
+
+            await this.#revertWorkGrantInTx(id, live, await tx.doc(AgentDoc, id), policies);
+
+            return true;
+        }, context);
+
+        if (cleared) {
+            this.#turnToolsMemo.invalidate(id);
+        }
+    }
+
+    async #revertWorkGrantInTx(
+        id: ConversationId,
+        record: WorkGrantState,
+        state: AgentState,
+        policies: Policies,
+    ) {
+        await this.#revertTurnGrantInTx(id, record, state, policies);
+        delete record.turnKey;
+        delete record.work;
+        delete record.beneficiary;
+        delete record.mcpPins;
+    }
+
+    /**
+     * The chat's work grant while that work is what its live run does now (a brief, a result back to it, a worker's
+     * message), still open. Its MCP entries count only at the generation, digest and access they were approved at.
+     */
+    async #activeWorkGrant(id: ConversationId, ctx: Context): Promise<WorkGrantState | undefined> {
+        const app = this.#app;
+        const record = await app.harness.snapshot(WorkGrantsDoc, id, ctx);
+        const work = record?.work;
+
+        if (
+            work === undefined ||
+            !(await app.harness.commit((tx) => workIsLive(app, tx, id, work), ctx))
+        ) {
+            return undefined;
+        }
+
+        if (record!.mcp.length === 0) {
+            return record;
+        }
+
+        const pins = await this.mcpPins(record!.mcp, ctx);
+
+        return {
+            ...record!,
+            mcp: record!.mcp.filter(
+                (entry) => pins[entry] !== undefined && pins[entry] === record!.mcpPins?.[entry],
+            ),
+        };
+    }
+
+    /**
+     * Each `server:tool` entry's binding now: its server generation, catalog digest, read or write class, approval
+     * gate and destructive hint. An entry that resolves to no one tool has none, so it pins nothing.
+     */
+    async mcpPins(entries: readonly string[], ctx: Context): Promise<Record<string, string>> {
+        const harness = this.#app.harness;
+        const [settings, catalog] = await Promise.all([
+            harness.snapshot(McpServersDoc, ctx),
+            harness.snapshot(McpCatalogDoc, ctx),
+        ]);
+        const pins: Record<string, string> = {};
+
+        for (const entry of entries) {
+            const [server, tool, ...rest] = entry.split(":");
+            const binding = settings?.servers.find((each) => each.enabled && each.name === server);
+            const listed = catalog?.entries.find((each) => each.generation === binding?.generation);
+            const row =
+                rest.length === 0 && listed?.discovery.state === "discovered"
+                    ? listed.tools?.find((each) => each.name === tool)
+                    : undefined;
+
+            if (binding !== undefined && row !== undefined) {
+                pins[entry] = JSON.stringify([
+                    binding.generation,
+                    row.digest,
+                    accessClassifierForServer(binding)(row),
+                    binding.requireApproval === true,
+                    row.destructiveHint === true,
+                ]);
+            }
+        }
+
+        return pins;
     }
 
     async grantPermanentCapability(
@@ -2747,38 +2946,58 @@ export class ToolPolicies {
         return editableFile(current.live ?? this.#boundFile(anchorId, bot)) !== undefined;
     }
 
+    #mergeSkillFolders(
+        anchorId: ConversationId,
+        folders: readonly string[],
+        incoming: readonly string[],
+    ): string[] | undefined {
+        if (incoming.length === 0) {
+            return undefined;
+        }
+
+        const project = this.#app.onHost(anchorId)
+            ? skillCategoryRoots(this.#app.cwdOf(anchorId), this.#app.skillSources())
+                  .filter(({ project }) => project === true)
+                  .map(({ dir }) => dir)
+            : [];
+        const defaults = [...this.#app.defaultSkillDirs(), ...project];
+        const places = this.#app.skillFolderPlaces();
+        const home = this.#app.home;
+        const next = [...folders];
+
+        for (const folder of incoming) {
+            if (!folderCovered(folder, next, places, defaults)) {
+                next.push(
+                    folder === home || folder.startsWith(home + sep)
+                        ? `~${folder.slice(home.length)}`
+                        : folder,
+                );
+            }
+        }
+
+        return next.length > folders.length ? next : undefined;
+    }
+
     /**
-     * Give a file bot skills from a folder (`folder` joins its skill folders) and, if it lists the skills it may use,
-     * add their names; a bot that may use all or all-but-some gets them from the folder alone. Owner-only effects:
-     * callers are the owner's trust card and Om's bot_update.
+     * Give a file bot skills from one or more folders (`folder` joins its skill folders atomically) and, if it lists
+     * the skills it may use, add their names; a bot that may use all or all-but-some gets them from the folder alone.
+     * Owner-only effects: callers are the owner's trust card and Om's bot_update.
      */
     async addSkills(
         user: User,
         anchorId: ConversationId,
         bot: BotProfile,
         names: readonly string[],
-        folder?: string,
+        folder?: string | readonly string[],
     ): Promise<void> {
+        const incoming = folder === undefined ? [] : typeof folder === "string" ? [folder] : folder;
+
         await this.#saveSkillChange(user, anchorId, bot, (view, folders) => {
             const save: ToolSave = {};
+            const nextFolders = this.#mergeSkillFolders(anchorId, folders, incoming);
 
-            if (folder !== undefined) {
-                const project = this.#app.onHost(anchorId)
-                    ? skillCategoryRoots(this.#app.cwdOf(anchorId), this.#app.skillSources())
-                          .filter(({ project }) => project === true)
-                          .map(({ dir }) => dir)
-                    : [];
-                const defaults = [...this.#app.defaultSkillDirs(), ...project];
-
-                if (!folderCovered(folder, folders, this.#app.skillFolderPlaces(), defaults)) {
-                    const home = this.#app.home;
-                    const stored =
-                        folder === home || folder.startsWith(home + sep)
-                            ? `~${folder.slice(home.length)}`
-                            : folder;
-
-                    save.skillFolders = [...folders, stored];
-                }
+            if (nextFolders !== undefined) {
+                save.skillFolders = nextFolders;
             }
 
             if (view.mode === "allow") {
@@ -3913,8 +4132,20 @@ export class ToolPolicies {
         const decide = this.#capabilityLookup(id, agent, allowed, group);
         const origin = app.bots.toolOrigin(id);
         const facts = await app.turnFacts(id, taskId);
+        const turnTools = await this.inspectTurnTools(
+            id,
+            taskId,
+            "tool",
+            agent.deferred.map(({ name }) => name),
+            ctx,
+            { allowed },
+        );
 
         const canLoad = (name: string) => {
+            if (!turnTools.allowed(name)) {
+                return false;
+            }
+
             // Some delegated Antigravity operations remain valid. Don't hide that schema unless all are blocked.
             if (name !== "antigravity") {
                 return true;
@@ -6301,6 +6532,75 @@ export class ToolPolicies {
         return (name: string) => this.#hostPilotAllows(id, name) && normal(name);
     }
 
+    invalidateTurnTools(id?: ConversationId, phase?: "tool" | "generation"): void {
+        this.#turnToolsMemo.invalidate(id, phase);
+    }
+
+    /** Turn-aware upfront eligibility across direct tools, `tool_search`, Codemode, and `turn_limits`. */
+    async inspectTurnTools(
+        id: ConversationId,
+        taskId: TaskId | undefined,
+        phase: "tool" | "generation",
+        candidates: readonly string[],
+        ctx: Context,
+        precomputed?: { allowed?: (name: string) => boolean },
+    ): Promise<{ allowed: (name: string) => boolean; withheld: string[] }> {
+        if (taskId === undefined || this.#app.isEvalConversation(id)) {
+            return { allowed: precomputed?.allowed ?? (await this.allows(id, ctx)), withheld: [] };
+        }
+
+        const entry = this.#turnToolsMemo.forTurn(id, taskId, phase);
+        const base =
+            precomputed?.allowed ?? (await memoSlot(entry, "base", () => this.allows(id, ctx)));
+        const unique = [...new Set(candidates)];
+        const flags = await this.#probeTurnTools(entry, { id, taskId, phase }, unique, base, ctx);
+        const turnOk = buildTurnToolFilter(flags);
+        const shown = (name: string) => base(name) && turnOk(name);
+        const covered = phase === "generation" ? supersededBy(unique, shown) : () => false;
+
+        return {
+            allowed: (name: string) => shown(name) && !covered(name),
+            withheld: unique.filter((name) => base(name) && !turnOk(name)).sort(),
+        };
+    }
+
+    async #probeTurnTools(
+        entry: TurnToolsMemoEntry,
+        { id, taskId, phase }: { id: ConversationId; taskId: TaskId; phase: "tool" | "generation" },
+        unique: readonly string[],
+        base: (name: string) => boolean,
+        ctx: Context,
+    ) {
+        const app = this.#app;
+        const has = (name: string) => unique.includes(name) && base(name);
+        const flag = (ok: boolean, k: TurnToolsFlagKey, fn: () => Promise<boolean>) =>
+            ok ? memoSlot(entry, k, fn, false) : true;
+        const needExt = has("external_history_search") || has("external_history_read");
+        const needSamsk = unique.some((name) => SAMSKARA_TOOLS.has(name) && base(name));
+        const [extHistoryOk, backgroundOk, delegateOk, feedbackOk, samskara] = await Promise.all([
+            flag(needExt, "extHistoryOk", () =>
+                app.externalHistoryBotForTurn(id, taskId, phase).then(Boolean),
+            ),
+            flag(has("background"), "backgroundOk", () =>
+                app.background.canUseInTurn(id, taskId, phase),
+            ),
+            flag(has("bot_delegate"), "delegateOk", () => app.bots.delegations.canActFrom(id)),
+            flag(has("report_feedback"), "feedbackOk", () =>
+                app.authorizeFeedbackTurn(id, taskId, phase),
+            ),
+            needSamsk
+                ? memoSlot(
+                      entry,
+                      "samskara",
+                      () => app.samskaraTurnEligibility(id, taskId, phase, ctx),
+                      NO_SAMSKARA,
+                  )
+                : undefined,
+        ]);
+
+        return { extHistoryOk, backgroundOk, delegateOk, feedbackOk, samskara };
+    }
+
     async allows(id: ConversationId, ctx: Context): Promise<(name: string) => boolean> {
         return this.#allows(id, ctx, false);
     }
@@ -6386,6 +6686,36 @@ export class ToolPolicies {
         ctx: Context,
         legacy: boolean,
     ): Promise<(name: string) => boolean> {
+        const allows = await this.#grantedTools(id, ctx, legacy);
+
+        // After every grant, turn and work grants included: none of them brings session dispatch.
+        return this.#sessionDispatchAdmin(id)
+            ? allows
+            : (name) => !SESSION_DISPATCH_TOOLS.includes(name) && allows(name);
+    }
+
+    /**
+     * Who keeps `session_start`/`session_send`: the main bot and the owner's sessions without a bot. No stored grant
+     * (Session tools, a template, an agent file or a permanent Grant to bot) brings them to another bot.
+     */
+    #sessionDispatchAdmin(id: ConversationId): boolean {
+        // A trial keeps its pinned lease and never reads live bot policy; no trial offers session tools.
+        if (this.#app.isEvalConversation(id)) {
+            return true;
+        }
+
+        const origin = this.#app.bots.toolOrigin(id);
+
+        return origin?.bot === undefined
+            ? origin === undefined && this.#app.bots.of(id) === undefined
+            : origin.bot.main === true;
+    }
+
+    async #grantedTools(
+        id: ConversationId,
+        ctx: Context,
+        legacy: boolean,
+    ): Promise<(name: string) => boolean> {
         if (this.#app.isEvalConversation(id)) {
             return this.#trialAllows(id, await this.#app.harness.snapshot(AgentDoc, id, ctx));
         }
@@ -6397,20 +6727,24 @@ export class ToolPolicies {
         }
 
         const inGroup = this.#inGroup(id);
-        const [policies, turnGrant] = await Promise.all([
+        const [policies, turnGrant, workGrant] = await Promise.all([
             this.#app.harness.snapshot(BotPoliciesDoc, ctx),
             this.#activeTurnGrant(id, ctx),
+            this.#activeWorkGrant(id, ctx),
         ]);
         const allows = await this.#normalTools(id, ctx, policies, legacy);
         // Like chat_search: a frozen chat gets Session history while its bot has it now.
         const history = !legacy && this.#historyGrants(id, policies).history;
+        const excluded = this.#grantCeiling(id, policies);
 
         const context = {
             placed: (name: string) => this.#hostPilotAllows(id, name),
             granted: (name: string) =>
                 allows(name) ||
                 (history && name === SESSION_READ) ||
-                this.#turnGrantAllows(turnGrant, name),
+                (!excluded(name) &&
+                    (this.#turnGrantAllows(turnGrant, name) ||
+                        this.#turnGrantAllows(workGrant, name))),
         };
 
         return (name) =>
@@ -6451,14 +6785,7 @@ export class ToolPolicies {
         const named = policies?.namedChildren?.[String(id)];
 
         if (named !== undefined) {
-            const state = await this.#app.harness.snapshot(AgentDoc, id, ctx);
-            const ceilings = await this.#namedCeilings(id, named.bot, policies!, ctx);
-
-            return (name) =>
-                state?.cwd === named.cwd &&
-                !systemTools.has(name) &&
-                !name.startsWith("mcp__") &&
-                [named.tools, state.tools, ...ceilings].every((filter) => permits(filter, name));
+            return this.#namedWorkerTools(id, ctx, named, policies!);
         }
 
         const fork = this.#app.sessionMeta(id)?.forkedFrom?.ownerBot !== undefined;
@@ -6659,6 +6986,7 @@ export class ToolPolicies {
         child: ConversationId,
         named?: NamedToolSelection,
         omit: readonly string[] = [],
+        worker?: boolean,
     ): Promise<void> {
         const sourceState = await tx.doc(AgentDoc, source);
 
@@ -6689,7 +7017,13 @@ export class ToolPolicies {
 
         this.#deriveSkills(policies, source, child);
         state.tools = intersectTools([state.tools, sourceState.tools, live]);
-        selectTools(state, [CAPABILITY_REQUEST_TOOL], false);
+
+        // A bot's subagent may keep it (never widened: only what its caller and its spawn's list allow); a fork, a
+        // linked session or Pi's own subagent never does.
+        if (!botWorker(worker, origin)) {
+            selectTools(state, [CAPABILITY_REQUEST_TOOL], false);
+        }
+
         state.extensions = withoutBotExtensions(state.extensions, omit);
         projectImageExtension(state);
 
@@ -6794,45 +7128,76 @@ export class ToolPolicies {
         const state = await tx.doc(AgentDoc, child);
         const sourceState = await tx.doc(AgentDoc, source);
         const target = await tx.doc(AgentDoc, anchor);
-        const { filter } = resolveToolProjection(row.bot, policy, true);
-        const callerCeiling = this.#callerFilters(source, sourceState.tools, policies);
         const targetSkills = policySkills({ ...policy, file: named.toolSelection });
+        const live = { source, bot: row.bot, policy };
 
         state.cwd = cwd;
-        state.tools = intersectTools([filter, named.requestedTools, ...callerCeiling]);
-        selectTools(state, [CAPABILITY_REQUEST_TOOL], false);
         state.extensions = withoutBotExtensions(
             crossSide ? sourceState.extensions : target.extensions,
             omit,
         );
-        projectImageExtension(state);
-        delete state.modelTools;
-        projectChatSearch(this.#app, state);
 
-        if (crossSide && named.includeAgentsMd !== false) {
-            const botAgentsMd = readNamedBotAgentsMd(this.#app, source, row.bot, row.cwd);
-
-            if (botAgentsMd !== undefined) {
-                const safeContent = botAgentsMd.content.replace(
-                    /<\/bot_agents_md>/gi,
-                    "</bot_agents_md\\>",
-                );
-                const workspaceNotes = `\n\nWorkspace instructions from ${row.bot.name}'s home (${botAgentsMd.label}) — follow these role rules while working in your current directory, not the bot's home folder:\n<bot_agents_md>\n${safeContent}\n</bot_agents_md>`;
-
-                state.instructions = `${state.instructions ?? ""}${workspaceNotes}`;
-            }
-        }
+        const tools = await this.#declareWorker(state, live, named, crossSide, {
+            policies,
+            parent: sourceState.tools,
+        });
 
         policies.namedChildren ??= {};
         policies.namedChildren[String(child)] = {
             bot: row.bot.id,
             cwd,
             ...(crossSide ? { callerLocal: true as const } : {}),
-            tools: state.tools,
+            tools,
+            composition: WORKER_COMPOSITION,
+            ...namedWorker(
+                this.#app,
+                source,
+                row.bot,
+                named.includeAgentsMd,
+                (await tx.doc(LiveDoc, source)).run?.inputs ?? [],
+                named.memory,
+            ),
             ...(crossSide
                 ? intersectedNamedSkills(skillList(this.#app, source, policies), targetSkills)
                 : frozenSkills(targetSkills)),
         };
+    }
+
+    /**
+     * A new named worker's declared tools (`worker-policy.ts`): the target's list as asked for, capped by the caller's
+     * unless it may delegate to the target in the target's own environment, and its MCP tools. Returns its local list.
+     */
+    async #declareWorker(
+        state: AgentState,
+        live: NamedLive,
+        named: NamedToolSelection,
+        crossSide: boolean,
+        { policies, parent }: { policies: Policies; parent: AgentState["tools"] },
+    ) {
+        const delegated = !crossSide && this.#mayDelegateTo(live.source, live.bot, policies);
+        const { filter } = resolveToolProjection(live.bot, live.policy, true);
+        const caller = delegated ? [] : this.#callerFilters(live.source, parent, policies);
+        const callerMcp = await this.#callerMcp(live.source, context, policies);
+        const targetMcp = mcpOf(live.policy);
+        const mcp = await workerMcp(this.#app, callerMcp, targetMcp, delegated, context);
+
+        state.tools = intersectTools([filter, named.requestedTools, ...caller]);
+        selectTools(state, [CAPABILITY_REQUEST_TOOL], true);
+        projectImageExtension(state);
+        delete state.modelTools;
+        projectChatSearch(this.#app, state);
+
+        const local = state.tools;
+
+        projectMcpSelection(
+            state,
+            workerMcpSelection(this.#app, mcp, [
+                this.#callerMcpEntries(live.source, policies),
+                targetMcp,
+            ]),
+        );
+
+        return local;
     }
 
     /** What the caller itself may use now, on Host and Computer alike: a named child never gets more. */
@@ -6858,12 +7223,7 @@ export class ToolPolicies {
     }
 
     /** A running named child's caller and target as they stand now, read again at each call and after a restart. */
-    async #namedCeilings(
-        child: ConversationId,
-        botId: string,
-        policies: Policies,
-        ctx: Context,
-    ): Promise<AgentState["tools"][]> {
+    #namedLive(child: ConversationId, botId: string, policies: Policies): NamedLive | undefined {
         const app = this.#app;
         const linked = app.sessionMeta(child)?.linkedFrom?.id as ConversationId | undefined;
         const source = app.parentOf(child) ?? linked;
@@ -6871,16 +7231,151 @@ export class ToolPolicies {
             Object.entries(app.sessionCatalogue()).find(([, meta]) => meta.bot?.id === botId) ?? [];
 
         if (source === undefined || row?.bot === undefined || row.archived) {
-            return [[]];
+            return undefined;
         }
 
-        const parent = (await app.harness.snapshot(AgentDoc, source, ctx))?.tools;
-        const target = this.#liveBotGrants(Number(key) as ConversationId, row.bot, policies);
+        return {
+            source,
+            bot: row.bot,
+            policy: this.#liveBotGrants(Number(key) as ConversationId, row.bot, policies),
+        };
+    }
 
-        return [
-            ...this.#callerFilters(source, parent, policies),
-            resolveToolProjection(row.bot, target, true).filter,
-        ];
+    /**
+     * The caller may hand work to `target` now, as `bot_delegate` would let it: delegation on, its live `delegates`
+     * (a fork's capped by its marker) name the target, and the target is neither paused for delegations nor gone.
+     */
+    #mayDelegateTo(source: ConversationId, target: BotProfile, policies: Policies): boolean {
+        const origin = this.#app.bots.toolOrigin(source);
+        const bot = origin?.bot;
+
+        if (bot === undefined || target.fileGone === true || target.paused?.delegations) {
+            return false;
+        }
+
+        const saved = policies.bots[bot.id];
+        const meta = this.#app.sessionMeta(source);
+        const list = forkDelegates(
+            this.#app.bots.delegatesOf(bot, storedDelegates(bot, saved)),
+            meta,
+        );
+
+        return (
+            this.#delegationEnabled(bot, this.#currentPolicy(origin!, policies), saved, meta) &&
+            delegateCovers(list, target)
+        );
+    }
+
+    /**
+     * The caller's MCP tools as its own persistent policy lets it use them now (a chat that keeps its creation list
+     * capped by its bot's live grants), never its chat's temporary or work grants.
+     */
+    async #callerMcp(
+        source: ConversationId,
+        ctx: Context,
+        policies: Policies,
+    ): Promise<(name: string) => boolean> {
+        const allows = await this.#normalTools(source, ctx, policies, false);
+
+        return (name) => mcpToolName(name) && allows(name);
+    }
+
+    /** The caller's MCP grant entries: only which servers' extensions a worker's declaration loads. */
+    #callerMcpEntries(source: ConversationId, policies: Policies): string[] | undefined {
+        const origin = this.#app.bots.toolOrigin(source);
+
+        return origin?.bot === undefined ? undefined : mcpOf(this.#currentPolicy(origin, policies));
+    }
+
+    /** A named worker's effective tools (`worker-policy.ts`), read live at every ask. */
+    async #namedWorkerTools(
+        child: ConversationId,
+        ctx: Context,
+        named: NamedChild,
+        policies: Policies,
+    ): Promise<(name: string) => boolean> {
+        const state = await this.#app.harness.snapshot(AgentDoc, child, ctx);
+        const live = this.#namedLive(child, named.bot, policies);
+
+        if (live === undefined || state?.cwd !== named.cwd) {
+            return () => false;
+        }
+
+        const parent = (await this.#app.harness.snapshot(AgentDoc, live.source, ctx))?.tools;
+        const composed = named.composition !== undefined;
+        const delegated =
+            composed &&
+            named.callerLocal !== true &&
+            this.#mayDelegateTo(live.source, live.bot, policies);
+        const targetMcp = mcpOf(live.policy);
+        const mcp = composed
+            ? await workerMcp(
+                  this.#app,
+                  await this.#callerMcp(live.source, ctx, policies),
+                  targetMcp,
+                  delegated,
+                  ctx,
+              )
+            : NO_WORKER_MCP;
+
+        return workerAllows({
+            stored: named.tools,
+            state: state.tools,
+            target: resolveToolProjection(live.bot, live.policy, true).filter,
+            caller: this.#callerFilters(live.source, parent, policies),
+            composed,
+            delegated,
+            mcp,
+            excluded: this.#workerExclusions(named, live),
+            system: (name) => systemTools.has(name),
+        });
+    }
+
+    /** A worker's explicit exclusions; older workers have none beyond their frozen list. */
+    #workerExclusions(named: NamedChild, live: NamedLive): (name: string) => boolean {
+        return named.composition === undefined
+            ? () => false
+            : profileExclusions(
+                  this.#app,
+                  localSelection(live.policy)?.excludeTools,
+                  mcpOf(live.policy),
+              );
+    }
+
+    /**
+     * The one ceiling over a chat's temporary and work grants, asked before a card is offered and at every use: the
+     * placement's, the explicit exclusions of the profile it runs as (template ones included) and, for any worker,
+     * every system tool. A tool outside it is forbidden; anything else missing may be asked for.
+     */
+    #grantCeiling(id: ConversationId, policies: Policies | undefined): (name: string) => boolean {
+        const placed = (name: string) => !this.#hostPilotAllows(id, name);
+        const named = policies?.namedChildren?.[String(id)];
+
+        if (named !== undefined) {
+            const live = this.#namedLive(id, named.bot, policies!);
+            const excluded = live === undefined ? () => true : this.#workerExclusions(named, live);
+
+            return (name) => placed(name) || systemTools.has(name) || excluded(name);
+        }
+
+        const origin = this.#app.bots.toolOrigin(id);
+        const bot = origin?.bot;
+        const worker = this.#app.parentOf(id) !== undefined;
+        const base = (name: string) => placed(name) || (worker && systemTools.has(name));
+
+        if (bot === undefined) {
+            return base;
+        }
+
+        const fresh = origin!.fresh?.anchor as ConversationId | undefined;
+        const layers = [
+            this.#currentPolicy(origin!, policies),
+            ...(fresh === undefined ? [] : [this.#liveBotGrants(fresh, bot, policies)]),
+        ].map((policy) =>
+            profileExclusions(this.#app, localSelection(policy)?.excludeTools, mcpOf(policy)),
+        );
+
+        return (name) => base(name) || layers.some((excluded) => excluded(name));
     }
 
     async #namedChildCwd(
@@ -7052,29 +7547,79 @@ export class ToolPolicies {
         }
     }
 
+    async #guardTeamCall(args: unknown, api: ToolExecutionApi): Promise<void> {
+        const { action } = (args as { action?: unknown } | undefined) ?? {};
+
+        if (action === "list" || action === "status" || action === "read") {
+            return;
+        }
+
+        if (this.#movedHostOrigin(api.conversationId)) {
+            if (!(await this.#app.canDevelopOnHost(api.conversationId, api.taskId))) {
+                throw new Error(this.#hostAccessDenial(api.conversationId));
+            }
+
+            return;
+        }
+
+        if (
+            action === "start" &&
+            this.#app.onHost(api.conversationId) &&
+            this.#app.bots.of(api.conversationId) !== undefined &&
+            !(await this.#app.isPrivateWorkTurn(api.conversationId, api.taskId))
+        ) {
+            throw new Error("Host bot linked sessions require a private owner turn.");
+        }
+    }
+
+    async #guardHostToolCall(
+        name: string,
+        args: unknown,
+        api: ToolExecutionApi,
+        ctx: Context,
+    ): Promise<void> {
+        if (this.#computerBotOnHost(api.conversationId)) {
+            throw new Error("This Computer bot cannot run tools on Host.");
+        }
+
+        if (name === "subagent") {
+            return this.#guardSubagentCall(args, api, ctx);
+        }
+
+        if (name === "team") {
+            return this.#guardTeamCall(args, api);
+        }
+
+        if (this.#movedHostOrigin(api.conversationId)) {
+            const { path } = (args as { path?: unknown } | undefined) ?? {};
+
+            if (name !== "artifact" || (typeof path === "string" && path.trim() !== "")) {
+                const { conversationId, taskId } = api;
+
+                if (!(await this.#app.canDevelopOnHost(conversationId, taskId))) {
+                    throw new Error(this.#hostAccessDenial(conversationId));
+                }
+            }
+
+            return;
+        }
+
+        if (
+            name === "session_start" &&
+            this.#app.onHost(api.conversationId) &&
+            this.#app.bots.of(api.conversationId) !== undefined &&
+            !(await this.#app.isPrivateWorkTurn(api.conversationId, api.taskId))
+        ) {
+            throw new Error("Host bot session_start requires a private owner turn.");
+        }
+    }
+
     #wrapHostTool(name: string) {
         return wrapTool({ name } as ToolRegistration, (tool) => ({
             ...tool,
             // Recovery can enter execute without beforeTool. Keep the check at the effect as well.
             execute: async (args, api, ctx) => {
-                if (this.#computerBotOnHost(api.conversationId)) {
-                    throw new Error("This Computer bot cannot run tools on Host.");
-                }
-
-                if (name === "subagent") {
-                    await this.#guardSubagentCall(args, api, ctx);
-                } else if (this.#movedHostOrigin(api.conversationId)) {
-                    const { path } = (args as { path?: unknown } | undefined) ?? {};
-
-                    if (name !== "artifact" || (typeof path === "string" && path.trim() !== "")) {
-                        const { conversationId, taskId } = api;
-                        const allowed = await this.#app.canDevelopOnHost(conversationId, taskId);
-
-                        if (!allowed) {
-                            throw new Error(this.#hostAccessDenial(conversationId));
-                        }
-                    }
-                }
+                await this.#guardHostToolCall(name, args, api, ctx);
 
                 return tool.execute(args, api, ctx);
             },
@@ -7127,9 +7672,12 @@ export class ToolPolicies {
             return undefined;
         }
 
-        const turnGrant = await this.#activeTurnGrant(id, ctx);
+        const [turnGrant, workGrant] = await Promise.all([
+            this.#activeTurnGrant(id, ctx),
+            this.#activeWorkGrant(id, ctx),
+        ]);
 
-        if (this.#turnGrantAllows(turnGrant, name)) {
+        if (this.#turnGrantAllows(turnGrant, name) || this.#turnGrantAllows(workGrant, name)) {
             return undefined;
         }
 
@@ -7211,39 +7759,55 @@ export class ToolPolicies {
         }, ctx);
     }
 
+    async #beforeRequest(messages: readonly Message[], api: HookApi, ctx: Context) {
+        const id = api.conversationId;
+
+        try {
+            const live = await api.snapshot(LiveDoc, id, ctx);
+            const liveKey =
+                live?.run?.inputs[0] === undefined ? undefined : String(live.run.inputs[0]);
+
+            await Promise.all([
+                this.clearStaleTurnGrant(id, liveKey),
+                this.clearStaleWorkGrant(id),
+            ]);
+
+            if (this.#app.isEvalConversation(id)) {
+                return undefined;
+            }
+
+            const input = this.#app.sessionMeta(id)?.programInput;
+            const candidates = addedToolNames(messages);
+            const isProgramTurn = input !== undefined && live?.run?.inputs.includes(input);
+
+            // Durable offers its stored tool declarations directly; Codemode asks inspectTurnTools() separately.
+            if (!isProgramTurn && candidates.length === 0 && !this.#inGroup(id)) {
+                return undefined;
+            }
+
+            const { allowed } = await this.inspectTurnTools(
+                id,
+                api.taskId,
+                "generation",
+                candidates,
+                ctx,
+            );
+            const filtered = filterTurnTools(messages, allowed);
+
+            return filtered === undefined ? undefined : { messages: filtered };
+        } finally {
+            this.#turnToolsMemo.invalidate(id, "generation");
+        }
+    }
+
     extension() {
         return defineExtension({
             name: GUARD,
-            wraps: [...hostTools].map((name) => this.#wrapHostTool(name)),
+            wraps: [...hostTools, "team"].map((name) => this.#wrapHostTool(name)),
             hooks: [
                 hook(GenerationTask, {
-                    beforeRequest: async ({ messages }, api, ctx) => {
-                        const live = await api.snapshot(LiveDoc, api.conversationId, ctx);
-                        const liveKey =
-                            live?.run?.inputs[0] === undefined
-                                ? undefined
-                                : String(live.run.inputs[0]);
-
-                        await this.clearStaleTurnGrant(api.conversationId, liveKey);
-
-                        const input = this.#app.sessionMeta(api.conversationId)?.programInput;
-
-                        if (input !== undefined && live?.run?.inputs.includes(input)) {
-                            const allowed = await this.allows(api.conversationId, ctx);
-
-                            return { messages: filterTurnTools(messages, allowed) };
-                        }
-
-                        // Durable offers its stored tool declarations directly; Codemode asks allows() separately.
-                        if (this.#inGroup(api.conversationId)) {
-                            return {
-                                messages: filterTurnTools(
-                                    messages,
-                                    (name) => !name.startsWith("eval_"),
-                                ),
-                            };
-                        }
-                    },
+                    beforeRequest: ({ messages }, api, ctx) =>
+                        this.#beforeRequest(messages, api, ctx),
                 }),
                 hook(ToolTask, {
                     beforeTool: async (call, api, ctx) => {
@@ -7262,6 +7826,8 @@ export class ToolPolicies {
                     afterTool: async (call, result, api, ctx) => {
                         const id = api.conversationId;
 
+                        this.#turnToolsMemo.invalidate(id);
+
                         if (
                             call.name === "read" &&
                             !result.isError &&
@@ -7279,9 +7845,8 @@ export class ToolPolicies {
                         }
 
                         // Durable applies these controls at the end of the round, after the tool hooks have run.
-                        const stored = (await api.snapshot(AgentDoc, api.conversationId, ctx))
-                            ?.tools;
-                        const allow = await this.allows(api.conversationId, ctx);
+                        const stored = (await api.snapshot(AgentDoc, id, ctx))?.tools;
+                        const allow = await this.allows(id, ctx);
 
                         return {
                             ...result,
@@ -7299,18 +7864,226 @@ export class ToolPolicies {
     }
 }
 
+const SAMSKARA_TOOLS = new Set<string>(SAMSKARA_TOOL_NAMES);
+const NO_SAMSKARA = { canRead: false, canWriteProfile: false, canProposeGlobal: false };
+const TURN_TOOLS_MEMO_TTL_MS = 1_500;
+const TURN_TOOLS_MEMO_MAX = 64;
+const GLOBAL_POLICY_DOCS = new Set<string>(
+    [BotPoliciesDoc, SessionsDoc, DelegationsDoc, McpServersDoc, McpCatalogDoc].map(
+        (doc) => doc.definition.kind,
+    ),
+);
+const CHAT_POLICY_DOCS = new Set<string>(
+    [TurnGrantsDoc, WorkGrantsDoc, AgentDoc].map((doc) => doc.definition.kind),
+);
+
+type TurnToolsFlagKey = "extHistoryOk" | "backgroundOk" | "delegateOk" | "feedbackOk";
+type TurnToolsSlots = Record<TurnToolsFlagKey, boolean> & {
+    base: (name: string) => boolean;
+    samskara: typeof NO_SAMSKARA;
+};
+type TurnToolsMemoEntry = { taskId: TaskId; expiresAt: number } & {
+    [K in keyof TurnToolsSlots]?: Promise<TurnToolsSlots[K]>;
+};
+
+class TurnToolsMemoCache {
+    readonly #app: NadiApp;
+    readonly #entries = new Map<string, TurnToolsMemoEntry>();
+    #observed: NadiApp["harness"] | undefined;
+
+    constructor(app: NadiApp) {
+        this.#app = app;
+    }
+
+    forTurn(id: ConversationId, taskId: TaskId, phase: "tool" | "generation") {
+        this.#attach();
+        const key = `${id}:${phase}`;
+        const now = Date.now();
+        const existing = this.#entries.get(key);
+
+        if (existing?.taskId === taskId && now < existing.expiresAt) {
+            return existing;
+        }
+
+        const entry: TurnToolsMemoEntry = { taskId, expiresAt: now + TURN_TOOLS_MEMO_TTL_MS };
+
+        this.#entries.delete(key);
+        this.#entries.set(key, entry);
+
+        if (this.#entries.size > TURN_TOOLS_MEMO_MAX) {
+            this.#entries.delete(this.#entries.keys().next().value!);
+        }
+
+        return entry;
+    }
+
+    invalidate(id?: ConversationId, phase?: "tool" | "generation"): void {
+        if (id === undefined) {
+            this.#entries.clear();
+        } else {
+            for (const p of phase ? [phase] : ["generation", "tool"]) {
+                this.#entries.delete(`${id}:${p}`);
+            }
+        }
+    }
+
+    #attach(): void {
+        const h = this.#app.harness;
+
+        if (!h || h === this.#observed || typeof h.observeCommits !== "function") {
+            return;
+        }
+
+        try {
+            h.observeCommits({
+                advance: (pub) => this.#onCommit(pub),
+                end: () => ((this.#observed = undefined), this.#entries.clear()),
+            });
+            this.#observed = h;
+        } catch {
+            // Closed or mock harness: TTL and explicit invalidations still bound the cache.
+        }
+    }
+
+    #onCommit(pub: CommitPublication): void {
+        for (const ch of pub.changes) {
+            if (this.#entries.size === 0 || ch.type !== "document") {
+                continue;
+            }
+
+            if (GLOBAL_POLICY_DOCS.has(ch.record.kind)) {
+                this.#entries.clear();
+
+                return;
+            }
+
+            if (CHAT_POLICY_DOCS.has(ch.record.kind) && ch.record.scope.kind === "conversation") {
+                this.invalidate(ch.record.scope.conversationId);
+            }
+        }
+    }
+}
+
+function memoSlot<K extends keyof TurnToolsSlots>(
+    entry: TurnToolsMemoEntry,
+    key: K,
+    compute: () => Promise<TurnToolsSlots[K]>,
+    fallback?: TurnToolsSlots[K],
+): Promise<TurnToolsSlots[K]> {
+    const existing = entry[key] as Promise<TurnToolsSlots[K]> | undefined;
+
+    if (existing !== undefined) {
+        return existing;
+    }
+
+    const p: Promise<TurnToolsSlots[K]> = compute().catch((err) => {
+        if (entry[key] === p) {
+            delete entry[key];
+        }
+
+        if (fallback !== undefined) {
+            return fallback;
+        }
+
+        throw err;
+    });
+
+    return ((entry[key] = p as TurnToolsMemoEntry[K]), p);
+}
+
+/**
+ * Older tools a two-verb surface now offers in their place: still granted and callable (replay, in-flight messages,
+ * the grant `team`'s quick mode reads), only not offered to the model in a generation that offers the newer tool.
+ */
+const SUPERSEDED_BY: Readonly<Record<string, string>> = {
+    bot_intercom: "bot_delegate",
+    bots: "bot_delegate",
+    bot_sessions: "bot_delegate",
+    subagent: "team",
+};
+
+function supersededBy(candidates: readonly string[], shown: (name: string) => boolean) {
+    return (name: string) => {
+        const newer = Object.hasOwn(SUPERSEDED_BY, name) ? SUPERSEDED_BY[name]! : undefined;
+
+        return newer !== undefined && candidates.includes(newer) && shown(newer);
+    };
+}
+
+function buildTurnToolFilter(
+    flags: Omit<TurnToolsSlots, "base" | "samskara"> & { samskara?: TurnToolsSlots["samskara"] },
+): (name: string) => boolean {
+    return (name: string) => {
+        if (name === "external_history_search" || name === "external_history_read") {
+            return flags.extHistoryOk;
+        }
+
+        if (name === "background") {
+            return flags.backgroundOk;
+        }
+
+        if (name === "bot_delegate") {
+            return flags.delegateOk;
+        }
+
+        if (name === "report_feedback") {
+            return flags.feedbackOk;
+        }
+
+        if (flags.samskara !== undefined) {
+            if (name === "samsk_add") {
+                return flags.samskara.canWriteProfile || flags.samskara.canProposeGlobal;
+            }
+
+            if (name === "samsk_update") {
+                return flags.samskara.canWriteProfile;
+            }
+
+            if (SAMSKARA_TOOLS.has(name)) {
+                return flags.samskara.canRead;
+            }
+        }
+
+        return true;
+    };
+}
+
+function addedToolNames(messages: readonly Message[]): string[] {
+    const names = new Set<string>();
+
+    for (const message of messages) {
+        if (message.role === "system" && message.toolsAdded?.length) {
+            for (const { name } of message.toolsAdded) {
+                names.add(name);
+            }
+        }
+    }
+
+    return [...names];
+}
+
 function filterTurnTools(
     messages: readonly Message[],
     allowed: (name: string) => boolean,
-): Message[] {
-    return messages.map((message) =>
-        message.role === "system" && message.toolsAdded?.length
-            ? {
-                  ...message,
-                  toolsAdded: message.toolsAdded.filter(({ name }) => allowed(name)),
-              }
-            : message,
-    );
+): Message[] | undefined {
+    let changed = false;
+    const next = messages.map((message) => {
+        if (message.role !== "system" || !message.toolsAdded?.length) {
+            return message;
+        }
+
+        const filtered = message.toolsAdded.filter(({ name }) => allowed(name));
+
+        if (filtered.length === message.toolsAdded.length) {
+            return message;
+        }
+
+        changed = true;
+
+        return { ...message, toolsAdded: filtered };
+    });
+
+    return changed ? next : undefined;
 }
 
 const ROOM_CAPABILITIES = [

@@ -196,8 +196,38 @@ export function agentFilesSignature(folders: readonly string[]): string {
     return [...entries, ...unreadable].join("\n");
 }
 
-/** A cache hit needs a live read-open of every candidate, including files shadowed by name. */
-export function readableAgentFilesSignature(folders: readonly string[]): string | undefined {
+/** Live read-open stat fingerprint for one agent file without sweeping sibling files. */
+export function readableAgentFileStatKey(path: string): string | undefined {
+    try {
+        return withAgentSource(path, (_, stat) => agentFileStatKey(stat));
+    } catch {
+        return undefined;
+    }
+}
+
+/** Directory stat fingerprint for detecting file additions, removals, or renames. */
+export function agentFoldersStatKey(folders: readonly string[]): string | undefined {
+    const keys: string[] = [];
+
+    for (const folder of folders) {
+        try {
+            keys.push(agentFileStatKey(statSync(folder)));
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+                return undefined;
+            }
+
+            keys.push("ENOENT");
+        }
+    }
+
+    return JSON.stringify(keys);
+}
+
+/** Live read-open stat keys for every candidate, including files shadowed by name. */
+export function readableAgentFileStats(
+    folders: readonly string[],
+): Map<string, string> | undefined {
     const { paths, unreadable } = agentFileInventory(folders);
 
     if (unreadable.size > 0) {
@@ -205,7 +235,7 @@ export function readableAgentFilesSignature(folders: readonly string[]): string 
     }
 
     try {
-        return JSON.stringify(
+        return new Map(
             paths.map((path) => [path, withAgentSource(path, (_, stat) => agentFileStatKey(stat))]),
         );
     } catch {

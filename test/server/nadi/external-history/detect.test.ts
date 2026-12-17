@@ -11,6 +11,10 @@ import { putSource } from "../../../../src/server/nadi/external-history/connecto
 
 after(cleanUp);
 
+if (process.platform === "win32") {
+    process.env.LOCALAPPDATA = join(root, "local");
+}
+
 function directory(...parts: string[]) {
     const path = join(...parts);
 
@@ -150,18 +154,40 @@ test("writable Hermes needs a snapshot even with an empty backup folder; profile
 
     const candidates = detect();
 
-    assert.equal(candidates.length, process.platform === "win32" ? 0 : 21);
+    assert.equal(candidates.length, 21);
 
     for (const c of candidates) {
         assert.equal(c.harness, "hermes-sqlite");
         assert.equal(c.status, "needs_snapshot");
         assert.ok("prompt" in c && c.prompt);
-        assert.ok(c.prompt.includes(c.path));
+        assert.ok(c.prompt.includes(JSON.stringify(c.path)));
         assert.match(c.prompt, /docs\/ops\/sqlite-backup.md/);
         assert.match(
             c.prompt,
             /search for where Hermes stores its state.db\/lcm.db and ask me for confirmation before reading or setting up anything/,
         );
+    }
+});
+
+test("Windows distinguishes both Hermes roots", { skip: process.platform !== "win32" }, (t) => {
+    const { base, home, detect } = fixture();
+
+    process.env.LOCALAPPDATA = directory(base, "local");
+    t.after(() => {
+        process.env.LOCALAPPDATA = join(root, "local");
+    });
+
+    for (const dir of [directory(home, ".hermes"), directory(base, "local/hermes")]) {
+        writeFileSync(join(dir, "state.db"), "");
+    }
+
+    const found = detect();
+
+    assert.equal(found.length, 2);
+    assert.notEqual(found[0]!.id, found[1]!.id);
+
+    for (const item of found) {
+        assert.ok("prompt" in item && item.prompt?.includes("snapshotDir"));
     }
 });
 
@@ -172,10 +198,10 @@ test("a symlinked home resolves cleanly while symlinks under home are still reje
     const dataDir = directory(base, "data");
     const target = directory(base, "outside-codex");
 
-    symlinkSync(realHome, linkHome);
+    symlinkSync(realHome, linkHome, "junction");
     const claude = directory(realHome, ".claude/projects");
 
-    symlinkSync(target, join(realHome, ".codex"));
+    symlinkSync(target, join(realHome, ".codex"), "junction");
 
     const found = detectHistory({
         home: linkHome,

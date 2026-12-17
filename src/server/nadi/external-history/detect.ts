@@ -82,29 +82,36 @@ function hermesStatus(
 
         return { status: "ready", mode: "snapshot", snapshotDir, snapshotLabel };
     } catch {
+        const setup =
+            process.platform === "win32"
+                ? "On Windows run scripts/sqlite-wal-backup.py with Python and set snapshotDir to its private destination. "
+                : "";
+
         return {
             status: "needs_snapshot",
-            prompt: `Help me set up a read-only Hermes snapshot (EH0) for ${JSON.stringify(path)} following Nadi's docs/ops/sqlite-backup.md and External History setup. If Hermes is not at that path (for example in Docker or another folder), search for where Hermes stores its state.db/lcm.db and ask me for confirmation before reading or setting up anything.`,
+            prompt: `${setup}Help me set up a read-only Hermes snapshot (EH0) for ${JSON.stringify(path)} following Nadi's docs/ops/sqlite-backup.md and External History setup. If Hermes is not at that path (for example in Docker or another folder), search for where Hermes stores its state.db/lcm.db and ask me for confirmation before reading or setting up anything.`,
         };
     }
 }
 
-function* hermes(home: string, data: string) {
-    const names = profiles(probe(home, data, ".hermes/profiles"));
-    const snapshotDir = probe(home, data, "hermes-db-backups");
+function* hermes(root: string, data: string, snapshotDir: string | undefined, local: boolean) {
+    const names = profiles(probe(root, data, "profiles"));
 
     for (const name of ["", ...names]) {
         for (const file of ["state.db", "lcm.db"]) {
             const relative = name ? `profiles/${name}/${file}` : file;
-            const path = probe(home, data, `.hermes/${relative}`, false);
+            const path = probe(root, data, relative, false);
 
             if (path) {
-                const key = createHash("sha256").update(relative).digest("hex").slice(0, 16);
+                const key = createHash("sha256")
+                    .update(local ? root.toLowerCase() + "\0" + relative : relative)
+                    .digest("hex")
+                    .slice(0, 16);
 
                 yield {
                     id: `hermes-${key}`,
                     harness: "hermes-sqlite",
-                    label: `Hermes · ${relative}`.slice(0, 80),
+                    label: `Hermes${local ? " (LocalAppData)" : ""} · ${relative}`.slice(0, 80),
                     path,
                     ...hermesStatus(path, data, snapshotDir, relative),
                 };
@@ -126,8 +133,17 @@ export function detectHistory({ home, dataDir, config }: Host) {
         }
     }
 
-    if (process.platform !== "win32") {
-        candidates.push(...hermes(resolvedHome, data));
+    const primary = probe(resolvedHome, data, ".hermes");
+    const local = process.platform === "win32" && process.env.LOCALAPPDATA;
+    const additional = local && probe(local, data, "hermes");
+    const backups = probe(resolvedHome, data, "hermes-db-backups");
+
+    if (primary) {
+        candidates.push(...hermes(primary, data, backups, false));
+    }
+
+    if (additional && additional !== primary) {
+        candidates.push(...hermes(additional, data, backups, true));
     }
 
     return candidates.map((candidate) => {

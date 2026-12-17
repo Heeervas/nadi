@@ -1,6 +1,6 @@
 // Lancet Guard when the installed guard cannot load: it blocks only while its settings turn it on.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -19,7 +19,7 @@ process.env.PI_CODING_AGENT_DIR = join(root, "agent");
 delete process.env.PI_POCKET_GUARD;
 mkdirSync(join(root, "home", ".pi"), { recursive: true });
 
-const { LancetGuard } = await import("../../../src/server/access/lancet.ts");
+const { judgeLiveDatabase, LancetGuard } = await import("../../../src/server/access/lancet.ts");
 
 after(() => rmSync(root, { recursive: true, force: true }));
 
@@ -106,4 +106,129 @@ test("live pocket.sqlite calls require approval even with NADI_GUARD=off and Lan
             process.env.NADI_GUARD = prevGuard;
         }
     }
+});
+
+async function withGuardOff<T>(run: () => Promise<T>): Promise<T> {
+    const prevDir = process.env.PI_POCKET_LANCET_DIR;
+    const prevGuard = process.env.NADI_GUARD;
+
+    process.env.PI_POCKET_LANCET_DIR = join(root, "missing-lancet");
+    process.env.NADI_GUARD = "off";
+
+    try {
+        return await run();
+    } finally {
+        process.env.PI_POCKET_LANCET_DIR = prevDir;
+
+        if (prevGuard === undefined) {
+            delete process.env.NADI_GUARD;
+        } else {
+            process.env.NADI_GUARD = prevGuard;
+        }
+    }
+}
+
+test("live-DB guard exempts safe read-only text searches outside dataDir and fails closed without dataDir", async () => {
+    const dataDir = join(root, "live-data-search");
+    const repoDir = join(root, "repo-search");
+
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    mkdirSync(join(root, "home", ".nadi"), { recursive: true });
+
+    await withGuardOff(async () => {
+        const lancet = new LancetGuard(dataDir);
+
+        for (const command of [
+            'git grep -n "pocket.sqlite" src',
+            "rg 'pocket\\.sqlite$' src | head -n 20",
+            "grep -rn pocket.sqlite src | wc -l",
+            `git -C ${repoDir} grep -e pocket.sqlite src`,
+        ]) {
+            assert.equal(await lancet.judge("bash", { command }, repoDir), undefined, command);
+        }
+
+        assert.equal(
+            judgeLiveDatabase("bash", { command: 'git grep "pocket.sqlite" src' }, repoDir)
+                ?.decision.action,
+            "ask",
+        );
+
+        for (const [command, cwd] of [
+            ["rg pocket.sqlite ~/.nadi", repoDir],
+            [`rg pocket.sqlite ${dataDir}`, repoDir],
+            ["rg pocket.sqlite ~", repoDir],
+            ["rg pocket.sqlite", dataDir],
+            ["rg pocket.sqlite", join(root, "home")],
+            ["rg pocket.sqlite src > /tmp/out", repoDir],
+            ["rg pocket.sqlite src && ls", repoDir],
+            ["rg pocket.sqlite src | tee /tmp/out", repoDir],
+            ["rg $(echo pocket.sqlite) src", repoDir],
+            ["rg --pre cat pocket.sqlite src", repoDir],
+        ] as const) {
+            const judged = await lancet.judge("bash", { command }, cwd);
+
+            assert.equal(judged?.decision.action, "ask", command);
+            assert.equal(judged?.decision.source, "live-database", command);
+        }
+    });
+});
+
+test("live-DB guard exempts explicit offline backup paths outside dataDir while fencing live/symlink/glob paths", async () => {
+    const dataDir = join(root, "live-data-backup");
+    const repoDir = join(root, "repo-backup");
+    const offlineDir = join(root, "offline-backups");
+    const symlinkDir = join(root, "sym-to-live");
+    const symlinkDb = join(offlineDir, "link-dir");
+
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(symlinkDb, { recursive: true });
+    writeFileSync(join(dataDir, "pocket.sqlite"), "live");
+    writeFileSync(join(offlineDir, "pocket.sqlite"), "backup");
+    symlinkSync(dataDir, symlinkDir);
+    symlinkSync(join(dataDir, "pocket.sqlite"), join(symlinkDb, "pocket.sqlite"));
+
+    await withGuardOff(async () => {
+        const lancet = new LancetGuard(dataDir);
+
+        for (const command of [
+            `sqlite3 ${join(offlineDir, "pocket.sqlite")} "SELECT * FROM entries WHERE id > 1"`,
+            `sqlite3 ${join(offlineDir, "pocket.sqlite")} "SELECT count(*) FROM entries" | head -n 5`,
+        ]) {
+            assert.equal(await lancet.judge("bash", { command }, repoDir), undefined, command);
+        }
+
+        // write/edit on pocket.sqlite or sidecars are NEVER exempted, even outside dataDir.
+        for (const [tool, target] of [
+            ["write", "pocket.sqlite"],
+            ["write", join(offlineDir, "pocket.sqlite")],
+            ["edit", join(offlineDir, "pocket.sqlite-wal")],
+            ["write", join(dataDir, "pocket.sqlite")],
+            ["write", join(symlinkDir, "pocket.sqlite")],
+            ["write", join(symlinkDb, "pocket.sqlite")],
+            ["write", join(root, "missing-dir", "pocket.sqlite")],
+        ] as const) {
+            const judged = await lancet.judge(tool, { path: target }, repoDir);
+
+            assert.equal(judged?.decision.action, "ask", `${tool} ${target}`);
+            assert.equal(judged?.decision.source, "live-database", `${tool} ${target}`);
+        }
+
+        for (const command of [
+            "cp pocket.sqlite /tmp/bak",
+            `sqlite3 ${join(dataDir, "pocket.sqlite")} "SELECT 1"`,
+            `cp ~/.nadi/pocket.sqlite ${join(offlineDir, "pocket.sqlite")}`,
+            `sqlite3 ${join(symlinkDir, "pocket.sqlite")} "SELECT 1"`,
+            `sqlite3 ${join(symlinkDb, "pocket.sqlite")} "SELECT 1"`,
+            'sqlite3 "$DIR/pocket.sqlite" "SELECT 1"',
+            `sqlite3 ${offlineDir}*/pocket.sqlite "SELECT 1"`,
+            `sqlite3 ${join(root, "missing-dir", "pocket.sqlite")} "SELECT 1"`,
+        ]) {
+            const judged = await lancet.judge("bash", { command }, repoDir);
+
+            assert.equal(judged?.decision.action, "ask", command);
+            assert.equal(judged?.decision.source, "live-database", command);
+        }
+    });
 });

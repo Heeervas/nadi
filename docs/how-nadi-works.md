@@ -122,9 +122,9 @@ What goes to the model leaves your computer for the provider, unless the model i
 
 ```mermaid
 flowchart TB
-    om["Om"] -->|delegation: a request with a result| other["Another bot"]
-    om -->|session_start| session["Session<br/>one conversation in a folder"]
-    om -->|subagent| helper["Subagent<br/>a temporary helper"]
+    om["Om"] -->|bot_delegate: a request with a result| other["Another bot"]
+    om -->|team, session mode| session["Session<br/>one conversation in a folder"]
+    om -->|team, quick mode| helper["Subagent<br/>a temporary helper"]
     group["Group: several bots in one chat"] --- om
     group --- other
     routine["Routine: a schedule"] -->|wakes| other
@@ -135,7 +135,7 @@ flowchart TB
 | Bot         | A lasting profile: name, instructions, tools, memory | A job that repeats         |
 | Session     | One conversation in a folder, with a model           | One concrete task          |
 | Delegation  | One bot asks another and gets the result back        | Splitting work             |
-| Bot message | A note to another bot                                | Telling it something       |
+| Bot message | A note to another bot (`bot_delegate` `send`)        | Telling it something       |
 | Subagent    | A helper born for one task                           | Work in parallel           |
 | Group       | Two to eight bots in one thread                      | Discussing or coordinating |
 | Routine     | A scheduled message to a bot                         | "Every weekday at 8:00"    |

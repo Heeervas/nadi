@@ -3,27 +3,44 @@
 export const nadiApi = 1;
 
 const LABELS = {
-    start: "start session",
-    send: "message session",
-    list: "list sessions",
+    start: "start worker",
+    send: "message worker",
+    ask: "ask worker",
+    reply: "reply to worker",
+    list: "list workers",
+    status: "check worker",
+    stop: "stop worker",
+    read: "read worker",
+    accept: "accept worktree",
 };
 
-const text = (value) => (typeof value === "string" ? value : "");
+const SUMMARIES = {
+    start: { verb: "started", noun: "worker" },
+    send: { verb: "messaged", noun: "worker", by: "to" },
+    ask: { verb: "asked", noun: "worker", by: "to" },
+    reply: { verb: "replied to", noun: "worker", by: "to" },
+    list: { verb: "listed workers" },
+    status: { verb: "checked", noun: "worker", by: "to" },
+    stop: { verb: "stopped", noun: "worker", by: "to" },
+    read: { verb: "read", noun: "worker", by: "to" },
+    accept: { verb: "accepted worktree", noun: "worker", by: "to" },
+};
+
+const text = (value) => (typeof value === "string" ? value.trim() : "");
+
+function subjectOf(args) {
+    const target = text(args.name) || text(args.to) || text(args.title);
+    const body = text(args.message) || text(args.question) || text(args.answer);
+
+    return [target, body].filter((part) => part !== "").join(" · ");
+}
 
 export default function setup(nadi) {
     nadi.toolCall({
         tool: "team",
         icon: "fork",
-        label: (args) => LABELS[args.action] ?? "linked sessions",
-        subject: (args) =>
-            [args.action === "start" ? text(args.title) : "", text(args.message)]
-                .filter((part) => part !== "")
-                .join(" · "),
-        summary: (args) =>
-            args.action === "start"
-                ? { verb: "started", noun: "session" }
-                : args.action === "send"
-                  ? { verb: "messaged", noun: "session", by: "to" }
-                  : { verb: "checked linked sessions" },
+        label: (args) => LABELS[args.action] ?? "team",
+        subject: subjectOf,
+        summary: (args) => SUMMARIES[args.action] ?? { verb: "checked workers" },
     });
 }

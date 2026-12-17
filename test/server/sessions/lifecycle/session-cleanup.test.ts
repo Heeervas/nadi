@@ -1413,3 +1413,32 @@ test("purging a deleted session removes its tool-output copies and revisions, no
         text: "surviving text",
     });
 });
+
+test("startup purge ignores Computer checkouts even with a matching Host folder proof", async (t) => {
+    const data = join(root, "computer-purge");
+    const cwd = join(root, "purge-source");
+
+    initGitRepo(cwd);
+    const first = await openWithModel(data);
+    const me = owner(first);
+    const { id } = await first.commands.createSession(me, { cwd, worktree: true });
+    const tree = first.sessionMeta(id)!.worktree!;
+
+    await first.commands.updateSession(id, me, { archived: true });
+    const [removed] = await first.sessionCleanup.remove(me.id, [Number(id)]);
+
+    assert.equal(removed?.done, true);
+    await first.harness.commit(async (tx) => {
+        const row = (await tx.doc(DeletedDoc)).items[String(id)]!;
+
+        assert.equal(row.folders?.worktree?.state, "verified");
+        row.worktree!.environment = "computer";
+    }, context);
+    await first.sessionCleanup.schedulePurge(me.id, { compact: false });
+    await first.close();
+    const next = await openApp(scriptedModel(), data);
+
+    t.after(() => next.close());
+    assert.ok(next.deletedSession(id)?.purged);
+    assert.ok(existsSync(tree.path));
+});

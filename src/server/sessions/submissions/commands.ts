@@ -145,12 +145,12 @@ import { newestOf, reportingOf } from "../room.ts";
 import { whyUnanswered } from "../runs/subagent-runs.ts";
 import type { RunOutcome } from "../../triggers/schedules.ts";
 import { describeMoment, describeRepeat, knownZone } from "../../runtime/when.ts";
+import { inheritedPlacement } from "../../nadi/bots/coordination/worker-context.ts";
 import {
     createWorktree,
     discardWorktree,
-    inWorktree,
-    removeWorktree,
-    sourceFolders,
+    releaseSessionWorktree,
+    requireAvailableFolder,
     type Worktree,
 } from "../../work/code/worktrees.ts";
 import { windowChars } from "../../runtime/window-fit.ts";
@@ -297,7 +297,37 @@ type PlacedFork = {
 };
 type ForkOptions = { quiet?: boolean; metaPatch?: Pick<SessionMeta, "scratch"> };
 
+/** What an internal caller adds to a new session (`createSession`). */
+type NewSessionOptions = {
+    projectDefaults?: boolean;
+    /** The session tools' call that starts it (`SessionMeta.startedBy`). */
+    startedBy?: string;
+    bot?: BotProfile;
+    instructions?: string;
+    /** extensions this session selects besides the host's (a bot's own tools). */
+    extensions?: Extension[];
+    toolSelection?: import("../../nadi/tools/policy-types.ts").ToolSelection;
+    profileModel?: ProfileModel;
+    delegationSelector?: DelegationSelector;
+    /** A task folder already checked on its side (`resolveTaskFolder`), persisted with the session. */
+    placement?: SessionMeta["placement"];
+    init?: ConversationCreateOptions["init"];
+};
+
 /** An entry id from a request, or a 400. */
+/**
+ * Worktrees are made on the side a folder's path is on (`worktrees.ts`). A chat placed on the other side (a Computer
+ * bind at a path Host has too) gets none, rather than a checkout of the other side's folder.
+ */
+function requireWorktreeSide(app: NadiApp, cwd: string, onHost: boolean): void {
+    if (onHost === app.claims(cwd)) {
+        throw new HttpError(
+            400,
+            `This folder is placed on ${onHost ? "Host" : "the Computer"}, but its path would make the worktree on the other side: start it from a folder in ${onHost ? "a Host repository" : "the Computer's home"}.`,
+        );
+    }
+}
+
 function entryIdOf(value: unknown): number {
     const id = Number(value);
 
@@ -626,20 +656,9 @@ export class Commands {
             toolSelection,
             profileModel,
             delegationSelector,
+            placement,
             init,
-        }: {
-            projectDefaults?: boolean;
-            /** The session tools' call that starts it (`SessionMeta.startedBy`). */
-            startedBy?: string;
-            bot?: BotProfile;
-            instructions?: string;
-            /** extensions this session selects besides the host's (a bot's own tools). */
-            extensions?: Extension[];
-            toolSelection?: import("../../nadi/tools/policy-types.ts").ToolSelection;
-            profileModel?: ProfileModel;
-            delegationSelector?: DelegationSelector;
-            init?: ConversationCreateOptions["init"];
-        } = {},
+        }: NewSessionOptions = {},
     ): Promise<{ id: ConversationId }> {
         const app = this.#app;
 
@@ -652,7 +671,7 @@ export class Commands {
         const given = optionalText(request.title, "title");
         const title = (given === undefined ? undefined : oneLine(given)) || undefined;
         const requested = optionalText(request.cwd, "cwd") ?? app.defaultCwd;
-        const { folder, remote } = this.#sessionFolder(user, requested, request.worktree === true);
+        const { folder, remote } = this.#sessionFolder(user, requested, request, placement);
         const now = Date.now();
 
         return this.#inPlace(
@@ -686,6 +705,7 @@ export class Commands {
                                     createdBy: user.id,
                                     ...(title === undefined ? {} : { title }),
                                     ...(worktree === undefined ? {} : { worktree }),
+                                    ...(placement === undefined ? {} : { placement }),
                                     ...(bot === undefined ? {} : { bot }),
                                     ...(startedBy === undefined ? {} : { startedBy }),
                                     ...profileStartModelSource(profileModel, delegationSelector),
@@ -703,23 +723,34 @@ export class Commands {
         );
     }
 
-    #sessionFolder(user: User, requested: string, worktree: boolean) {
+    #sessionFolder(
+        user: User,
+        requested: string,
+        { worktree }: { worktree?: unknown },
+        placement?: SessionMeta["placement"],
+    ) {
         const app = this.#app;
-        const remote = app.claims(normalFolder(requested));
+        const remote =
+            placement === undefined
+                ? app.claims(normalFolder(requested))
+                : placement.env === "computer";
 
-        // The shared computer keeps the owner's logins; worktrees are only for host repositories.
+        // The shared computer keeps the owner's logins.
         if (remote && user.role !== "owner") {
             throw new HttpError(403, "Only the owner works on the shared computer.");
         }
 
-        if (remote && worktree) {
-            throw new HttpError(
-                400,
-                "Worktrees are for folders on this machine, not the shared computer.",
-            );
+        // A placed Computer folder was checked there, without making it: never look for it on this machine.
+        const folder =
+            placement?.env === "computer"
+                ? normalFolder(requested)
+                : app.workspace.prepareFolder(requested);
+
+        if (worktree === true && placement !== undefined) {
+            requireWorktreeSide(app, folder, placement.env === "host");
         }
 
-        return { folder: app.workspace.prepareFolder(requested), remote };
+        return { folder, remote };
     }
 
     async #saveNewSession(
@@ -760,7 +791,10 @@ export class Commands {
             );
         }
 
-        (await tx.doc(SessionsDoc)).items[String(id)] = meta;
+        const { items } = await tx.doc(SessionsDoc);
+
+        requireAvailableFolder(items, meta.cwd);
+        items[String(id)] = meta;
     }
 
     /**
@@ -830,22 +864,12 @@ export class Commands {
             return create({ cwd, skipped: [] });
         }
 
-        // a worktree is made by this machine's git, of a repository on this machine.
-        if (this.#app.claims(cwd)) {
-            throw new HttpError(
-                400,
-                "Worktrees are for folders on this machine, not the shared computer.",
-            );
-        }
-
-        const made = await createWorktree(cwd, join(this.#app.dataDir, "worktrees"), label);
-
-        this.#app.managedStorage.recordWorktree(basename(made.worktree.path));
+        const made = await createWorktree(this.#app, cwd, label);
 
         try {
             return await create(made);
         } catch (error) {
-            await discardWorktree(made.worktree).catch((cleanup: unknown) =>
+            await discardWorktree(this.#app, made.worktree).catch((cleanup: unknown) =>
                 this.#app.log(`worktree ${made.worktree.path} left behind: ${describe(cleanup)}`),
             );
 
@@ -853,70 +877,18 @@ export class Commands {
         }
     }
 
-    /** Remove a session's worktree folder; its branch stays. One with uncommitted changes stays too, unless `force`. */
-    async removeWorktree(id: ConversationId, user: User, force: unknown): Promise<void> {
+    /** Legacy force requests never bypass release checks. */
+    async removeWorktree(id: ConversationId, user: User, _force?: unknown): Promise<void> {
         const app = this.#app;
 
         app.requireSee(user, id);
         await app.requireDriver(id, user);
-        const worktree = app.sessionMeta(id)?.worktree;
+        const branch = await releaseSessionWorktree(app, id);
 
-        if (worktree === undefined) {
-            throw new HttpError(404, "This session has no worktree");
-        }
-
-        const inside = (cwd: string) => inWorktree(worktree, cwd);
-
-        // Anything at work there would lose its folder: this session's runs, its subagents', or another session's.
-        if (app.busyConversations().some((busy) => inside(app.cwdOf(busy)))) {
-            throw new HttpError(409, "Pi is working in the worktree: stop it first.");
-        }
-
-        // A fork made without a worktree of its own works in this one.
-        const sharing = app
-            .sessions()
-            .find(
-                (session) =>
-                    session.id !== Number(id) &&
-                    inside(app.cwdOf(session.id as unknown as ConversationId)),
-            );
-
-        if (sharing !== undefined) {
-            throw new HttpError(
-                409,
-                `“${sharing.title ?? "New session"}” works in this worktree too. Move it to another folder first.`,
-            );
-        }
-
-        const back = await sourceFolders(worktree);
-        const moves = app
-            .conversationsOf(id)
-            .filter((each) => inside(app.cwdOf(each)))
-            .map((each) => ({ id: each, cwd: back(app.cwdOf(each)) }));
-
-        await removeWorktree(worktree, force === true);
-
-        // The session and its subagents go back to the folders the worktree came from.
-        for (const move of moves) {
-            await (await app.conversation(move.id)).configure({ cwd: move.cwd }, context);
-        }
-
-        const cwd = app.cwdOf(id);
-
-        await app.harness.commit(async (tx) => {
-            const meta = (await tx.doc(SessionsDoc)).items[String(id)];
-
-            if (meta === undefined) {
-                return;
-            }
-
-            delete meta.worktree;
-            meta.cwd = cwd;
-        }, context);
         await app.collab.activity(
             id,
             user,
-            `removed the worktree; the branch ${worktree.branch} stays, and Pi works in ${homePath(cwd)} again`,
+            `released the worktree; the branch ${branch} stays and this session is read-only`,
         );
     }
 
@@ -2744,6 +2716,8 @@ export class Commands {
                 await saveSpeed(tx, id, speed);
             }
 
+            await this.#app.assertNotDeletedInTx(tx, id);
+
             if (change !== undefined) {
                 await configureAgent(tx, id, change);
             }
@@ -2770,6 +2744,7 @@ export class Commands {
                 const meta = (await tx.doc(SessionsDoc)).items[String(id)];
 
                 if (meta !== undefined) {
+                    requireAvailableFolder((await tx.doc(SessionsDoc)).items, change.cwd);
                     meta.cwd = change.cwd;
                 }
             }
@@ -3562,6 +3537,7 @@ export class Commands {
         const app = this.#app;
 
         app.requireSee(user, id, action === "resend" ? app.openVisibility(id) : undefined);
+        app.requireWritable(id);
         app.requireSteer(user);
 
         if (user.sessions !== undefined) {
@@ -3601,6 +3577,11 @@ export class Commands {
         const source = await app.agentState(id);
         const sourceTitle = meta.title ?? "New session";
         const title = `${sourceTitle} · ${branch.label}`.slice(0, MAX_TITLE);
+
+        // Placement is inherited through links and forks.
+        if (branch.worktree) {
+            requireWorktreeSide(app, source?.cwd ?? meta.cwd, app.onHost(id));
+        }
 
         return this.#inPlace(source?.cwd ?? meta.cwd, branch.worktree, title, (place) =>
             this.#forkInPlace(id, user, { ...branch, title, sourceTitle, place }),
@@ -3671,6 +3652,9 @@ export class Commands {
 
         return async (tx, forked) => {
             const { items } = await tx.doc(SessionsDoc);
+
+            app.requireWritable(id, items);
+            requireAvailableFolder(items, place.cwd);
             const ownerBot = this.#ownerBotFork(id, user, items);
 
             if (ownerBot === undefined) {
@@ -3693,6 +3677,7 @@ export class Commands {
                 },
                 ...(items[String(id)]?.samskaraOff === true ? { samskaraOff: true } : {}),
                 ...(place.worktree === undefined ? {} : { worktree: place.worktree }),
+                ...inheritedPlacement(items, app, id, place.cwd),
                 ...metaPatch,
             };
 

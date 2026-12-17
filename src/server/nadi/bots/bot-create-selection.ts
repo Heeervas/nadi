@@ -15,6 +15,7 @@
  *   unknown MCP entries, and unverified skills loudly with zero silent fallback.
  * - `classify` in preview mode is strictly optional: degrades cleanly when unconfigured, refused, or incomplete.
  */
+import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import type { NadiApp } from "../../app.ts";
 import type { BotCreateApprovalMode, User } from "../../runtime/config.ts";
 import { HttpError } from "../../runtime/errors.ts";
@@ -32,7 +33,12 @@ import {
 } from "./recommend.ts";
 import { withSkillListing, type BotProfile } from "./bots.ts";
 import { SYSTEM, type BotSystemCapabilities, type ToolSelection } from "../tools/policy-types.ts";
-import { readTemplates, type TemplateRecipe } from "../tools/tool-templates.ts";
+import {
+    parseTemplatesSource,
+    STARTER_TEMPLATES_YAML,
+    readTemplates,
+    type TemplateRecipe,
+} from "../tools/tool-templates.ts";
 
 export const BASIC_PACK_GROUPS = [
     "core-coding",
@@ -213,6 +219,20 @@ export async function discoverSkills(
     }
 }
 
+function applyToolDefaults(
+    tools: Set<string>,
+    eligible: ReadonlySet<string>,
+    exclusions: readonly string[],
+) {
+    if (eligible.has(CODEMODE_TOOL_NAME)) {
+        tools.add(CODEMODE_TOOL_NAME);
+    }
+
+    for (const excluded of exclusions) {
+        tools.delete(excluded);
+    }
+}
+
 function expandRecipe(
     recipe: TemplateRecipe,
     strict: boolean,
@@ -262,10 +282,6 @@ function expandRecipe(
         tools.add(name);
     }
 
-    for (const excluded of recipe.excludeTools) {
-        tools.delete(excluded);
-    }
-
     return {
         tools,
         allTools: recipe.allTools === true,
@@ -306,15 +322,7 @@ export function resolveMcpGrants(
         }
     }
 
-    const labelCounts = new Map<string, number>();
-
-    for (const group of subgroups) {
-        const lower = group.label.toLowerCase();
-
-        labelCounts.set(lower, (labelCounts.get(lower) ?? 0) + 1);
-    }
-
-    const findSubgroup = (ref: string): McpSubgroup | undefined => {
+    const findSubgroup = (ref: string, suffix: string): McpSubgroup | undefined => {
         const lower = ref.toLowerCase();
         const byId = subgroups.find((group) => group.id.toLowerCase() === lower);
 
@@ -322,11 +330,15 @@ export function resolveMcpGrants(
             return byId;
         }
 
-        if ((labelCounts.get(lower) ?? 0) === 1) {
-            return subgroups.find((group) => group.label.toLowerCase() === lower);
+        const matches = subgroups.filter((group) => group.label.toLowerCase() === lower);
+
+        if (matches.length > 1 && strict) {
+            const choices = matches.map((group) => group.id + suffix).join(", ");
+
+            throw new HttpError(400, `Ambiguous MCP subgroup "${ref}". Use one of: ${choices}.`);
         }
 
-        return undefined;
+        return matches.length === 1 ? matches[0] : undefined;
     };
 
     const granted = new Set<string>();
@@ -354,7 +366,7 @@ export function resolveMcpGrants(
             const subgroupMode = suffixMatch
                 ? (suffixMatch[2]!.toLowerCase() as "read" | "full")
                 : "full";
-            const matchedGroup = findSubgroup(subgroupRef);
+            const matchedGroup = findSubgroup(subgroupRef, raw.slice(subgroupRef.length));
 
             if (matchedGroup !== undefined) {
                 const keys =
@@ -421,6 +433,29 @@ export function resolveMcpGrants(
     const write = all.filter((key) => toolByKey.get(key)?.access !== "read");
 
     return { read, write, all };
+}
+
+function creationTemplates(home: string, requested?: string) {
+    const templatesFile = readTemplates(home);
+
+    if (requested?.trim() === "assistant" && !templatesFile.templates.has("assistant")) {
+        const assistant = parseTemplatesSource(STARTER_TEMPLATES_YAML).get("assistant");
+
+        if (assistant && !isPrivilegedRecipe(assistant)) {
+            templatesFile.templates.set("assistant", assistant);
+        }
+    }
+
+    const availableTemplates = [...templatesFile.templates.entries()]
+        .sort(([a], [b]) => a.localeCompare(b, "en"))
+        .map(([id, recipe]) => ({
+            id,
+            label: recipe.label ?? id,
+            description: recipe.description,
+            privileged: isPrivilegedRecipe(recipe),
+        }));
+
+    return { templatesFile, availableTemplates };
 }
 
 /**
@@ -525,17 +560,10 @@ export async function resolveBotCreateSelection(
         ]),
     );
 
-    const templatesFile = readTemplates(app.home);
+    const { templatesFile, availableTemplates } = creationTemplates(app.home, input.toolTemplate);
     const mcpSubgroups = await discoverMcpSubgroups(app);
-    const availableTemplates = [...templatesFile.templates.entries()]
-        .sort(([a], [b]) => a.localeCompare(b, "en"))
-        .map(([id, recipe]) => ({
-            id,
-            label: recipe.label ?? id,
-            description: recipe.description,
-            privileged: isPrivilegedRecipe(recipe),
-        }));
 
+    let excludedTools: readonly string[] = [];
     let templateTag: string;
     let effectiveSet: Set<string>;
     let baseSystem: Partial<BotSystemCapabilities>;
@@ -571,9 +599,12 @@ export async function resolveBotCreateSelection(
             );
         }
 
-        // One unavailable entry must not make the whole template unusable; the summary lists what was skipped.
+        excludedTools = recipe.excludeTools;
+        const usable = (name: string) =>
+            installed.has(name) && (name !== "image" || templateTools.has(name));
+
         templateSkipped = [
-            ...(recipe.tools ?? []).filter((name) => !installed.has(name)),
+            ...(recipe.tools ?? []).filter((name) => !usable(name)),
             ...recipe.mcp.filter(
                 (spec) =>
                     !isMcpDeny(spec) &&
@@ -581,7 +612,7 @@ export async function resolveBotCreateSelection(
             ),
         ];
         const expanded = expandRecipe(
-            { ...recipe, tools: recipe.tools?.filter((name) => installed.has(name)) ?? null },
+            { ...recipe, tools: recipe.tools?.filter(usable) ?? null },
             true,
             templateTools,
             defaultEligibleTools,
@@ -623,6 +654,7 @@ export async function resolveBotCreateSelection(
                 groupMembers,
             );
 
+            excludedTools = assistant.excludeTools;
             templateTag = "assistant";
             effectiveSet = expanded.tools;
             baseSystem = expanded.system;
@@ -646,6 +678,8 @@ export async function resolveBotCreateSelection(
             baseSystem = { ...BASIC_PACK_SYSTEM };
         }
     }
+
+    applyToolDefaults(effectiveSet, eligibleTools, excludedTools);
 
     // Desktop capability applies only to Computer bots (`resolveToolProjection` suppresses it on Host).
     if (kind === "host") {
@@ -722,7 +756,7 @@ export async function resolveBotCreateSelection(
         if (unknown.length > 0) {
             throw new HttpError(
                 400,
-                `Unknown skills: ${unknown.join(", ")}. Available skills: ${availableSkills.map((item) => item.name).join(", ") || "(none)"}.`,
+                `Unknown skills: ${unknown.join(", ")}. Only globally provisionable skills are available. For profile-local skill folders use request_capability with kind "skill-source". Available skills: ${availableSkills.map((item) => item.name).join(", ") || "(none)"}.`,
             );
         }
     }
@@ -1003,7 +1037,9 @@ export function formatSelectionSummary(resolved: ResolvedBotCreateSelection): st
     return [
         `Template base: ${resolved.templateTag}`,
         ...(resolved.templateSkipped.length > 0
-            ? [`Skipped from the template (unavailable): ${resolved.templateSkipped.join(", ")}`]
+            ? [
+                  `Skipped from the template (unavailable or ineligible): ${resolved.templateSkipped.join(", ")}`,
+              ]
             : []),
         `Effective tools (${resolved.effectiveTools.length}): ${toolsText}`,
         `MCP tools: ${mcpParts.length > 0 ? mcpParts.join(" | ") : "(none)"}`,

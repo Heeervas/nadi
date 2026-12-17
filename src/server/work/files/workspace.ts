@@ -23,7 +23,14 @@ import {
     switchBranch,
     validBranchName,
 } from "../../sessions/lifecycle/branches.ts";
-import { type Changes, changesIn, diffOf, editFacts, revertFile } from "../code/changes.ts";
+import {
+    type Changes,
+    changesIn,
+    diffOf,
+    editFacts,
+    revertFile,
+    withEdits,
+} from "../code/changes.ts";
 import type { User } from "../../runtime/config.ts";
 import { describe, HttpError } from "../../runtime/errors.ts";
 import { gitIn, type GitPlace, HOST_GIT } from "../code/git.ts";
@@ -80,12 +87,7 @@ export class Workspace {
     readonly #files = new FileLists();
     readonly #remoteFiles = new FileLists();
 
-    /**
-     * The looks at what a conversation's folder changed that are under way, per reach (its folder only, or its
-     * repository). Every tab that shows a session asks (the top bar's count), often together as Pi moves on; those that
-     * ask while a look is under way share it, as each reads the new history for Pi's edits and runs git. One asked after
-     * it ends looks again, so what it says is never older than the question.
-     */
+    /** Share only in-flight git work in the same file namespace, folder and visibility scope. */
     readonly #changesUnderWay = new Map<string, Promise<Changes>>();
 
     /**
@@ -438,7 +440,7 @@ export class Workspace {
         // A fork shows the messages it inherited, with the files attached to them in the sessions it came from. Their
         // later uploads are in the same folders, but an upload's name has random bits in it and shows only in its
         // message, so nobody who cannot read that message can name the file.
-        const uploads = this.#lineage(id).map((each) => uploadFolder(this.#app.dataDir, each));
+        const uploads = this.uploadLineage(id).map((each) => uploadFolder(this.#app.dataDir, each));
         const roots = [cwd, ...uploads]
             .map(real)
             .filter((root): root is string => root !== undefined);
@@ -491,7 +493,7 @@ export class Workspace {
     }
 
     /** This session and the sessions it was forked from, nearest first (walking through DeletedDoc tombstones). */
-    #lineage(id: ConversationId): ConversationId[] {
+    uploadLineage(id: ConversationId): ConversationId[] {
         const lineage = [id];
 
         for (let link = this.#app.forkedFrom(id); link !== undefined && lineage.length < 64;) {
@@ -729,27 +731,37 @@ export class Workspace {
 
         // Someone invited to this session only sees the files in its folder, here as in `conversationFile`.
         const onlyHere = user.sessions !== undefined;
-        const key = `${id}:${onlyHere}`;
+        const cwd = this.#app.cwdOf(id);
+        const env = this.#app.onHost(id) ? undefined : this.#app.envFor(id);
+        const key = this.#scanKey(id, env, onlyHere);
+        const place = env ? gitIn(env, context) : HOST_GIT;
+        const [scan, entries] = await Promise.all([
+            this.#scan(key, cwd, onlyHere, place),
+            this.#editEntries(id),
+        ]);
+
+        if (env && this.#app.cwdOf(id) === cwd) {
+            this.#heardHead(id, scan);
+        }
+
+        return withEdits(scan, entries, cwd, place.canonical);
+    }
+
+    #scanKey(id: ConversationId, env: ExecutionEnv | undefined, onlyHere: boolean): string {
+        // A program's read-only wrapper retains the underlying filesystem id but denies git.
+        const restricted = this.#app.sessionMeta(id)?.program || this.#app.hasConversationEnv(id);
+
+        return JSON.stringify([env?.id, this.#app.cwdOf(id), onlyHere, restricted ? id : null]);
+    }
+
+    #scan(key: string, cwd: string, onlyHere: boolean, place: GitPlace): Promise<Changes> {
         const underWay = this.#changesUnderWay.get(key);
 
-        if (underWay !== undefined) {
+        if (underWay) {
             return underWay;
         }
 
-        const pending = (async () =>
-            changesIn(
-                this.#app.cwdOf(id),
-                await this.#editEntries(id),
-                onlyHere,
-                this.#place(id),
-            ).then((changes) => {
-                // On the computer, what Changes found checked out is the view's branch too.
-                if (!this.#app.onHost(id)) {
-                    this.#heardHead(id, changes);
-                }
-
-                return changes;
-            }))().finally(() => {
+        const pending = changesIn(cwd, [], onlyHere, place).finally(() => {
             if (this.#changesUnderWay.get(key) === pending) {
                 this.#changesUnderWay.delete(key);
             }
@@ -791,8 +803,10 @@ export class Workspace {
 
     /** Looks under way began before a file was undone: one asked from now on looks again. */
     #forgetChanges(id: ConversationId): void {
-        this.#changesUnderWay.delete(`${id}:true`);
-        this.#changesUnderWay.delete(`${id}:false`);
+        const env = this.#app.onHost(id) ? undefined : this.#app.envFor(id);
+
+        this.#changesUnderWay.delete(this.#scanKey(id, env, true));
+        this.#changesUnderWay.delete(this.#scanKey(id, env, false));
     }
 
     /** The diff of one changed file in a session's repository. */
@@ -826,6 +840,12 @@ export class Workspace {
         const named = (await app.harness.snapshot(BotPoliciesDoc, ctx))?.namedChildren?.[
             String(id)
         ];
+        const caller = app.parentOf(id);
+
+        // In its caller's folder, a worker stops where its caller does: at its repository's root, not its own folder.
+        if (named?.callerLocal === true && caller !== undefined) {
+            return this.promptWorkspace(caller, ctx);
+        }
 
         return named?.cwd ?? this.#botPromptWorkspace(id);
     }
@@ -942,7 +962,7 @@ export class Workspace {
 
             return onComputer(cwd)
                 ? app.computer.withRunningEnvironment(cwd, ctx, read)
-                : read(app.computerResources(cwd).env);
+                : read(app.computerResources(cwd, undefined, id).env);
         }, context).catch(() => undefined);
 
         app.requireSee(user, id);

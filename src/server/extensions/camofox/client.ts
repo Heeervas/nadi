@@ -2,12 +2,19 @@ import { BrowserError } from "../../browser/backend.ts";
 
 export const MAX_REPLY = 12 * 1024 * 1024;
 
+export type BusyDetail = { holder?: string; holderAgeMs?: number };
+
 export class CamofoxError extends BrowserError {
     readonly status: number;
+    readonly detail?: BusyDetail;
 
-    constructor(message: string, status = 0) {
+    constructor(message: string, status = 0, detail?: BusyDetail) {
         super(message);
         this.status = status;
+
+        if (detail !== undefined) {
+            this.detail = detail;
+        }
     }
 }
 
@@ -47,13 +54,71 @@ async function json(response: Response): Promise<unknown> {
 }
 
 /** A request Camofox refused. Its plugin answers 409 while the page is busy with another action. */
-export function refused(status: number): CamofoxError {
+export function refused(status: number, detail?: BusyDetail): CamofoxError {
     return new CamofoxError(
         status === 409
             ? "The page is busy with the last action. Try again in a moment."
             : `Camofox request failed (HTTP ${status}).`,
         status,
+        detail,
     );
+}
+
+function parseBusyDetail(raw: string): BusyDetail | undefined {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const holder =
+        typeof parsed.holder === "string" && /^[a-z-]+$/.test(parsed.holder)
+            ? parsed.holder
+            : undefined;
+    const holderAgeMs =
+        typeof parsed.holderAgeMs === "number" &&
+        Number.isFinite(parsed.holderAgeMs) &&
+        parsed.holderAgeMs >= 0
+            ? Math.round(parsed.holderAgeMs)
+            : undefined;
+
+    if (holder === undefined && holderAgeMs === undefined) {
+        return undefined;
+    }
+
+    return {
+        ...(holder === undefined ? {} : { holder }),
+        ...(holderAgeMs === undefined ? {} : { holderAgeMs }),
+    };
+}
+
+/** Extract only allowlisted busy-holder fields from a small 409 JSON body, ignoring all free-form text. */
+async function readBusyDetail(response: Response): Promise<BusyDetail | undefined> {
+    if (
+        response.status !== 409 ||
+        !response.body ||
+        Number(response.headers.get("content-length")) > 512
+    ) {
+        await response.body?.cancel();
+
+        return undefined;
+    }
+
+    try {
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+
+        for await (const chunk of response.body) {
+            total += chunk.byteLength;
+
+            if (total > 512) {
+                await response.body.cancel();
+
+                return undefined;
+            }
+
+            chunks.push(chunk);
+        }
+
+        return parseBusyDetail(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+        return undefined;
+    }
 }
 
 export function callError(error: unknown, uncertain?: string): CamofoxError {
@@ -113,9 +178,9 @@ export class CamofoxClient {
             });
 
             if (!response.ok) {
-                await response.body?.cancel();
+                const detail = await readBusyDetail(response);
 
-                throw refused(response.status);
+                throw refused(response.status, detail);
             }
 
             return (await json(response)) as T;

@@ -8,6 +8,8 @@ import { folderColor } from "../../bots/avatar.js";
 import { useBack } from "../../shell/back.js";
 import { serverNow } from "./seen.js";
 import { api, attempt, canSteer, navigate, notify, store } from "../stream/store.js";
+import { CostTag, StopActionButton } from "./session-row-parts.js";
+import { compactFolder } from "./session-tree.js";
 import { BoardSearch, html, Icon, Spinner, useMatches } from "../../shell/ui.js";
 
 /** How often the board asks again while it shows. */
@@ -143,10 +145,6 @@ function zoneName(zone, at) {
             .find((part) => part.type === "timeZoneName")?.value ?? zone
     );
 }
-
-const dollars = (amount) => (amount >= 100 ? `$${amount.toFixed(0)}` : `$${amount.toFixed(2)}`);
-
-const shortPath = (path) => path?.replace(/^\/home\/[^/]+/, "~").replace(/^\/root/, "~");
 
 /** Who set a schedule up, as its sheet says: you, a person, or Pi (for someone); a bot's own, the bot. */
 function setBy(schedule) {
@@ -969,7 +967,7 @@ function Row({
                 <span class="rb-ellipsis">${row.title}</span>
             </button>
             <span class="rb-who-meta">
-                ${cwd && html`<span class="rb-who-path" title=${cwd}>${shortPath(cwd)}</span>`}
+                ${cwd && html`<span class="rb-who-path" title=${cwd}>${compactFolder(cwd, store.state.server?.home)}</span>`}
                 <span class="rb-badges">
                     ${run?.busy && html`<span class="rb-badge ok"><i></i>Busy</span>`}
                     ${
@@ -981,15 +979,14 @@ function Row({
                     ${
                         steer &&
                         run?.busy &&
-                        html`<button
-                            class="rb-stop"
+                        html`<${StopActionButton}
+                            className="rb-stop"
                             title="Stop the run"
-                            aria-label=${`Stop the run in ${row.title}`}
+                            label=${`Stop the run in ${row.title}`}
+                            size=${10}
+                            text="Stop"
                             onClick=${() => onStopRun(row.id)}
-                        >
-                            <${Icon} name="stop" size=${10} />
-                            <span>Stop</span>
-                        </button>`
+                        />`
                     }
                 </span>
             </span>
@@ -1030,14 +1027,13 @@ function Row({
                               </span>
                               ${
                                   stoppable
-                                      ? html`<button
-                                            class="rb-x"
+                                      ? html`<${StopActionButton}
+                                            className="rb-x"
                                             title="Stop"
-                                            aria-label=${`Stop ${task.label}`}
+                                            label=${`Stop ${task.label}`}
+                                            size=${12}
                                             onClick=${() => onStopTask(task)}
-                                        >
-                                            <${Icon} name="stop" size=${12} />
-                                        </button>`
+                                        />`
                                       : html`<span class="rb-x-space"></span>`
                               }
                           </div>`;
@@ -1052,7 +1048,7 @@ function Row({
                           (run.model || run.spent > 0) &&
                           html`<div class="rb-foot">
                               ${run.model && html`<span>${run.model}</span>`}
-                              ${run.spent > 0 && html`<span>${dollars(run.spent)} spent</span>`}
+                              <${CostTag} amount=${run.spent} suffix=" spent" />
                           </div>`
                       }`
                     : html`<div class="rb-idle">Nothing running</div>`

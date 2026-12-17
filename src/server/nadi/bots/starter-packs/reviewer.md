@@ -8,6 +8,7 @@ tools:
         grep,
         ls,
         browser,
+        codemode,
         ask,
         artifact,
         report_feedback,

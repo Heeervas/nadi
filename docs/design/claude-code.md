@@ -15,7 +15,7 @@ Each model request is one `claude -p` run with none of Claude Code's own tools, 
 
 ## What is kept on disk
 
-Claude Code saves a resumable session as a file under `~/.claude/projects/`, in a folder named after the session's own temporary folder. That file holds what the bot was sent. Nadi removes it, with the temporary folder, whenever it drops the session. If the server is killed without stopping, the files of the sessions kept at that moment stay until Claude Code's own cleanup removes them (30 days by default).
+Claude Code saves a resumable session as a file under `~/.claude/projects/`, in a folder named after the session's own temporary folder. Nadi also sets `TMPDIR` inside that temporary folder so temporary image copies written by Claude Code stay there too. That data holds what the bot was sent. Nadi removes both the temporary folder (including its `TMPDIR` copies) and the saved session file whenever it drops the session, and removes a stateless run's temporary folder when it closes. If the server is killed without stopping, the files of the sessions kept at that moment stay until OS/manual cleanup or Claude Code's own cleanup (30 days by default).
 
 ## Reading the log
 

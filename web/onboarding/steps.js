@@ -1032,6 +1032,44 @@ function hostBrowserFooter(camofoxStatus, chromiumDetected, browserPackChecked) 
     };
 }
 
+function DetectedSkills({ detectedSkills }) {
+    const candidates = detectedSkills?.candidates ?? [];
+
+    if (!candidates.some((c) => !c.builtin)) {
+        return null;
+    }
+
+    const addable = candidates.some((c) => !c.builtin && !c.alreadyConfigured);
+
+    return html`<section class="tg-section">
+        <strong>Skill folders on this computer (optional)</strong>
+        ${addable && html`<span class="muted small">Continue to add selected folders for all bots.</span>`}
+        ${candidates.map(
+            (c) => html`<label class="bot-check" key=${c.path}>
+                <input
+                    type="checkbox"
+                    checked=${c.alreadyConfigured || c.checked}
+                    disabled=${c.alreadyConfigured}
+                    onChange=${() => detectedSkills.toggle(c.path, !c.checked)}
+                />
+                <span>${`${c.label} · ${c.path} (${c.skills} ${c.skills === 1 ? "skill" : "skills"})${c.builtin ? " · Built-in" : c.alreadyConfigured ? " · Added" : ""}`}</span>
+            </label>`,
+        )}
+    </section>`;
+}
+
+function SkippedPacksRow({ onShow }) {
+    return html`<div class="sheet-list">
+        <div class="setting-row">
+            <div class="setting-text">
+                <span>Skipped</span>
+                <span>Create bots later with Om.</span>
+            </div>
+            <button type="button" class="button small" onClick=${onShow}>Show packs</button>
+        </div>
+    </div>`;
+}
+
 export function StepOm({
     omLoading,
     omError,
@@ -1048,6 +1086,7 @@ export function StepOm({
     onStartCamofox,
     onEnableCamofox,
     packReceipt,
+    detectedSkills,
 }) {
     if (omLoading && packs === null) {
         return html`<div class="tg-section">
@@ -1091,21 +1130,7 @@ export function StepOm({
             </div>
             ${
                 skippedPacks
-                    ? html`<div class="sheet-list">
-                          <div class="setting-row">
-                              <div class="setting-text">
-                                  <span>Skipped</span>
-                                  <span>Create bots later with Om.</span>
-                              </div>
-                              <button
-                                  type="button"
-                                  class="button small"
-                                  onClick=${() => onSkipPacks(false)}
-                              >
-                                  Show packs
-                              </button>
-                          </div>
-                      </div>`
+                    ? html`<${SkippedPacksRow} onShow=${() => onSkipPacks(false)} />`
                     : html`<div class="sheet-list">
                           ${packList.map((pack) => {
                               const checked = selectedPacks.has(pack.id);
@@ -1237,6 +1262,7 @@ export function StepOm({
                       </p>`
             }
         </section>
+        <${DetectedSkills} detectedSkills=${detectedSkills} />
         <${PackReceiptCard} receipt=${packReceipt} />
     </div>`;
 }

@@ -362,7 +362,9 @@ test("a routine with times runs them, then drops once its last run answered: its
 });
 
 test("a one-time prompt routine runs once and stays listed as done; Run now is refused after", async () => {
-    const { home, id } = await newRoutine("once", "tomorrow 9:00");
+    const { home, id } = await newRoutine("once", "2026-12-11 09:00");
+
+    assert.equal((await scheduleOf(home)).next, Date.UTC(2026, 11, 11, 8));
 
     assert.equal((await scheduleOf(home)).times, 1);
     await passTime((await scheduleOf(home)).next);

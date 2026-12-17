@@ -12,8 +12,8 @@
  * changes, reworded calls) is stuck at its 25th step too (rakazo cb4d79662): only model answers that call that tool
  * alone count, its answers are compared whole, images included, and a short answer ("Saved.", nothing) ends the run,
  * as edits of one file and quiet commands make progress that looks the same. A stuck call is refused with a line that
- * says so; the owner gets one notice, and the model gets one request without tools to explain what happened. Any
- * tool call the run still makes is refused, and no further model request is allowed.
+ * says so, and that tool alone stays refused for the run (one owner notice per tool). Answers that keep calling stopped
+ * tools (`MAX_BLOCKED_IN_ROW` in a row, `MAX_BLOCKED` in all) stop the run: one request without tools to explain.
  *
  * Only bots' runs: a person's own session has them watching. Calls a codemode script makes (`parent`) are a program's,
  * not the model going round, and are not counted. State is memory only: a restart starts each count over.
@@ -39,6 +39,9 @@ import { describe } from "../../runtime/errors.ts";
 export const MAX_IDENTICAL_FAILING = 3;
 /** Calls in a row of one shape (or identical ones that keep getting answers seen before): the 25th is stuck. */
 export const MAX_SIMILAR = 25;
+/** Model answers that call a stopped tool, in a row or in all, after which the whole run stops. */
+export const MAX_BLOCKED_IN_ROW = 3;
+export const MAX_BLOCKED = 6;
 
 type Streak = {
     run: number;
@@ -57,7 +60,15 @@ type Streak = {
     tool?: string;
     sameResult?: string;
     sameCount: number;
-    /** What every call is refused with once the guard trips, and whether the explanation was requested. */
+    /** Each stuck tool, refused for the rest of the run, with its refusal. */
+    blocked: Map<string, string>;
+    /** Answers that called tools; those that called a stopped tool too, in a row and in all. */
+    step: number;
+    stepResponse?: number;
+    blockedInRow: number;
+    blockedTotal: number;
+    blockedStep?: number;
+    /** What every call is refused with once the whole run stops, and whether the explanation was requested. */
     stopped?: string;
     askedToExplain?: true;
     stopping?: Promise<void>;
@@ -123,13 +134,17 @@ const SUBSTANTIAL = 200;
 export type StuckKind = "failing" | "similar" | "sameResult";
 
 export function stuckText(tool: string, count: number, kind: StuckKind): string {
+    return `${stuckReason(tool, count, kind)} ${tool} is stopped for the rest of this run: finish with your other tools, or tell your person what is stuck.`;
+}
+
+function stuckReason(tool: string, count: number, kind: StuckKind): string {
     switch (kind) {
         case "failing":
-            return `Stopped: you called ${tool} with the same input ${count} times in a row, and it failed each time. Do not call it again this way: tell your person what is stuck, and what you would try instead.`;
+            return `Stopped: you called ${tool} with the same input ${count} times in a row, and it failed each time.`;
         case "similar":
-            return `Stopped: you called ${tool} ${count} times in a row with nearly the same input, without getting anything new. Tell your person what you were trying to do, and what is in the way.`;
+            return `Stopped: you called ${tool} ${count} times in a row with nearly the same input, without getting anything new.`;
         case "sameResult":
-            return `Stopped: you called ${tool} ${count} times in a row and got the same result each time, whatever you passed it. Tell your person what you were trying to do, and what is in the way.`;
+            return `Stopped: you called ${tool} ${count} times in a row and got the same result each time, whatever you passed it.`;
     }
 }
 
@@ -193,9 +208,80 @@ function warnOfRepeat(app: NadiApp, id: ConversationId, tool: string): void {
 
     app.notice(
         "warning",
-        `${app.bots.of(id)?.name ?? "A bot"} kept calling ${tool} without getting anywhere: its tool calls were stopped.`,
+        `${app.bots.of(id)?.name ?? "A bot"} kept calling ${tool} without getting anywhere: its ${tool} calls were stopped.`,
         id,
     );
+}
+
+/** The refusal for a call the streak shows is stuck; undefined while it is not. */
+function stuckCall(streak: Streak, tool: string): string | undefined {
+    if (streak.failures >= MAX_IDENTICAL_FAILING - 1) {
+        return stuckText(tool, streak.count, "failing");
+    }
+
+    if (streak.shapeCount >= MAX_SIMILAR) {
+        return stuckText(tool, streak.shapeCount, "similar");
+    }
+
+    return streak.sameCount < MAX_SIMILAR
+        ? undefined
+        : stuckText(tool, streak.sameCount, "sameResult");
+}
+
+/** The refusal for a call to a stopped tool. An answer is one step, whatever its calls' order. */
+function refuseBlocked(streak: Streak, tool: string, response?: number) {
+    if (response === undefined || response !== streak.stepResponse) {
+        Object.assign(streak, { step: streak.step + 1, stepResponse: response });
+    }
+
+    const refusal = streak.blocked.get(tool);
+
+    if (refusal === undefined) {
+        return undefined;
+    }
+
+    if (streak.blockedStep !== streak.step) {
+        const follows = streak.blockedStep === streak.step - 1;
+
+        Object.assign(streak, {
+            blockedInRow: follows ? streak.blockedInRow + 1 : 1,
+            blockedTotal: streak.blockedTotal + 1,
+            blockedStep: streak.step,
+        });
+    }
+
+    if (streak.blockedInRow >= MAX_BLOCKED_IN_ROW || streak.blockedTotal >= MAX_BLOCKED) {
+        streak.stopped = `Stopped: you kept calling ${tool} after it was stopped. Do not call any more tools: tell your person what you were trying to do, and what is in the way.`;
+
+        return streak.stopped;
+    }
+
+    return refusal;
+}
+
+/** Only this tool stops; its answer's other calls to it are this same step, which the stop in a row starts after. */
+function stopTool(streak: Streak, tool: string, refusal: string) {
+    streak.toolTaskId = undefined;
+    streak.blocked.set(tool, refusal);
+
+    if (streak.blockedStep !== streak.step) {
+        Object.assign(streak, { blockedStep: streak.step, blockedInRow: 0 });
+    }
+}
+
+function newStreak(run: number): Streak {
+    return {
+        run,
+        count: 0,
+        shapeCount: 0,
+        results: [],
+        failures: 0,
+        sameCount: 0,
+        blocked: new Map(),
+        step: 0,
+        blockedInRow: 0,
+        blockedTotal: 0,
+    };
 }
 
 export function createRepeatGuard(app: NadiApp) {
@@ -211,7 +297,7 @@ export function createRepeatGuard(app: NadiApp) {
         let streak = streaks.get(id);
 
         if (streak === undefined || streak.run !== run) {
-            streak = { run, count: 0, shapeCount: 0, results: [], failures: 0, sameCount: 0 };
+            streak = newStreak(run);
             streaks.set(id, streak);
         }
 
@@ -268,9 +354,15 @@ export function createRepeatGuard(app: NadiApp) {
                         return { block: streak.stopped };
                     }
 
+                    const response = responses.get(id);
+                    const refusal = refuseBlocked(streak, call.name, response);
+
+                    if (refusal !== undefined) {
+                        return { block: refusal };
+                    }
+
                     const key = `${call.name}:${stable(call.arguments ?? {})}`;
                     const shape = shapeOf(call.name, call.arguments ?? {});
-                    const response = responses.get(id);
 
                     // Another call of the same shape from the same answer: one step, already counted.
                     if (
@@ -309,21 +401,16 @@ export function createRepeatGuard(app: NadiApp) {
                     streak.shapeCount = shape === streak.shape ? streak.shapeCount + 1 : 1;
                     streak.shape = shape;
 
-                    const failing = streak.failures >= MAX_IDENTICAL_FAILING - 1;
-                    const similar = streak.shapeCount >= MAX_SIMILAR;
+                    const stuck = stuckCall(streak, call.name);
 
-                    if (!failing && !similar && streak.sameCount < MAX_SIMILAR) {
+                    if (stuck === undefined) {
                         return undefined;
                     }
 
-                    streak.stopped = failing
-                        ? stuckText(call.name, streak.count, "failing")
-                        : similar
-                          ? stuckText(call.name, streak.shapeCount, "similar")
-                          : stuckText(call.name, streak.sameCount, "sameResult");
+                    stopTool(streak, call.name, stuck);
                     warnOfRepeat(app, id, call.name);
 
-                    return { block: streak.stopped };
+                    return { block: stuck };
                 },
                 afterTool: async (call, result, api, context) => {
                     const id = api.conversationId;

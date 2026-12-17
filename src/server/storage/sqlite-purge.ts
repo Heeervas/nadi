@@ -32,16 +32,17 @@ import {
 import type { BigIntStats } from "node:fs";
 import { lstat, opendir, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { apply, type Op } from "@earendil-works/chord/delta";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
 import type { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { RemovedSession, SessionMeta, SessionsCatalogue } from "./docs.ts";
 import { describe } from "../runtime/errors.ts";
-import { git } from "../work/code/git.ts";
+import { onComputer } from "../nadi/computer/computer.ts";
+import { HOST_GIT } from "../work/code/git.ts";
 import { type ManagedFolderProof, ManagedStorage } from "../work/files/managed-storage.ts";
-import { inWorktree, removeWorktree, type Worktree } from "../work/code/worktrees.ts";
+import { checkoutState, inWorktree, managedName } from "../work/code/worktrees.ts";
 
 /** Maximum IDs per `json_each(?)` batch to keep statement payloads modest even for huge sessions. */
 const CHUNK = 5_000;
@@ -120,17 +121,6 @@ export type CompactResult = {
     afterBytes: number;
     freedBytes: number;
 };
-
-/**
- * Whether a worktree holds ANY git-ignored file (`git status --porcelain -z --ignored`):
- * `git worktree remove` deletes ignored files silently (local DBs, reports, `.env`, etc.), so any ignored file
- * keeps the worktree intact.
- */
-export async function hasIgnoredFiles(path: string): Promise<boolean> {
-    const listed = await git(path, ["status", "--porcelain", "-z", "--ignored"]);
-
-    return listed.split("\0").some((entry) => entry.startsWith("!! "));
-}
 
 export type UploadHold = "all" | undefined;
 export type UploadRetention = (owner: number) => UploadHold;
@@ -1007,19 +997,11 @@ async function unlinkVerifiedUploadFolder(
     return removedBytes;
 }
 
-function worktreeNameIn(dataDir: string, worktree: Worktree): string {
-    const name = basename(worktree.path);
+/** Computer paths must never reach Host filesystem checks, even with a stale proof. */
+function hostWorktree(record: RemovedSession) {
+    const tree = record.worktree;
 
-    if (
-        !name ||
-        name === "." ||
-        name === ".." ||
-        resolve(dataDir, "worktrees", name) !== worktree.path
-    ) {
-        throw new Error("Not a managed worktree folder.");
-    }
-
-    return name;
+    return tree && tree.environment === undefined && !onComputer(tree.path) ? tree : undefined;
 }
 
 /**
@@ -1027,7 +1009,6 @@ function worktreeNameIn(dataDir: string, worktree: Worktree): string {
  * succeeded, preserving surviving fork upload chains (`A -> B -> C`) and shared worktrees.
  */
 async function unlinkPurgedFiles(
-    dataDir: string,
     storage: ManagedStorage,
     purgedKeys: readonly string[],
     liveSessions: Record<string, SessionMeta>,
@@ -1037,7 +1018,9 @@ async function unlinkPurgedFiles(
     let bytesFreed = 0;
     const errors: string[] = [];
 
-    const liveCwds = Object.values(liveSessions).map((meta) => meta.cwd);
+    const liveCwds = Object.values(liveSessions)
+        .filter((meta) => !onComputer(meta.cwd))
+        .map((meta) => meta.cwd);
 
     for (const key of purgedKeys) {
         const record = deletedItems[key];
@@ -1046,14 +1029,14 @@ async function unlinkPurgedFiles(
             continue;
         }
 
-        if (record.worktree !== undefined && record.folders?.worktree !== undefined) {
-            const tree = record.worktree;
+        const tree = hostWorktree(record);
 
+        if (tree && record.folders?.worktree !== undefined) {
             try {
                 if (liveCwds.some((cwd) => inWorktree(tree, cwd))) {
                     // Shared with a surviving session: never remove.
                 } else {
-                    const name = worktreeNameIn(dataDir, tree);
+                    const name = managedName(storage.canonicalDataDir, tree);
                     const folder = storage.verifiedFolder(
                         "worktrees",
                         name,
@@ -1061,13 +1044,14 @@ async function unlinkPurgedFiles(
                     );
 
                     if (folder !== undefined) {
-                        const status = await git(folder, ["status", "--porcelain"]);
+                        const state = await checkoutState(tree, HOST_GIT);
 
                         if (
-                            status.trim() === "" &&
-                            !(await hasIgnoredFiles(folder).catch(() => true))
+                            state === "clean" &&
+                            storage.verifiedFolder("worktrees", name, record.folders.worktree) ===
+                                folder
                         ) {
-                            await removeWorktree(tree, false);
+                            await HOST_GIT.git(tree.source, ["worktree", "remove", folder]);
                         }
                     }
                 }
@@ -1249,7 +1233,6 @@ export async function runStartupPurgeIfScheduled(
             if (purgedKeys.length > 0) {
                 const storage = options?.managedStorage ?? new ManagedStorage(dataDir);
                 const files = await unlinkPurgedFiles(
-                    dataDir,
                     storage,
                     purgedKeys,
                     liveSessions,

@@ -14,6 +14,8 @@ import { VIEWPORTS } from "../../../src/server/browser/viewport.ts";
 import { CamofoxBackend } from "../../../src/server/extensions/camofox/backend.ts";
 import { CamofoxClient, CamofoxError } from "../../../src/server/extensions/camofox/client.ts";
 import {
+    diagnosticLogger,
+    formatDiagnostic,
     loadSettings,
     runtimeAt,
     startWorker,
@@ -422,6 +424,20 @@ async function checkControls(page: CamofoxTab) {
     await page.input([{ type: "text", text: "B" }]);
     await page.press("space");
     assert.equal(await page.evaluate("document.querySelector('#field').value"), "AB ");
+    await page.input([
+        { type: "key", key: "Shift", modifiers: 8 },
+        { type: "key", key: "ñ", modifiers: 0 },
+        { type: "key", key: "á", modifiers: 0 },
+        { type: "key", key: "¿", modifiers: 0 },
+        { type: "key", key: "€", modifiers: 0 },
+        { type: "key", key: "+", modifiers: 8 },
+        { type: "key", key: "?", modifiers: 8 },
+        { type: "key", key: "/", modifiers: 8 },
+        { type: "key", key: "=", modifiers: 8 },
+        { type: "key", key: ";", modifiers: 8 },
+        { type: "key", key: "A", modifiers: 8 },
+    ]);
+    assert.equal(await page.evaluate("document.querySelector('#field').value"), "AB ñá¿€+?/=;A");
     assert.equal(await page.evaluate("window.presses"), "1");
     await page.evaluate("document.querySelector('#press').focus()");
     await page.press("\r");
@@ -817,14 +833,13 @@ async function checkRestoredProfile(
 }
 
 /** Nadi's Camofox plugin with one fake page in tab `tab1`: `call` posts one of its operations. */
-async function pluginWith(t: TestContext, page: object) {
+async function pluginWith(t: TestContext, page: object, events = new EventEmitter()) {
     process.env.NADI_CFX_CHECKPOINTS = join(await sandbox(t), "profiles");
     process.env.NADI_CFX_CHECKPOINT_MS = "60000";
     const plugin = new URL("../../../src/server/extensions/camofox/plugin.mjs", import.meta.url);
     const { register } = (await import(plugin.href)) as {
         register: (app: object, ctx: object) => Promise<void>;
     };
-    const events = new EventEmitter();
 
     let serve: (req: object, res: object) => Promise<void> = async () => {};
 
@@ -841,17 +856,32 @@ async function pluginWith(t: TestContext, page: object) {
     t.after(() => events.emit("server:shutdown"));
     events.emit("tab:created", { userId: "host", tabId: "tab1", page });
 
-    return (op: string, body: object) =>
+    return (op: string, body: object, signal?: AbortSignal) =>
         new Promise<{ code: number; value: any }>((done) => {
             let code = 200;
+            let onClose: (() => void) | undefined;
             const res = {
+                destroyed: false,
                 status: (status: number) => ((code = status), res),
                 set: () => res,
                 json: (value: unknown) => done({ code, value }),
-                once() {},
-                off() {},
+                once: (name: string, fn: () => void) => {
+                    if (name === "close") {
+                        onClose = fn;
+                    }
+                },
+                off: () => (onClose = undefined),
             };
 
+            signal?.addEventListener(
+                "abort",
+                () => {
+                    res.destroyed = true;
+                    onClose?.();
+                    done({ code: 0, value: undefined });
+                },
+                { once: true },
+            );
             void serve({ params: { user: "host", tab: "tab1", op }, body }, res);
         });
 }
@@ -884,9 +914,97 @@ test("Camofox panel loads leave the page free and the newest load wins", async (
     const waited = call("reload", {});
 
     await started(3);
-    assert.equal((await typed()).code, 409, "a load someone waits for keeps the page");
+    const busy = await typed();
+
+    assert.equal(busy.code, 409, "a load someone waits for keeps the page");
+    assert.equal(busy.value.holder, "reload");
+    assert.equal(typeof busy.value.holderAgeMs, "number");
     loads[2]!.done();
     assert.equal((await waited).code, 200);
+});
+
+test("Camofox desktop input skips evaluate/redundant moves, inserts non-ASCII, and aborts between events", async (t) => {
+    let evaluates = 0;
+    const ops: string[] = [];
+    let releaseMove: (() => void) | undefined;
+    const page = Object.assign(new EventEmitter(), {
+        url: () => "http://site.test/",
+        isClosed: () => false,
+        evaluate: async () => {
+            evaluates++;
+
+            return { title: "", width: 800, height: 600 };
+        },
+        mouse: {
+            move: async (x: number, y: number) => {
+                ops.push(`move:${x},${y}`);
+
+                if (x === 99) {
+                    await new Promise<void>((done) => {
+                        releaseMove = done;
+                    });
+                }
+            },
+            down: async () => ops.push("down"),
+            up: async () => ops.push("up"),
+        },
+        keyboard: {
+            press: async (k: string) => ops.push(`press:${k}`),
+            insertText: async (text: string) => ops.push(`text:${text}`),
+        },
+    });
+    const call = await pluginWith(t, page);
+
+    // Keyboard-only input does 0 page.evaluate calls, ignores bare Shift, inserts non-ASCII, returns ack.
+    const keyReply = await call("input", {
+        events: [
+            { type: "key", key: "Shift", modifiers: 8 },
+            { type: "key", key: "a", modifiers: 0 },
+            { type: "key", key: "ñ", modifiers: 0 },
+            { type: "key", key: "Enter", modifiers: 0 },
+        ],
+    });
+
+    assert.equal(keyReply.code, 200);
+    assert.equal(keyReply.value.ack, true);
+    assert.equal(keyReply.value.state, undefined);
+    assert.equal(evaluates, 0);
+    assert.deepEqual(ops, ["press:a", "text:ñ", "press:Enter"]);
+
+    // Passive hover before down is compacted; up at same coordinates skips redundant mouse.move.
+    ops.length = 0;
+    await call("input", {
+        events: [
+            { type: "mouse", action: "move", x: 10, y: 10 },
+            { type: "mouse", action: "move", x: 20, y: 20 },
+            { type: "mouse", action: "down", x: 50, y: 60 },
+            { type: "mouse", action: "up", x: 50, y: 60 },
+        ],
+    });
+    assert.deepEqual(ops, ["move:50,60", "down", "up"]);
+
+    // Client abort stops remaining events in the batch and frees the lock once the in-flight call settles.
+    ops.length = 0;
+    const stop = new AbortController();
+    const slow = call(
+        "input",
+        {
+            events: [
+                { type: "mouse", action: "move", x: 99, y: 10 },
+                { type: "mouse", action: "down", x: 99, y: 10 },
+            ],
+        },
+        stop.signal,
+    );
+
+    await eventually(async () => (releaseMove ? true : undefined));
+    stop.abort();
+    await slow;
+    releaseMove!();
+    await eventually(async () =>
+        (await call("input", { events: [] })).code === 200 ? true : undefined,
+    );
+    assert.deepEqual(ops, ["move:99,10"]);
 });
 
 test("Camofox shows a site's HTTP sign-in and answers it for that site alone", async (t) => {
@@ -963,4 +1081,117 @@ test("Camofox shows a site's HTTP sign-in and answers it for that site alone", a
     const right = await call("signin", { ...asked, username: "ana", password: "right one" });
 
     assert.deepEqual([right.value.result, right.value.state.auth], [true, undefined]);
+});
+
+test("Camofox diagnostics isolate busy rate limits and allowlist tokens", () => {
+    const lines: string[] = [];
+    const log = diagnosticLogger((line) => lines.push(line));
+
+    for (let i = 0; i < 12; i++) {
+        log({
+            op: "input",
+            outcome: "busy",
+            holder: "input",
+            holderAgeMs: 1200,
+            phase: "mouse-move",
+        });
+    }
+
+    log({
+        op: "input",
+        outcome: "stalled",
+        holderAgeMs: 10004,
+        phase: "mouse-move",
+        phaseAgeMs: 9990,
+        eventKind: "mouse-down",
+        aborted: true,
+        frameInFlight: false,
+        checkpointInFlight: true,
+        reason: "secret password text with spaces",
+    });
+    log({ op: "lifecycle", outcome: "browser-launched", generation: 2 });
+
+    assert.equal(lines.filter((line) => line.includes("outcome=busy")).length, 10);
+    const stalled = lines.find((line) => line.includes("outcome=stalled")) ?? "";
+
+    assert.match(stalled, /phase=mouse-move/);
+    assert.match(stalled, /eventKind=mouse-down/);
+    assert.match(stalled, /aborted=true frameInFlight=false checkpointInFlight=true/);
+    assert.equal(stalled.includes("secret"), false);
+    assert.equal(
+        formatDiagnostic({
+            op: "lifecycle",
+            outcome: "browser-restart",
+            reason: "browser-rss-pressure",
+        })?.line,
+        "Camofox [host] op=lifecycle outcome=browser-restart reason=browser-rss-pressure",
+    );
+});
+
+test("Camofox plugin emits phase and allowlisted lifecycle diagnostics", async (t) => {
+    const emitted: Record<string, unknown>[] = [];
+    const prevConnected = Object.getOwnPropertyDescriptor(process, "connected");
+    const prevSend = process.send;
+
+    Object.defineProperty(process, "connected", { value: true, configurable: true });
+    process.send = ((msg: { diagnostic?: Record<string, unknown> }) => {
+        if (msg?.diagnostic) {
+            emitted.push(msg.diagnostic);
+        }
+
+        return true;
+    }) as typeof process.send;
+    t.after(() => {
+        if (prevConnected) {
+            Object.defineProperty(process, "connected", prevConnected);
+        } else {
+            delete (process as { connected?: boolean }).connected;
+        }
+
+        process.send = prevSend;
+    });
+
+    let releaseMove: (() => void) | undefined;
+    const events = new EventEmitter();
+    const page = Object.assign(new EventEmitter(), {
+        url: () => "http://site.test/",
+        isClosed: () => false,
+        evaluate: async () => ({ width: 800, height: 600 }),
+        screenshot: async () => Buffer.from("jpg"),
+        mouse: {
+            move: () => new Promise<void>((done) => (releaseMove = done)),
+            down: async () => {},
+        },
+    });
+    const call = await pluginWith(t, page, events);
+
+    const stuck = call("input", { events: [{ type: "mouse", action: "down", x: 10, y: 20 }] });
+
+    await eventually(async () => (releaseMove ? true : undefined));
+    assert.equal((await call("frame", {})).code, 200);
+    assert.equal((await call("input", { events: [{ type: "text", text: "x" }] })).code, 409);
+    releaseMove!();
+    await stuck;
+
+    events.emit("browser:launched");
+    events.emit("browser:restart", {
+        reason: "Memory RSS exceeded 1500MB for https://secret.test",
+    });
+    events.emit("session:destroying", { reason: "idle timeout" });
+    page.emit("crash");
+
+    const busyDiag = emitted.find((item) => item.outcome === "busy");
+
+    assert.equal(busyDiag?.holder, "input");
+    assert.equal(busyDiag?.phase, "mouse-move");
+    assert.equal(busyDiag?.eventKind, "mouse-down");
+    assert.deepEqual(
+        emitted.filter((item) => item.op === "lifecycle"),
+        [
+            { op: "lifecycle", outcome: "browser-launched", generation: 1 },
+            { op: "lifecycle", outcome: "browser-restart", reason: "browser-rss-pressure" },
+            { op: "lifecycle", outcome: "session-destroying", reason: "idle" },
+            { op: "lifecycle", outcome: "page-crash" },
+        ],
+    );
 });

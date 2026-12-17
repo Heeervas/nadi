@@ -81,6 +81,7 @@ import {
 } from "./group-activity.ts";
 import { getGroupLineage } from "../../../sessions/lifecycle/lineage.ts";
 import { groupRoomProfile } from "./profile-sessions.ts";
+import { cardRoom } from "../../tools/origin-escalation.ts";
 
 export const GROUPS_EXTENSION = "noid-groups";
 const MAX_GROUPS = 50;
@@ -233,6 +234,18 @@ export type GroupOrigin = {
     /** Join-aware audience fingerprint (`#hostAudience`): catches remove + rejoin (`from_here`) with identical member IDs. */
     audience?: string;
 };
+
+type HelperGroup = NonNullable<HelperOrigin["group"]>;
+
+/** A wake's origin detached from its transaction: callers keep it after the commit settles. */
+function wakeOrigin(wake: GroupOrigin): GroupOrigin {
+    const { groupId, messageId, originRoom, members, audience } = wake;
+
+    return copyJson(
+        { groupId, messageId, originRoom, members, audience },
+        { omitUndefinedProperties: true },
+    ) as GroupOrigin;
+}
 
 /** Work a Group's bot gave out, as the owner sees it there: a persistent bot's, or a disposable subagent's. */
 export type GroupTask = {
@@ -2218,20 +2231,14 @@ export class Groups {
         const turn = await this.#openTurn(tx, room);
 
         if (turn !== undefined) {
-            return turn.origin;
+            return copyJson(turn.origin) as GroupOrigin;
         }
 
         const wake = await this.#activeWakeOrigin(tx, room);
         const botId = this.#app.sessionMeta(room)?.groupRoom?.botId;
 
         if (wake !== undefined && (await this.audienceHolds(tx, wake, botId))) {
-            return {
-                groupId: wake.groupId,
-                messageId: wake.messageId,
-                originRoom: wake.originRoom,
-                members: wake.members,
-                ...(wake.audience === undefined ? {} : { audience: wake.audience }),
-            };
+            return wakeOrigin(wake);
         }
 
         throw new Error("Work leaves a Group only while its bot answers the owner there.");
@@ -2242,23 +2249,12 @@ export class Groups {
         const turn = await this.#openTurn(tx, room);
 
         if (turn !== undefined) {
-            return { ...turn.origin, request: turn.request };
+            return copyJson({ ...turn.origin, request: turn.request }) as HelperGroup;
         }
 
         const wake = await this.#activeWakeOrigin(tx, room);
 
-        if (wake === undefined) {
-            return undefined;
-        }
-
-        return {
-            groupId: wake.groupId,
-            messageId: wake.messageId,
-            originRoom: wake.originRoom,
-            members: wake.members,
-            ...(wake.audience === undefined ? {} : { audience: wake.audience }),
-            request: wake.request ?? "",
-        };
+        return wake && { ...wakeOrigin(wake), request: wake.request ?? "" };
     }
 
     /** A subagent's report joins the turn that asked for it, or has the room to itself under the soft/hard follow-up cap. */
@@ -3246,10 +3242,7 @@ export class Groups {
         user: User,
         answer: (botId: string) => T,
     ): Promise<T | undefined> {
-        const targetRoom =
-            request.tool === "request_capability" && request.bubbleTo !== undefined
-                ? request.bubbleTo
-                : request.conversationId;
+        const targetRoom = cardRoom(request);
         const binding = this.#app.sessionMeta(targetRoom)?.groupRoom;
 
         if (!this.cardsEnabled || binding === undefined) {
@@ -3459,7 +3452,7 @@ export class Groups {
 
     async #liveCard(tx: Tx, group: Group, user: User, request: ApprovalRequest) {
         // A delegated child bot may bubble `request_capability` to its Group originRoom.
-        if (request.tool === "request_capability" && request.bubbleTo !== undefined) {
+        if (request.bubbleTo !== undefined && cardRoom(request) === request.bubbleTo) {
             const binding = this.#app.sessionMeta(request.bubbleTo)?.groupRoom;
 
             if (

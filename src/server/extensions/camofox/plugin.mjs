@@ -108,7 +108,9 @@ function newChat(root, userId) {
         viewport: undefined,
         loading: false,
         loads: 0,
+        framesInFlight: 0,
         pending: undefined,
+        pendingTrace: undefined,
     };
 }
 
@@ -278,6 +280,7 @@ function watchTabs(ctx, chats, manualGroups, profileRoot) {
                 logLine(chat, "nav", shown(frame.url()));
             }
         });
+        page.on("crash", () => emitDiagnostic({ op: "lifecycle", outcome: "page-crash" }));
         page.on("close", () => {
             chat.pages.delete(tabId);
 
@@ -292,14 +295,81 @@ function watchTabs(ctx, chats, manualGroups, profileRoot) {
     });
 }
 
+const STATUS_TIMEOUT_MS = 1500;
+const SLOW_OP_MS = 2000;
+const STALL_OP_MS = 10_000;
+const EMPTY_STATUS = { title: "", canGoBack: false, canGoForward: false };
+
+function emitDiagnostic(event) {
+    if (!computer && process.connected) {
+        process.send?.({ diagnostic: event }, () => {});
+    }
+}
+
+function classifyLifecycleReason(raw) {
+    const text = String(raw ?? "").toLowerCase();
+
+    if (/rss|mem|oom|pressure/.test(text)) {
+        return "browser-rss-pressure";
+    }
+
+    if (/health|probe|hang|watchdog/.test(text)) {
+        return "health-probe-failed";
+    }
+
+    if (/disconnect|exit|closed|died|crash/.test(text)) {
+        return "browser-disconnected";
+    }
+
+    if (/idle|timeout|expir/.test(text)) {
+        return "idle";
+    }
+
+    if (/shutdown|close|manual|delete|destroy/.test(text)) {
+        return "normal-close";
+    }
+
+    return "unknown";
+}
+
+function watchLifecycle(events) {
+    let generation = 0;
+
+    events.on("browser:launched", () => {
+        generation++;
+        emitDiagnostic({ op: "lifecycle", outcome: "browser-launched", generation });
+    });
+    events.on("browser:restart", (payload) => {
+        emitDiagnostic({
+            op: "lifecycle",
+            outcome: "browser-restart",
+            reason: classifyLifecycleReason(payload?.reason ?? payload),
+        });
+    });
+    events.on("session:destroying", (payload) => {
+        emitDiagnostic({
+            op: "lifecycle",
+            outcome: "session-destroying",
+            reason: classifyLifecycleReason(payload?.reason),
+        });
+    });
+}
+
 async function status(page, chat) {
-    const content = await page
-        .evaluate(() => ({
-            title: document.title,
-            canGoBack: window.navigation?.canGoBack ?? history.length > 1,
-            canGoForward: window.navigation?.canGoForward ?? false,
-        }))
-        .catch(() => ({ title: "", canGoBack: false, canGoForward: false }));
+    let timer;
+    const timed = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(EMPTY_STATUS), STATUS_TIMEOUT_MS);
+    });
+    const content = await Promise.race([
+        page
+            .evaluate(() => ({
+                title: document.title,
+                canGoBack: window.navigation?.canGoBack ?? history.length > 1,
+                canGoForward: window.navigation?.canGoForward ?? false,
+            }))
+            .catch(() => EMPTY_STATUS),
+        timed,
+    ]).finally(() => clearTimeout(timer));
 
     return {
         ...content,
@@ -342,7 +412,8 @@ async function screenshot(page, { fullPage }) {
     };
 }
 
-async function activePage(chat) {
+async function activePage(chat, mark) {
+    mark?.("active-page");
     // When the site opens a popup (including a sign-in), its opener's chat sees it, not another chat in the profile.
     const page = Array.from(chat.pages.values()).at(-1);
 
@@ -355,6 +426,7 @@ async function activePage(chat) {
         (page.viewportSize()?.width !== chat.viewport.width ||
             page.viewportSize()?.height !== chat.viewport.height)
     ) {
+        mark?.("resize");
         await actions.resize(page, chat.viewport);
     }
 
@@ -409,14 +481,110 @@ function operations(flush) {
     };
 }
 
-async function act(chat, session, action, body) {
-    const page = await activePage(chat);
+function createTrace(op) {
+    const now = Date.now();
+    const trace = {
+        op,
+        startedAt: now,
+        phase: "active-page",
+        phaseStartedAt: now,
+        eventKind: undefined,
+        abortedAt: 0,
+    };
+
+    const mark = (phase, eventKind) => {
+        trace.phase = phase;
+        trace.phaseStartedAt = Date.now();
+
+        if (eventKind !== undefined) {
+            trace.eventKind = eventKind;
+        }
+    };
+
+    return { trace, mark };
+}
+
+function traceFields(trace, now = Date.now()) {
+    return {
+        phase: trace.phase,
+        phaseAgeMs: Math.max(0, now - trace.phaseStartedAt),
+        ...(trace.eventKind === undefined ? {} : { eventKind: trace.eventKind }),
+    };
+}
+
+async function act(chat, session, action, body, op) {
+    const page = await activePage(chat, body.mark);
     const result = await action(page, body, chat, session);
+
+    if (op === "input") {
+        return { result, ack: true };
+    }
+
+    body.mark?.("status");
 
     return { result, state: await status(page, chat) };
 }
 
-async function serve(req, res, ctx, chats, ops) {
+function replyBusy(res, chat, op) {
+    const now = Date.now();
+    const trace = chat.pendingTrace;
+    const holder = trace?.op;
+    const holderAgeMs = trace ? Math.max(0, now - trace.startedAt) : 0;
+
+    emitDiagnostic({
+        op,
+        outcome: "busy",
+        ...(holder ? { holder, holderAgeMs, ...traceFields(trace, now) } : { holderAgeMs }),
+    });
+
+    return res.status(409).json({
+        error: "The page is busy.",
+        ...(holder ? { holder, holderAgeMs } : {}),
+    });
+}
+
+function replyError(res, op, startedAt, error, aborted, trace) {
+    // Never log upstream errors with payloads (for example text typed into a login form).
+    const rejected = error instanceof UploadRejected;
+
+    if (!rejected) {
+        emitDiagnostic({
+            op,
+            outcome: aborted ? "aborted" : "error",
+            elapsedMs: Date.now() - startedAt,
+            errorName: error instanceof Error ? error.name : "Error",
+            ...(trace ? traceFields(trace) : {}),
+        });
+    }
+
+    if (!res.destroyed) {
+        res.status(rejected ? 422 : 502).json({
+            error: rejected ? "Invalid workspace upload" : `Camofox ${op} failed.`,
+        });
+    }
+}
+
+function watchAbort(res, trace) {
+    const cancelled = new AbortController();
+
+    const stop = () => {
+        if (trace && trace.abortedAt === 0) {
+            trace.abortedAt = Date.now();
+        }
+
+        cancelled.abort();
+    };
+
+    res.once("close", stop);
+
+    if (res.destroyed) {
+        stop();
+    }
+
+    return { signal: cancelled.signal, detach: () => res.off("close", stop) };
+}
+
+async function serve(req, res, ctx, chats, ops, checkpointInFlight) {
     const { user, tab, op } = req.params;
     const chat = chats.get(tab);
     const session = ctx.sessions.get(user);
@@ -434,46 +602,76 @@ async function serve(req, res, ctx, chats, ops) {
     const background = ["status", "frame", "stop", "evaluate", "visible"].includes(op);
 
     if (chat.pending && !background) {
-        return res.status(409).json({ error: "The page is busy." });
+        return replyBusy(res, chat, op);
     }
 
     session.lastAccess = Date.now();
     group.get(tab).toolCalls++;
 
-    const cancelled = new AbortController();
-    const stop = () => cancelled.abort();
+    const startedAt = Date.now();
+    const { trace, mark } = background ? { trace: undefined, mark: undefined } : createTrace(op);
+    const { signal, detach } = watchAbort(res, trace);
+    const frameDelta = Number(op === "frame");
 
-    res.once("close", stop);
-
-    if (res.destroyed) {
-        stop();
-    }
+    chat.framesInFlight += frameDelta;
 
     try {
-        const body = { ...req.body, signal: cancelled.signal };
-        const reply = await dispatch(chat, session, ops[op], body, op, background);
+        const body = { ...req.body, signal, mark };
+        const reply = await dispatch(chat, session, ops[op], body, op, {
+            background,
+            trace,
+            checkpointInFlight,
+        });
+        const elapsedMs = Date.now() - startedAt;
+
+        if (!background && elapsedMs >= SLOW_OP_MS) {
+            emitDiagnostic({ op, outcome: "slow", elapsedMs, ...traceFields(trace) });
+        }
 
         res.set("Cache-Control", "no-store").json(reply);
     } catch (error) {
-        // Never log upstream errors with payloads (for example text typed into a login form).
-        const rejected = error instanceof UploadRejected;
-
-        res.status(rejected ? 422 : 502).json({
-            error: rejected ? "Invalid workspace upload" : `Camofox ${op} failed.`,
-        });
+        replyError(res, op, startedAt, error, signal.aborted, trace);
     } finally {
-        res.off("close", stop);
+        chat.framesInFlight = Math.max(0, chat.framesInFlight - frameDelta);
+        detach();
     }
 }
 
 /** What a load returns when a newer one replaced it before the page committed. */
 const SUPERSEDED = { navigate: {}, reload: null, go: false };
 
+function startStallTimer(chat, trace, checkpointInFlight) {
+    if (!trace) {
+        return undefined;
+    }
+
+    return setTimeout(() => {
+        const now = Date.now();
+
+        emitDiagnostic({
+            op: trace.op,
+            outcome: "stalled",
+            holderAgeMs: Math.max(0, now - trace.startedAt),
+            aborted: trace.abortedAt > 0,
+            frameInFlight: chat.framesInFlight > 0,
+            checkpointInFlight: checkpointInFlight(),
+            ...traceFields(trace, now),
+        });
+    }, STALL_OP_MS).unref();
+}
+
 /**
  * A load nobody waits for (the panel's address bar, reload, back and forward) only starts it: the page stays free for
  * input and resizing, and a newer load replaces it, as in any browser. Every other action has the page to itself.
  */
-async function dispatch(chat, session, action, body, op, background) {
+async function dispatch(
+    chat,
+    session,
+    action,
+    body,
+    op,
+    { background, trace, checkpointInFlight },
+) {
     const load = Object.hasOwn(SUPERSEDED, op);
     const holds = !background && !(load && body.wait === false);
     const seq = load ? ++chat.loads : chat.loads;
@@ -501,10 +699,13 @@ async function dispatch(chat, session, action, body, op, background) {
                   }
               };
 
-    const pending = act(chat, session, run, body);
+    const pending = act(chat, session, run, body, op);
+    let stallTimer;
 
     if (holds) {
         chat.pending = pending;
+        chat.pendingTrace = trace;
+        stallTimer = startStallTimer(chat, trace, checkpointInFlight);
     }
 
     if (load) {
@@ -512,8 +713,11 @@ async function dispatch(chat, session, action, body, op, background) {
     }
 
     const reply = await pending.finally(() => {
+        clearTimeout(stallTimer);
+
         if (chat.pending === pending) {
             chat.pending = undefined;
+            chat.pendingTrace = undefined;
         }
 
         if (load && chat.loads === seq) {
@@ -521,7 +725,9 @@ async function dispatch(chat, session, action, body, op, background) {
         }
     });
 
-    reply.state.loading = chat.loading;
+    if (reply.state !== undefined) {
+        reply.state.loading = chat.loading;
+    }
 
     return reply;
 }
@@ -555,7 +761,7 @@ export async function register(app, ctx) {
         throw new Error("Missing Nadi checkpoint configuration");
     }
 
-    const { flush, drain } = await registerCheckpoints(
+    const { flush, drain, inFlight } = await registerCheckpoints(
         ctx,
         root,
         interval,
@@ -570,6 +776,7 @@ export async function register(app, ctx) {
         contextOptions.viewport = null;
         delete contextOptions.deviceScaleFactor;
     });
+    watchLifecycle(ctx.events);
     watchTabs(ctx, chats, manualGroups, dirname(root));
     listenReady(app, ctx.ensureBrowser);
     app.use("/nadi", ctx.auth());
@@ -603,5 +810,5 @@ export async function register(app, ctx) {
 
     const ops = operations(flush);
 
-    app.post("/nadi/:user/:tab/:op", (req, res) => serve(req, res, ctx, chats, ops));
+    app.post("/nadi/:user/:tab/:op", (req, res) => serve(req, res, ctx, chats, ops, inFlight));
 }

@@ -488,10 +488,37 @@ export class SessionTools {
         return id;
     }
 
+    async #canSendMovedHost(
+        source: ConversationId,
+        target: ConversationId,
+        key: string | undefined,
+        started: boolean,
+    ): Promise<boolean> {
+        const app = this.#app;
+        const externalTurn = await app.harness.commit(
+            (tx) => hasExternalEventInput(tx, source),
+            context,
+        );
+        const authorized =
+            !externalTurn &&
+            ((started && (await this.#ownInitialTarget(source, target, key))) ||
+                (key !== undefined && (await this.#ownFollowUpTarget(source, target, key))) ||
+                app.hasLiveHostDevelopment(source));
+        const owner = ownerOf(app);
+
+        return (
+            authorized &&
+            owner !== undefined &&
+            !app.config.hasSessionInvite(String(target), app.now()) &&
+            !app.config.users.some((user) => user.id !== owner.id && app.canSee(user, target))
+        );
+    }
+
     async #requireWorkEnvironment(
         source: ConversationId,
         target: ConversationId,
-        initialKey?: string,
+        key?: string,
+        started = false,
     ): Promise<void> {
         const app = this.#app;
         const origin = app.bots.toolOrigin(source)?.bot;
@@ -502,25 +529,9 @@ export class SessionTools {
         }
 
         if (movedMainBot) {
-            if (!app.onHost(target)) {
-                return;
-            }
-
-            const externalTurn = await app.harness.commit(
-                (tx) => hasExternalEventInput(tx, source),
-                context,
-            );
-            const authorized =
-                !externalTurn &&
-                ((await this.#ownInitialTarget(source, target, initialKey)) ||
-                    app.hasLiveHostDevelopment(source));
-            const owner = ownerOf(app);
-
             if (
-                authorized &&
-                owner !== undefined &&
-                !app.config.hasSessionInvite(String(target), app.now()) &&
-                !app.config.users.some((user) => user.id !== owner.id && app.canSee(user, target))
+                !app.onHost(target) ||
+                (await this.#canSendMovedHost(source, target, key, started))
             ) {
                 return;
             }
@@ -537,8 +548,37 @@ export class SessionTools {
         }
     }
 
+    async #ownFollowUpTarget(
+        source: ConversationId,
+        target: ConversationId,
+        key: string,
+    ): Promise<boolean> {
+        const app = this.#app;
+        const meta = app.sessionMeta(target);
+
+        if (
+            app.onHost(source) !== app.onHost(target) ||
+            meta?.botStartedFrom !== Number(source) ||
+            !app.hasHostDevelopmentGrant(source)
+        ) {
+            return false;
+        }
+
+        const task = Number(/^session-(\d+)-./.exec(key)?.[1]);
+
+        if (Number.isSafeInteger(task)) {
+            return app.canDevelopOnHost(source, task as TaskId);
+        }
+
+        return this.#isMainBotInitialSender(source, key, true);
+    }
+
     /** Om original, qualified owner-private fork, or fresh Om on an eligible Host turn. */
-    async #isMainBotInitialSender(source: ConversationId, key: string): Promise<boolean> {
+    async #isMainBotInitialSender(
+        source: ConversationId,
+        key: string,
+        allowUnboundFresh = false,
+    ): Promise<boolean> {
         if (this.isMainBotSession(source)) {
             return true;
         }
@@ -549,7 +589,11 @@ export class SessionTools {
             // session_start binds the initial-send key to its Durable tool task. Check that very turn.
             const task = Number(/^session-(\d+)-./.exec(key)?.[1]);
 
-            return Number.isSafeInteger(task) && app.canDevelopOnHost(source, task as TaskId);
+            if (Number.isSafeInteger(task)) {
+                return app.canDevelopOnHost(source, task as TaskId);
+            }
+
+            return allowUnboundFresh && app.hasHostDevelopmentGrant(source);
         }
 
         const owner = ownerOf(app);
@@ -1251,6 +1295,21 @@ export class SessionTools {
         await app.toolPolicies.derive(tx, source, created);
     }
 
+    #requireHostStart(botId: ConversationId): void {
+        const origin = this.#app.bots.toolOrigin(botId)?.bot;
+
+        if (
+            origin?.main === true &&
+            origin.kind === "host" &&
+            this.#app.onHost(botId) &&
+            !this.#app.hasHostDevelopmentGrant(botId)
+        ) {
+            throw new Error(
+                "Host session_start requires an eligible private owner turn with Host development enabled.",
+            );
+        }
+    }
+
     /** Start within the source bot's execution environment and working-tool ceiling. */
     async start(
         botId: ConversationId,
@@ -1298,6 +1357,7 @@ export class SessionTools {
         }
 
         await this.#requireNoModelChoice(botId, user, `${title ?? ""}\n${request.message ?? ""}`);
+        this.#requireHostStart(botId);
 
         const { id } = await this.#counted(
             user,
@@ -1352,11 +1412,7 @@ export class SessionTools {
                     await this.#requireNoModelChoice(botId, user, message);
                 }
 
-                await this.#requireWorkEnvironment(
-                    botId,
-                    id,
-                    options.started === true ? key : undefined,
-                );
+                await this.#requireWorkEnvironment(botId, id, key, options.started === true);
             }),
         };
     }

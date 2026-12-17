@@ -1,12 +1,21 @@
 import "../../env.ts";
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+    chmodSync,
+    copyFileSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+    writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
     buildSamskaraChildEnv,
     runSamskaraCli,
+    samskaraSupportsIndex,
 } from "../../../src/server/nadi/context/samskara-context.ts";
 import { BUNDLED_SAMSKARA_BIN } from "../../../src/server/nadi/context/samskara-launch.ts";
 
@@ -191,3 +200,53 @@ test("bundled samskara resolves from the installed samskara package", async (t) 
     assert.equal(version.ok, true, JSON.stringify(version));
     assert.match(version.stdout.trim(), /^samsk \d+\.\d+\.\d+$/);
 });
+
+test(
+    "samskaraSupportsIndex coalesces concurrent --help probes, isolates caller aborts, and recovers after transient errors",
+    { skip: process.platform === "win32" },
+    async (t) => {
+        const { cwd, bin, env } = fixture(t);
+        const countFile = join(cwd, "probe-count");
+        const fakeBin = join(bin, "samsk");
+
+        writeFileSync(
+            fakeBin,
+            [
+                "#!/bin/sh",
+                `echo 1 >> "${countFile}"`,
+                "sleep 0.08",
+                'printf "Usage: samsk context [--index | --full]\\n"',
+            ].join("\n"),
+        );
+        chmodSync(fakeBin, 0o755);
+
+        const aborted = new AbortController();
+        const calls = [
+            samskaraSupportsIndex(env, cwd, aborted.signal),
+            samskaraSupportsIndex(env, cwd),
+            samskaraSupportsIndex(env, cwd),
+        ];
+
+        aborted.abort();
+        const [a, b, c] = await Promise.all(calls);
+
+        assert.equal(a, false);
+        assert.equal(b, true);
+        assert.equal(c, true);
+        assert.equal(readFileSync(countFile, "utf8").trim().split("\n").length, 1);
+
+        // Transient spawn error clears in-flight state without poisoning the capability cache.
+        const retryDir = join(cwd, "retry-bin");
+
+        mkdirSync(retryDir);
+        const retryBin = join(retryDir, "samsk");
+        const retryEnv = { ...env, PATH: retryDir };
+
+        writeFileSync(retryBin, '#!/bin/sh\nprintf "Usage: samsk context [--index]\\n"\n');
+        chmodSync(retryBin, 0o000);
+        assert.equal(await samskaraSupportsIndex(retryEnv, cwd), false);
+
+        chmodSync(retryBin, 0o755);
+        assert.equal(await samskaraSupportsIndex(retryEnv, cwd), true);
+    },
+);

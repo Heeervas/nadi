@@ -3,12 +3,15 @@
  * waits for your answer. It goes on with what you chose.
  */
 
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { createHash } from "node:crypto";
+import { defineExtension, defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { pickedLabels } from "../sessions/submissions/asks.ts";
 import { arr, bool, obj, opt, type Static, str } from "@earendil-works/pi-schema";
 import type { AskField, NadiHost } from "../extension-runtime/host.ts";
 import { toolSection } from "../extension-runtime/host.ts";
-import { denyInTime, NOBODY_IN_TIME } from "../nadi/tools/approvals.ts";
+import type { Context } from "@earendil-works/chord/context";
+import { NOBODY_IN_TIME } from "../nadi/tools/approvals.ts";
+import { escalate, type EscalationRoute, routeKey } from "../nadi/tools/origin-escalation.ts";
 
 const DESCRIPTION =
     "Ask the person 1 to 4 questions on a card, each with 2 to 4 answers to tap (or their own). " +
@@ -21,7 +24,10 @@ const DECLINED =
 const UNANSWERED =
     "Nobody answered in time. Go on with your best judgment, and say in your reply what you chose and why.";
 
-/** What the call gives back, kept in its memo: a restart after the answer does not ask again. */
+/**
+ * What the call gives back, kept in its memo: a restart after the answer does not ask again. A worker's or a hand-off's
+ * memo, and its decision's, are bound to its questions and route: after a restart only the same route reuses them.
+ */
 type Reply = { text: string; answers?: { header: string; question: string; answer: string }[] };
 
 /** One line: what a model writes can hold line breaks, which a card's words do not. */
@@ -81,6 +87,86 @@ function askQuestions(fields: Static<typeof Question>[]) {
     return questions;
 }
 
+type Questions = ReturnType<typeof askQuestions>;
+
+/** Where an ask's card shows besides its chat: never in a Group's room, whose audience is not only the owner. */
+async function askRoute(host: NadiHost, id: ToolExecutionApi["conversationId"]) {
+    const route = await host.escalationRoute?.(id);
+
+    return route?.audience === undefined ? route : { ...route, display: undefined };
+}
+
+/** The reply memo: the chat's own as before (`pocket.ask`), else one per questions and route. */
+function askKey(questions: Questions, route: EscalationRoute | undefined) {
+    if (route?.work === undefined) {
+        return "pocket.ask";
+    }
+
+    const bound = JSON.stringify({ questions, route: routeKey(route) });
+
+    return `pocket.ask.${createHash("sha256").update(bound).digest("hex").slice(0, 16)}`;
+}
+
+/**
+ * Show the card and wait. A worker's or a hand-off's card also shows in the chat its work comes from
+ * (`origin-escalation.ts`), never in a Group room; that changes where it shows, not what the work may do.
+ */
+async function askOwner(
+    host: NadiHost,
+    asked: { questions: Questions; route: EscalationRoute | undefined; key: string },
+    api: ToolExecutionApi,
+    context: Context,
+): Promise<Reply> {
+    const { questions, route, key } = asked;
+    const fields: AskField[] = questions.map((each, at) => ({
+        name: `q${at + 1}`,
+        label: each.question,
+        header: each.header,
+        choices: each.options,
+        ...(each.multiple ? { multiple: true } : {}),
+        other: true,
+        placeholder: "Or type your own answer",
+    }));
+    // A bot often runs with nobody watching (mail, a schedule, a group round), and nobody reads a worker's chat: its
+    // question waits as long as its approvals do, then it goes on without the answer. Pi's own sessions wait.
+    const bot = host.botOf(api.conversationId);
+    const name = bot?.name ?? "Pi";
+    const routed = route?.work !== undefined;
+    const answer = await escalate(host, api, context, {
+        id: routed ? `${api.taskId}:${api.callId}:${key}` : `${api.taskId}:${api.callId}`,
+        ...(routed ? { memoKey: `${key}.decision` } : {}),
+        route,
+        card: {
+            tool: "ask",
+            subject: `${name} asks`,
+            // The questions: what a tile, a row in Needs you, and a notification show.
+            reason: questions.map((each) => each.question).join(" · "),
+            // Each question has its header as a chip: the title names who asks.
+            form: { title: `${name} asks`, fields, submit: "Send" },
+        },
+        expires: bot !== undefined || route?.provenance === "worker",
+        ...(routed ? { recheck: () => askRoute(host, api.conversationId) } : {}),
+    });
+    const values = answer.allow ? answer.values : undefined;
+
+    if (values === undefined) {
+        return { text: answer.by === NOBODY_IN_TIME ? UNANSWERED : DECLINED };
+    }
+
+    const answers = questions.map((each, at) => {
+        const field = fields[at]!;
+        const value = values[field.name] ?? "";
+
+        return {
+            header: each.header,
+            question: each.question,
+            answer: pickedLabels(field, value)?.join("; ") ?? `Other: "${flat(value)}"`,
+        };
+    });
+
+    return { text: answers.map((each) => `${each.header}: ${each.answer}`).join("\n"), answers };
+}
+
 export default function createAsk(host: NadiHost) {
     const ask = defineTool({
         name: "ask",
@@ -94,90 +180,16 @@ export default function createAsk(host: NadiHost) {
         // The card's id comes from the call: after a restart, the same card asks again, unless the answer is in the memo.
         replay: "safe",
         execute: async (args, api, context) => {
-            // A subagent works for another agent: nobody reads its chat. Its session has no `ask` (`subagents.ts`), but
-            // one started before that has.
-            if (host.isSubagent(api.conversationId)) {
-                throw new Error(
-                    "A subagent cannot ask the person: put the question in your report.",
-                );
-            }
-
             const questions = askQuestions(args.questions);
-            let reply = await api.memo<Reply>("pocket.ask", context);
-
-            if (reply === undefined) {
-                const fields: AskField[] = questions.map((each, at) => ({
-                    name: `q${at + 1}`,
-                    label: each.question,
-                    header: each.header,
-                    choices: each.options,
-                    ...(each.multiple ? { multiple: true } : {}),
-                    other: true,
-                    placeholder: "Or type your own answer",
-                }));
-                const id = `${api.taskId}:${api.callId}`;
-                // A bot often runs with nobody watching (mail, a schedule, a group round): its question waits as long
-                // as its approvals do, then the bot goes on without the answer. Pi's own sessions wait for the person.
-                const bot = host.botOf(api.conversationId);
-                const timer = bot === undefined ? undefined : denyInTime(host.approvals, id);
-
-                let answer;
-
-                try {
-                    answer = await host.approvals.request(
-                        {
-                            id,
-                            conversationId: api.conversationId,
-                            taskId: api.taskId,
-                            callId: api.callId,
-                            tool: "ask",
-                            subject: `${bot?.name ?? "Pi"} asks`,
-                            // The questions: what a tile, a row in Needs you, and a notification show.
-                            reason: questions.map((each) => each.question).join(" · "),
-                            createdAt: Date.now(),
-                            form: {
-                                // Each question has its header as a chip: the title names who asks.
-                                title: `${bot?.name ?? "Pi"} asks`,
-                                fields,
-                                submit: "Send",
-                            },
-                        },
-                        context,
-                    );
-                } finally {
-                    clearTimeout(timer);
-                }
-
-                const values = answer.values;
-                const answers =
-                    answer.allow && values !== undefined
-                        ? questions.map((each, at) => {
-                              const field = fields[at]!;
-                              const value = values[field.name] ?? "";
-
-                              return {
-                                  header: each.header,
-                                  question: each.question,
-                                  answer:
-                                      pickedLabels(field, value)?.join("; ") ??
-                                      `Other: "${flat(value)}"`,
-                              };
-                          })
-                        : undefined;
-
-                reply = await api.memo<Reply>(
-                    "pocket.ask",
-                    answers === undefined
-                        ? { text: answer.by === NOBODY_IN_TIME ? UNANSWERED : DECLINED }
-                        : {
-                              text: answers
-                                  .map((each) => `${each.header}: ${each.answer}`)
-                                  .join("\n"),
-                              answers,
-                          },
+            const route = await askRoute(host, api.conversationId);
+            const key = askKey(questions, route);
+            const reply =
+                (await api.memo<Reply>(key, context)) ??
+                (await api.memo<Reply>(
+                    key,
+                    await askOwner(host, { questions, route, key }, api, context),
                     context,
-                );
-            }
+                ))!;
 
             return {
                 output: [{ type: "text" as const, text: reply.text }],

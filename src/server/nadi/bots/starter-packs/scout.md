@@ -7,6 +7,7 @@ tools:
         find,
         grep,
         ls,
+        codemode,
         ask,
         artifact,
         report_feedback,

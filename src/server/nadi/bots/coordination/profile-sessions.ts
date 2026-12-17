@@ -35,11 +35,11 @@ import { requireOwner } from "../owner.ts";
 import { agentFileModel, checkAgentFileFolder } from "../../agent-files/agent-files.ts";
 import {
     computerFallbackNotice,
-    delegationFolder,
     freshProfileCwd,
     noticeComputerFallback,
     profileStartCwd,
 } from "../bot-workspaces.ts";
+import { resolveTaskFolder } from "./worker-context.ts";
 import {
     profileModelChoice,
     sameDelegationSelector,
@@ -268,6 +268,21 @@ async function bindRoutineStart(tx: Tx, meta: SessionMeta, id: ConversationId, r
     meta.routineRun = { home, schedule, key };
 }
 
+/** A fresh chat's folder: a hand-off's task folder, placed on the profile's side, else the bot's own. */
+async function startPlace(
+    app: NadiApp,
+    spec: Awaited<ReturnType<typeof definition>>,
+    folder: string | undefined,
+) {
+    if (folder === undefined) {
+        return { cwd: await freshProfileCwd(app, spec.bot, spec.anchorCwd, spec.computerFolder) };
+    }
+
+    const placement = await resolveTaskFolder(app, spec.bot, spec.anchorCwd, folder);
+
+    return { cwd: placement.folder, placement };
+}
+
 export async function startProfileSession(
     app: NadiApp,
     user: User,
@@ -284,7 +299,7 @@ export async function startProfileSession(
         origin?: StartOrigin;
         interactiveDraft?: DraftModelInput;
         selector?: DelegationSelector;
-        /** A checked Host project folder to start a delegated chat in (`delegationFolder`). */
+        /** A project folder to start a delegated chat in, checked on the profile's side (`resolveTaskFolder`). */
         folder?: string;
         samskaraOff?: boolean;
         /** Marks the chat and binds a scheduled occurrence in the create commit. */
@@ -312,10 +327,7 @@ export async function startProfileSession(
 
     const readInstructions = async () => (await app.agentState(source))?.instructions;
     const spec = await definition(app, app.sessionMeta(source), readInstructions, origin, source);
-    const cwd =
-        folder === undefined
-            ? await freshProfileCwd(app, spec.bot, spec.anchorCwd, spec.computerFolder)
-            : delegationFolder(app, spec.bot, spec.anchorCwd, folder);
+    const { cwd, placement } = await startPlace(app, spec, folder);
     let delegationPick: DelegationPick | undefined;
 
     try {
@@ -323,6 +335,7 @@ export async function startProfileSession(
             currentOwner(app, actor),
             { cwd, title: spec.bot.name },
             {
+                placement,
                 instructions: spec.instructions,
                 profileModel: spec.profileModel,
                 delegationSelector: selector,

@@ -39,6 +39,7 @@ import {
     type ToolRegistration,
     type ToolTaskCheckpoint,
 } from "@earendil-works/pi-durable";
+import { CodemodeStoreDoc as NativeStoreDoc } from "@earendil-works/pi-durable/codemode";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj, str } from "@earendil-works/pi-schema";
 import { Browsers } from "../../../src/server/browser.ts";
@@ -756,6 +757,10 @@ async function assertDeadline(t: TestContext, requested: number, applied: number
     const facts = editFacts(result);
 
     assert.match(result.text, /Script timed out: its deadline passed while it was interrupted/);
+    assert.equal(
+        result.text.includes(`requested ${requested} ms, capped to effective ${applied} ms`),
+        requested > applied,
+    );
     assert.equal(facts?.kind, "toolResult");
     assert.deepEqual(facts.details, {
         calls: [{ name: "write", status: "ok", path: finishedPath }],
@@ -763,7 +768,9 @@ async function assertDeadline(t: TestContext, requested: number, applied: number
 }
 
 test("the capped deadline is durable and expires across reopen; shorter options remain intact", async (t) => {
-    await t.test("cap two minutes to one", (sub) => assertDeadline(sub, 120_000, 60_000));
+    await t.test("cap four minutes to the default three", (sub) =>
+        assertDeadline(sub, 240_000, 180_000),
+    );
     await t.test("honor a shorter timeout", (sub) => assertDeadline(sub, 10_000, 10_000));
     await t.test(
         "recover a published artifact after a global call shifts nested IDs",
@@ -830,6 +837,90 @@ test("native store values survive successful scripts and a failing script does n
     assert.deepEqual(
         await runtime.harness.snapshot(CodemodeStoreDoc, runtime.conversation.id, context),
         { values: { count: 100 } },
+    );
+});
+
+test("storeStats counts the committed store as store() does, and a nearly full store names its largest keys", async (t) => {
+    const runtime = await fixture(t);
+    const big = "x".repeat(900_000);
+
+    await runtime.harness.commit(async (tx) => {
+        Object.assign((await tx.doc(NativeStoreDoc, runtime.conversation.id)).values, {
+            count: 100,
+            big,
+        });
+    }, context);
+    await (await runtime.submit('store("later", 1); return await storeStats();')).wait(context);
+    const result = await resultOf(runtime.conversation);
+    const [json, note] = result.text.split("Output:\n")[1]!.trim().split("\n");
+    const bigChars = 3 + JSON.stringify(big).length;
+
+    assert.deepEqual(JSON.parse(json!), {
+        totalChars: bigChars + 8,
+        limitChars: 1_048_576,
+        keyCount: 2,
+        keys: [
+            { key: "big", chars: bigChars },
+            { key: "count", chars: 8 },
+        ],
+    });
+    assert.match(
+        note!,
+        /\d+ of 1048576 characters used\. Largest keys: "big" \d+, "count" 8, "later" 6\. Prune with store\(key, undefined\)/,
+    );
+});
+
+test("approval waits pause the script clock and move its deadline, so a later nested call runs", async (t) => {
+    const app = await openApp(scriptedModel(route));
+
+    t.after(() => app.close());
+    app.guard.judge = async (name, args) =>
+        name === "bash" && args.command === "echo gated"
+            ? {
+                  subject: "echo gated",
+                  decision: { action: "ask", source: "test", reason: "test approval" },
+              }
+            : undefined;
+    await app.setExtensionEnabled(owner(app), "guard.ts", true);
+    const id = await newSession(app);
+    const run = say(
+        app,
+        id,
+        `// @options: {"timeout_ms": 1500}
+        text(await tools.bash({command:"echo gated"})); text(await tools.bash({command:"echo after"}));`,
+    );
+
+    await until(() => app.approvals.forConversation(id).length === 1, "the nested call to ask");
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    assert.ok(await app.answerApproval(app.approvals.forConversation(id)[0]!.id, true, owner(app)));
+    await run;
+    const result = await resultOf(await app.conversation(id));
+
+    // Admitted although its unmoved deadline passed a second before.
+    assert.equal(result.isError, false, result.text);
+    assert.match(result.text, /gated[\s\S]*after/);
+});
+
+test("the script clock still times out a nested call that never returns", async (t) => {
+    const hangs = defineTool({
+        name: "hangs",
+        description: "Never returns",
+        parameters: obj({}),
+        execute: (_args, _api, ctx) => wait(new Promise<void>(() => {}), ctx).then(() => ({})),
+    });
+    const runtime = await fixture(t, {
+        extensions: [defineExtension({ name: "test-hangs", tools: [hangs] })],
+    });
+
+    await (
+        await runtime.submit('// @options: {"timeout_ms": 300}\nawait tools.hangs({});')
+    ).wait(context);
+    const result = await resultOf(runtime.conversation);
+
+    assert.equal(result.isError, true);
+    assert.match(
+        result.text,
+        /Script timed out: Execution timed out after \d+ ms \(approval waits not counted\)/,
     );
 });
 

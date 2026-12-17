@@ -35,7 +35,12 @@ import { ConfigStore } from "../../../src/server/runtime/config.ts";
 import { createHandler } from "../../../src/server/http.ts";
 import { SessionsDoc, SubagentsDoc } from "../../../src/server/storage/docs.ts";
 import { startProfileSession } from "../../../src/server/nadi/bots/coordination/profile-sessions.ts";
-import { MAX_LINE } from "../../../src/server/nadi/external-history/bounds.ts";
+import {
+    DEADLINE_MS,
+    HistoryBudget,
+    MAX_LINE,
+    PROBE_DEADLINE_MS,
+} from "../../../src/server/nadi/external-history/bounds.ts";
 import { externalRead, externalSearch } from "../../../src/server/nadi/external-history/engine.ts";
 import {
     grantSources,
@@ -1843,3 +1848,43 @@ function inotifyOnly() {
 function eh0Only() {
     return { skip: process.platform !== "linux" && "fixture uses the Linux EH0 exporter" };
 }
+
+test("external history uses 10s search deadline vs 3s probe deadline and distinguishes expired/evicted JSONL cursors", async () => {
+    assert.equal(PROBE_DEADLINE_MS, 3_000);
+    assert.equal(DEADLINE_MS, 10_000);
+    assert.ok(new HistoryBudget().remainingMs > PROBE_DEADLINE_MS);
+    assert.ok(new HistoryBudget(undefined, PROBE_DEADLINE_MS).remainingMs <= PROBE_DEADLINE_MS);
+
+    const pi = folder();
+    const project = join(pi, "--synthetic-cursor--");
+
+    mkdirSync(project);
+
+    for (let i = 0; i < 105; i++) {
+        transcript(join(project, `${i}.jsonl`), [
+            record("user", i === 104 ? "tail needle" : "miss"),
+        ]);
+    }
+
+    const f = engineFixture(pi);
+    const args = { query: "tail needle", project: "/synthetic/cursor" };
+    const first = page(await externalSearch(f.host, f.api, args));
+
+    assert.ok(first.nextCursor);
+    await externalSearch(f.host, f.api, { ...args, cursor: first.nextCursor });
+
+    // Reusing a consumed/evicted cursor returns the distinct cursor-expired error, while malformed stays invalidHandle.
+    const expiredPage = page(
+        await externalSearch(f.host, f.api, { ...args, cursor: first.nextCursor }),
+    );
+
+    assert.equal(expiredPage.truncated, true);
+    assert.match(
+        JSON.stringify(expiredPage.sources),
+        /External history cursor expired or was evicted; start a new search without cursor\./,
+    );
+    await assert.rejects(
+        externalSearch(f.host, f.api, { ...args, cursor: "not-a-valid-cursor" }),
+        /Invalid or expired external history handle\./,
+    );
+});

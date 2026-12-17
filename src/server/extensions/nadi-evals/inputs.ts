@@ -96,8 +96,12 @@ export async function readBounded(path: string, maxBytes: number, expectedIdenti
     }
 }
 
-function excludedPath(paths: readonly string[], path: string, subtree = false) {
-    return paths.some((entry) => inside(entry, path) || (subtree && inside(path, entry)));
+export function evaluatorPaths({ evaluatorOnly = [] }: { evaluatorOnly?: string[] }) {
+    return ["evaluator", ...evaluatorOnly];
+}
+
+export function excludedPath(paths: readonly string[], path: string, subtree = false) {
+    return paths.find((entry) => inside(entry, path) || (subtree && inside(path, entry)));
 }
 
 function sourceExclusions(paths: string[], roots: string[], origins: InputOrigin[]) {

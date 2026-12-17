@@ -401,6 +401,29 @@ async function runAuthorizedRead(
     return toolText(sanitizeJsonPayload(result.stdout));
 }
 
+function profileWriteRefusal(args: string[], reason: string, message = "") {
+    const failure = formatReadFailure(reason, message);
+
+    if (args[0] !== "update" || reason !== "exit") {
+        return failure;
+    }
+
+    const hint =
+        "Pass the full card ID returned by samsk_search or samsk_get for this bot's profile.";
+    const id = args[1] ?? "";
+
+    if (/\b(unknown id|not found|ambiguous id)\b/i.test(message)) {
+        return hint;
+    }
+
+    // Scoped updates report the same refusal for absent and out-of-scope IDs.
+    if (message.includes(`card ${id} is outside scope`)) {
+        return /^m-[0-9a-f]{1,15}$/i.test(id) ? hint : `${failure} ${hint}`;
+    }
+
+    return failure;
+}
+
 async function runAuthorizedProfileWrite(
     host: NadiHost,
     isAlive: () => boolean,
@@ -429,16 +452,12 @@ async function runAuthorizedProfileWrite(
         signal.throwIfAborted();
     }
 
-    const result = await runSamskaraCli(
-        buildArgs(before.target, before.target.profile, supportsIndex),
-        env,
-        before.target.home,
-        signal,
-    );
+    const args = buildArgs(before.target, before.target.profile, supportsIndex);
+    const result = await runSamskaraCli(args, env, before.target.home, signal);
 
     if (!result.ok) {
         if (isDeterministicPreWriteRefusal(result.reason, result.message) && !signal?.aborted) {
-            return toolText(formatReadFailure(result.reason, result.message));
+            return toolText(profileWriteRefusal(args, result.reason, result.message));
         }
 
         onMutate();

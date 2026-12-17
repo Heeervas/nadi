@@ -1467,3 +1467,430 @@ test(
         );
     },
 );
+
+function clutteredLineageTree(rootId: number, currentId: number) {
+    const now = Date.now();
+    const settled = Array.from({ length: 8 }, (_, idx) => ({
+        id: 995_000 + idx,
+        nodeKey: `delegation:settled-${idx}`,
+        delegationId: `settled-${idx}`,
+        botName: "Worker",
+        title: `Settled ${idx + 1}`,
+        edge: "delegation",
+        state: "idle",
+        taskState: "Returned",
+        at: now - (idx + 1) * 10_000,
+        children: [],
+    }));
+
+    return {
+        currentId,
+        root: {
+            id: rootId,
+            nodeKey: `session:${rootId}`,
+            title: "Owner chat",
+            edge: "root",
+            state: "idle",
+            children: [
+                ...settled,
+                {
+                    id: 995_200,
+                    nodeKey: "delegation:active-work",
+                    delegationId: "active-work",
+                    botName: "Worker",
+                    title: "Active work",
+                    edge: "delegation",
+                    state: "working",
+                    taskState: "Running",
+                    at: now - 500_000,
+                    children: [],
+                },
+                {
+                    id: 995_201,
+                    nodeKey: "delegation:review-me",
+                    delegationId: "review-me",
+                    botName: "Worker",
+                    title: "Needs review",
+                    edge: "delegation",
+                    state: "idle",
+                    taskState: "Returned",
+                    reviewPending: true,
+                    at: now - 600_000,
+                    children: [],
+                },
+                // Duplicate linked + delegation targeting currentId should fold into one node preserving currentId.
+                {
+                    id: currentId,
+                    nodeKey: `linked:${currentId}`,
+                    title: "Current linked",
+                    edge: "linked",
+                    state: "idle",
+                    at: now - 700_000,
+                    children: [],
+                },
+                {
+                    id: currentId,
+                    nodeKey: "delegation:current-dup",
+                    delegationId: "current-dup",
+                    botName: "Worker",
+                    title: "Current delegation",
+                    edge: "delegation",
+                    state: "idle",
+                    taskState: "Returned",
+                    at: now - 650_000,
+                    children: [],
+                },
+            ],
+        },
+        counts: { delegations: 11, linked: 1, forks: 0, subagents: 0, hosts: 0 },
+    };
+}
+
+async function openClutteredPopover(rootId: number, currentId: number) {
+    await page.navigate(`${base}/s/${currentId}`);
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify(document.querySelector('.composer textarea') !== null)`,
+            ),
+        "session ready",
+    );
+    await stubLineage(clutteredLineageTree(rootId, currentId));
+    await page.evaluate(
+        `(await import("/sessions/stream/store.js")).store.set({ sessionsRevision: Date.now() }); 1`,
+    );
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify(document.querySelector('[data-part="lineage-strip"]') !== null)`,
+            ),
+        "cluttered strip ready",
+    );
+    await page.click({ selector: '[data-part="lineage-strip"]' });
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify(document.querySelector('[data-part="lineage-completed-toggle"]') !== null)`,
+            ),
+        "completed toggle shown",
+    );
+}
+
+test(
+    "lineage bar pins active/review/spine + 5 newest settled siblings, folds linked+delegation duplicates, and toggles +N completed cleanly on mobile",
+    real,
+    async () => {
+        const rootId = Number(await newSession(ui.app));
+        const currentId = Number(await newSession(ui.app));
+        const otherId = Number(await newSession(ui.app));
+
+        await page.setViewport(VIEWPORTS.mobile);
+        await openClutteredPopover(rootId, currentId);
+
+        const collapsed = await inPage<{
+            keys: string[];
+            toggleText: string;
+            overflow: boolean;
+            currentMarked: boolean;
+        }>(`
+            const keys = [...document.querySelectorAll('.lineage-tree [data-node-key]')].map((el) => el.dataset.nodeKey);
+            const toggleText = document.querySelector('[data-part="lineage-completed-toggle"]').textContent.trim();
+            const pop = document.querySelector('[data-part="lineage-popover"]');
+            const overflow = pop.scrollWidth > pop.clientWidth + 1;
+            const currentMarked = document.querySelector('[data-node-key="delegation:current-dup"] [aria-current="page"]') !== null;
+            return JSON.stringify({ keys, toggleText, overflow, currentMarked });
+        `);
+
+        assert.equal(collapsed.toggleText, "+3 completed");
+        assert.equal(collapsed.overflow, false);
+        assert.equal(collapsed.currentMarked, true);
+        assert.ok(!collapsed.keys.includes(`linked:${currentId}`));
+        assert.ok(collapsed.keys.includes("delegation:active-work"));
+        assert.ok(collapsed.keys.includes("delegation:review-me"));
+        assert.ok(collapsed.keys.includes("delegation:settled-0"));
+        assert.ok(collapsed.keys.includes("delegation:settled-4"));
+        assert.ok(!collapsed.keys.includes("delegation:settled-5"));
+
+        await page.click({ selector: '[data-part="lineage-completed-toggle"]' });
+        await until(
+            () =>
+                inPage<boolean>(
+                    `return JSON.stringify(document.querySelector('[data-node-key="delegation:settled-7"]') !== null)`,
+                ),
+            "older settled expanded",
+        );
+        assert.equal(
+            await inPage<string>(
+                `return JSON.stringify(document.querySelector('[data-part="lineage-completed-toggle"]').textContent.trim())`,
+            ),
+            "Hide completed",
+        );
+
+        await openClutteredPopover(rootId, otherId);
+        assert.equal(
+            await inPage<string>(
+                `return JSON.stringify(document.querySelector('[data-part="lineage-completed-toggle"]').textContent.trim())`,
+            ),
+            "+3 completed",
+        );
+    },
+);
+
+function unifiedTreeFixture(rootId: number, activeWtId: number, releasedWtId: number) {
+    return {
+        currentId: rootId,
+        root: {
+            id: rootId,
+            nodeKey: `session:${rootId}`,
+            title: "Lead chat",
+            edge: "root",
+            state: "idle",
+            children: [
+                {
+                    id: 997_001,
+                    nodeKey: "subagent:997001",
+                    title: "scout-1",
+                    edge: "subagent",
+                    state: "working",
+                    place: "Computer",
+                    folder: "/workspace/nadi",
+                    cost: 0.05,
+                    memory: "read",
+                    subagent: {
+                        name: "scout-1",
+                        busy: true,
+                        asked: "Scan routes",
+                        askedAt: Date.now() - 4000,
+                    },
+                    children: [],
+                },
+                {
+                    id: activeWtId,
+                    nodeKey: `session:${activeWtId}`,
+                    title: "Build tree UX",
+                    edge: "linked",
+                    state: "idle",
+                    children: [],
+                },
+                {
+                    id: releasedWtId,
+                    nodeKey: `session:${releasedWtId}`,
+                    title: "Old worktree",
+                    edge: "linked",
+                    state: "idle",
+                    children: [],
+                },
+                {
+                    id: 997_004,
+                    nodeKey: "delegation:rec-bot-1",
+                    delegationId: "rec-bot-1",
+                    botName: "Reviewer",
+                    title: "Audit diff",
+                    edge: "delegation",
+                    state: "idle",
+                    place: "Host",
+                    folder: "/work/nadi",
+                    cost: 0.08,
+                    permissions: ["read", "grep"],
+                    preview: "Review unified tree",
+                    children: [],
+                },
+            ],
+        },
+        counts: {
+            forks: 0,
+            linked: 2,
+            delegations: 1,
+            subagents: 1,
+            hosts: 0,
+            waiting: 0,
+            working: 1,
+            failed: 0,
+        },
+    };
+}
+
+async function setupUnifiedTree(rootId: number, activeWtId: number, releasedWtId: number) {
+    await page.setViewport(DESKTOP);
+    await page.navigate(`${base}/s/${rootId}`);
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify(document.querySelector('.composer textarea') !== null)`,
+            ),
+        "lead session ready",
+    );
+    await stubLineage(unifiedTreeFixture(rootId, activeWtId, releasedWtId));
+    await page.evaluate(`
+        const prev = window.fetch;
+        window.__actions = [];
+        window.fetch = (input, init) => {
+            const url = String(input);
+            if (init?.method === "POST" && (/\\/(submit|worktree|abort)$/).test(url)) {
+                window.__actions.push({ url, body: init.body ? JSON.parse(init.body) : {} });
+                return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+            }
+            return prev(input, init);
+        };
+        const { store } = await import("/sessions/stream/store.js");
+        const extra = [
+            {
+                id: ${activeWtId},
+                title: "Build tree UX",
+                cwd: "/work/nadi",
+                updatedAt: Date.now(),
+                placement: { env: "host", folder: "/work/nadi" },
+                linkedFrom: { id: ${rootId}, role: "builder" },
+                worktree: { branch: "feat/unified-tree", source: "/work/nadi" },
+                samskaraOff: true,
+                spent: 0.42,
+            },
+            {
+                id: ${releasedWtId},
+                title: "Old worktree",
+                cwd: "/work/nadi",
+                updatedAt: Date.now() - 1000,
+                placement: { env: "host", folder: "/work/nadi" },
+                linkedFrom: { id: ${rootId} },
+                worktree: { branch: "feat/old", source: "/work/nadi", release: "released" },
+            },
+        ];
+        store.set((s) => ({ sessions: [...s.sessions, ...extra], sessionsRevision: s.sessionsRevision + 1 }));
+        1
+    `);
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify(document.querySelector('[data-part="lineage-strip"]') !== null)`,
+            ),
+        "unified strip ready",
+    );
+    await page.click({ selector: '[data-part="lineage-strip"]' });
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify(document.querySelector('[data-node-key="session:${activeWtId}"]') !== null)`,
+            ),
+        "unified popover open",
+    );
+}
+
+async function verifyUnifiedInteractions(activeWtId: number) {
+    await page.click({
+        selector: '[data-node-key="delegation:rec-bot-1"] [data-part="lineage-details-toggle"]',
+    });
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify(document.querySelector('[data-node-key="delegation:rec-bot-1"] [data-part="lineage-drawer"]') !== null)`,
+            ),
+        "bot drawer expanded",
+    );
+    const drawerText = await inPage<string>(
+        `return JSON.stringify(document.querySelector('[data-node-key="delegation:rec-bot-1"] [data-part="lineage-drawer"]').textContent.replace(/\\s+/g, " ").trim())`,
+    );
+
+    assert.match(drawerText, /Permissions.*read, grep/);
+    assert.match(drawerText, /Cost.*\$0\.08/);
+
+    await page.click({
+        selector: `[data-node-key="session:${activeWtId}"] [data-part="lineage-reply"]`,
+    });
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify(document.querySelector('[data-part="lineage-reply-bar"] input') !== null)`,
+            ),
+        "reply bar open",
+    );
+    await page.evaluate(`
+        const input = document.querySelector('[data-part="lineage-reply-bar"] input');
+        input.value = "Looks good, ship tests";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        1
+    `);
+    await page.click({ selector: '[data-part="lineage-reply-bar"] button[type="submit"]' });
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify(window.__actions.some((a) => a.url.endsWith("/api/c/${activeWtId}/submit") && a.body.text === "Looks good, ship tests"))`,
+            ),
+        "reply posted to c/:id/submit",
+    );
+
+    await page.click({
+        selector: `[data-node-key="session:${activeWtId}"] [data-part="lineage-accept"]`,
+    });
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify(window.__actions.some((a) => a.url.endsWith("/api/c/${activeWtId}/worktree") && a.body.remove === true))`,
+            ),
+        "accept posted to c/:id/worktree",
+    );
+
+    await page.setViewport(VIEWPORTS.mobile);
+    await page.click({
+        selector: `[data-node-key="session:${activeWtId}"] [data-part="lineage-details-toggle"]`,
+    });
+    await until(
+        () =>
+            inPage<boolean>(
+                `return JSON.stringify(document.querySelector('[data-node-key="session:${activeWtId}"] [data-part="lineage-drawer-accept"]') !== null)`,
+            ),
+        "mobile drawer shows Accept worktree",
+    );
+    const mobileOverflow = await inPage<boolean>(`
+        const pop = document.querySelector('[data-part="lineage-popover"]');
+        return JSON.stringify(pop.scrollWidth > pop.clientWidth + 1);
+    `);
+
+    assert.equal(mobileOverflow, false, "no horizontal overflow at 390px");
+}
+
+test(
+    "unified delegated tree shows Quick/Session/Bot, env, branch, cost, read-only badge, expandable details, reply and accept",
+    real,
+    async () => {
+        const rootId = Number(await newSession(ui.app));
+        const activeWtId = 997_002;
+        const releasedWtId = 997_003;
+
+        await setupUnifiedTree(rootId, activeWtId, releasedWtId);
+
+        const summary = await inPage<{
+            edges: string[];
+            ctxActive: string;
+            costActive: string;
+            readOnly: string | null;
+            releasedCanReply: boolean;
+            releasedCanAccept: boolean;
+            drawerAtRest: number;
+        }>(`
+            const edges = [...document.querySelectorAll('.lineage-tree .lineage-node-edge')].map((el) => el.textContent.trim());
+            const activeRow = document.querySelector('[data-node-key="session:${activeWtId}"]');
+            const relRow = document.querySelector('[data-node-key="session:${releasedWtId}"]');
+            return JSON.stringify({
+                edges,
+                ctxActive: activeRow.querySelector('[data-part="lineage-node-context"]')?.textContent.replace(/\\s+/g, " ").trim() ?? "",
+                costActive: activeRow.querySelector('[data-part="lineage-node-cost"]')?.textContent.trim() ?? "",
+                readOnly: relRow.querySelector('[data-part="lineage-node-readonly"]')?.textContent.trim() ?? null,
+                releasedCanReply: relRow.querySelector('[data-part="lineage-reply"]') !== null,
+                releasedCanAccept: relRow.querySelector('[data-part="lineage-accept"]') !== null,
+                drawerAtRest: document.querySelectorAll('[data-part="lineage-drawer"]').length,
+            });
+        `);
+
+        assert.ok(summary.edges.includes("Quick"));
+        assert.ok(summary.edges.includes("Session · builder"));
+        assert.ok(summary.edges.includes("Bot · Reviewer"));
+        assert.match(summary.ctxActive, /Host.*⎇ feat\/unified-tree/);
+        assert.equal(summary.costActive, "$0.42");
+        assert.equal(summary.readOnly, "Read-only");
+        assert.equal(summary.releasedCanReply, false);
+        assert.equal(summary.releasedCanAccept, false);
+        assert.equal(summary.drawerAtRest, 0);
+
+        await verifyUnifiedInteractions(activeWtId);
+    },
+);

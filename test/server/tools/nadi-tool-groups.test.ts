@@ -1170,6 +1170,10 @@ test("tool templates: a Save writes exactly the previewed patch, bound to its re
         /^nadi: \{[^\n]*tools: \[[^\n]*background[^\n]*\], toolGroups: null, excludeTools: null/m,
     );
     assert.ok((await offered(app, await fresh(app, id))).includes("write"));
+    // Full's Session tools read sessions; starting and messaging them stays the main bot's.
+    const fullAllows = await app.toolPolicies.allows(id, context);
+
+    assert.deepEqual([fullAllows("sessions"), fullAllows("session_start")], [true, false]);
     const linkOnly = readFileSync(path, "utf8");
     const { profileDefaults } = await received(await request(toolsPath));
 

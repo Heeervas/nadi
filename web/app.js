@@ -127,7 +127,7 @@ import { toggleDictation } from "./sessions/composer/voice.js";
 
 /** What changed in the session's folder: lines added and removed, and how many files. It opens Changes. */
 function ChangesButton() {
-    const { changes } = useChanges();
+    const { changes } = useChanges("badge");
     // Outside a repository Pi's edits are all there is to review (in one, they are what was committed since).
     const files = [...(changes?.files ?? []), ...(changes?.repo ? [] : (changes?.piOnly ?? []))];
 

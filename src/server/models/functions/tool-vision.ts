@@ -447,7 +447,7 @@ export function toolVisionHook(app: NadiApp) {
                 return undefined;
             }
 
-            const vision = imageVisionModel(app, visionModel, own);
+            const { model: vision, mismatch } = visionChoice(app, id, visionModel, own);
             const stub = includeAttachments
                 ? await inspectionStub(app, messages, api, context, visionMode, vision)
                 : undefined;
@@ -461,8 +461,8 @@ export function toolVisionHook(app: NadiApp) {
             const replace: ReplaceImage = async ({ type, mimeType, data }, path) => {
                 // Do not send attachment metadata to the auxiliary provider.
                 const image = { type, mimeType, data };
-                let reason = "no available image-capable vision model";
-                let label = "not available";
+                let reason = mismatch ? PROVIDER_MISMATCH : NO_VISION;
+                let label = mismatch ? PROVIDER_MISMATCH : "not available";
 
                 if (stub !== undefined && path !== undefined) {
                     return stub(path);
@@ -536,6 +536,49 @@ function imageVisionModel(app: NadiApp, spec: string | undefined, own: Model<Api
     return model?.input.includes("image") ? model : undefined;
 }
 
+/** Who serves a model: its provider, and the upstream a router names first in its ids (`spartan-route/codex/…`). */
+export function providerFamily(model: Model<Api>): string {
+    const slash = model.id.indexOf("/");
+
+    return slash > 0 ? `${model.provider}/${model.id.slice(0, slash)}` : model.provider;
+}
+
+const NO_VISION = "no available image-capable vision model";
+const NO_MODEL = "no image-capable vision model available";
+const PROVIDER_MISMATCH =
+    "the vision model is served by another provider than this chat's model, which cannot read images: give this bot its own vision model, or use an image-capable model";
+
+/** The vision model; across providers, without a bot's own, the chat's image model or none (`mismatch`). */
+function visionChoice(
+    app: NadiApp,
+    id: ConversationId,
+    spec: string | undefined,
+    own: Model<Api> | undefined,
+): { model?: Model<Api>; mismatch?: true } {
+    const model = imageVisionModel(app, spec, own);
+
+    if (app.isEvalConversation(id)) {
+        return { model };
+    }
+
+    const bot = app.bots.of(id);
+    const botVision =
+        bot?.file === undefined
+            ? undefined
+            : app.bots.boundAgentFile(bot)?.functionModels?.visionModel;
+
+    if (
+        model === undefined ||
+        own === undefined ||
+        botVision !== undefined ||
+        providerFamily(model) === providerFamily(own)
+    ) {
+        return { model };
+    }
+
+    return own.input.includes("image") ? { model: own } : { mismatch: true };
+}
+
 /**
  * The vision model, then the bot's own image-capable model when the owner keeps the `own` fallback. A configured vision
  * model that is not signed in is a denial, not a failure to retry elsewhere.
@@ -545,19 +588,20 @@ async function analysisModels(app: NadiApp, id: ConversationId) {
         return {
             first: imageVisionModel(app, app.trialEnvOptions(id)?.visionModel, undefined),
             second: undefined,
+            mismatch: undefined,
         };
     }
 
     const { visionModel } = functionModelsFor(app, id);
     const own = await ownModel(app, id);
-    const first = imageVisionModel(app, visionModel, own);
+    const { model: first, mismatch } = visionChoice(app, id, visionModel, own);
     const ownFallback =
         visionSettings(app).fallback === "own" &&
         first !== undefined &&
         own?.input.includes("image") === true &&
         modelName(own) !== modelName(first);
 
-    return { first, second: ownFallback ? own : undefined };
+    return { first, second: ownFallback ? own : undefined, mismatch };
 }
 
 /**
@@ -590,7 +634,7 @@ export function imageAnalyzer(app: NadiApp) {
         signal?: AbortSignal,
     ): Promise<VisionAnswer> => {
         const { timeoutMs } = visionFor(app, id);
-        const { first, second } = await analysisModels(app, id);
+        const { first, second, mismatch } = await analysisModels(app, id);
         const content: UserMessage["content"] = [
             { type: "text", text: `${ANALYZE_PROMPT}\n\nQuestion: ${question}` },
             image,
@@ -630,7 +674,7 @@ export function imageAnalyzer(app: NadiApp) {
         };
 
         if (first === undefined) {
-            return { ok: false, reason: "no image-capable vision model available" };
+            return { ok: false, reason: mismatch ? PROVIDER_MISMATCH : NO_MODEL };
         }
 
         const answer = await dispatch(first, false);
@@ -644,7 +688,7 @@ export function imageAnalyzer(app: NadiApp) {
 }
 
 /**
- * The bytes of an upload this conversation received (`workspace.uploadDirectory`), by its unique file name; undefined
+ * The bytes of an upload this conversation received, including uploads retained for forks; undefined
  * when there is no such upload. The server's own record, not message text, proves the upload is this conversation's.
  */
 export async function conversationUpload(
@@ -656,7 +700,13 @@ export async function conversationUpload(
         return undefined;
     }
 
-    const file = join(app.workspace.uploadDirectory(id), name);
+    const folder = app.managedStorage.uploadFolder(Number(id));
+
+    if (folder === undefined) {
+        return undefined;
+    }
+
+    const file = join(folder, name);
 
     try {
         const info = await lstat(file);

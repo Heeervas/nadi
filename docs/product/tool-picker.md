@@ -105,7 +105,7 @@ Permission rows describe `mail`, `intercomDirect`, `botSettings`, `sessionTools`
 | `core-coding`           | `read`, `write`, `edit`, `bash`                                                                        |
 | `research-web`          | `browser`                                                                                              |
 | `nadi-chat-tools`       | `ask`, `session_title`, `report_feedback`, `request_secret`, `list_secrets`, `write_dotenv`, `set_env` |
-| `nadi-subagent-tools`   | `subagent`, `team`                                                                                     |
+| `nadi-subagent-tools`   | `subagent` (the grant for `team`'s quick mode; `team` itself is picked explicitly)                     |
 | `nadi-memory-tools`     | `memory`                                                                                               |
 | `nadi-scheduling-tools` | `schedule`, `watch_pr`                                                                                 |
 | `nadi-artifact-tools`   | `artifact`                                                                                             |

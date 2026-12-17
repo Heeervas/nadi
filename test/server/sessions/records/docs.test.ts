@@ -51,9 +51,11 @@ nadi.program-effect conversation family history=latest fork=initial
 nadi.program-grant conversation family history=latest fork=initial
 nadi.request-speed conversation history=rewindable fork=asOf
 nadi.sidebar-layout session
+nadi.team-work conversation history=latest fork=initial
 nadi.tool-output conversation family history=latest fork=initial
 nadi.turn-grants conversation history=latest fork=initial
 nadi.user-attention session
+nadi.work-grants conversation history=latest fork=initial
 pocket.artifact-body conversation family history=latest fork=current
 pocket.artifacts conversation history=latest fork=current
 pocket.authors conversation history=latest fork=current

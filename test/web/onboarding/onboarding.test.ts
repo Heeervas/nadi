@@ -43,6 +43,7 @@ const {
     advanceOnboarding,
     closeOnboardingDone,
     connectHistory,
+    connectSkillFolders,
     emptyOnboarding,
     isReadOnlyStarter,
     saveOmPlacement,
@@ -54,6 +55,7 @@ const {
     advanceOnboarding: (step: string, action: string) => Promise<Record<string, unknown>>;
     closeOnboardingDone: () => void;
     connectHistory: (candidates: object[]) => Promise<boolean>;
+    connectSkillFolders: (candidates: object[]) => Promise<boolean>;
     emptyOnboarding: () => Record<string, unknown>;
     isReadOnlyStarter: (bot: { name?: string }) => boolean;
     saveOmPlacement: (placement: string) => Promise<Record<string, unknown>>;
@@ -495,4 +497,41 @@ test("Memory connects only new selections, preserves verified grants and never g
     const expected = { grants: [existing, { sourceId: "pi", pathDigest: "fresh" }] };
 
     assert.deepEqual(writes, [expected, expected]);
+});
+
+test("Om step connects only checked non-builtin skill folders via PUT /api/skill-folders", async () => {
+    const writes: unknown[] = [];
+
+    Object.assign(globalThis, {
+        __onbApi: async (path: string, body?: unknown, options?: { method?: string }) => {
+            assert.equal(path, "skill-folders");
+
+            if (options?.method === "PUT") {
+                writes.push(body);
+
+                return body;
+            }
+
+            return { revision: 3, folders: [{ path: "~/existing" }], limits: { max: 16 } };
+        },
+    });
+
+    assert.equal(
+        await connectSkillFolders([
+            { path: "~/.agents/skills", builtin: true, alreadyConfigured: true, checked: true },
+            { path: "~/.claude/skills", builtin: false, alreadyConfigured: true, checked: true },
+            { path: "~/.codex/skills", builtin: false, alreadyConfigured: false, checked: false },
+        ]),
+        false,
+    );
+    assert.equal(writes.length, 0);
+
+    assert.equal(
+        await connectSkillFolders([
+            { path: "~/.agents/skills", builtin: true, alreadyConfigured: true, checked: true },
+            { path: "~/.hermes/skills", builtin: false, alreadyConfigured: false, checked: true },
+        ]),
+        true,
+    );
+    assert.deepEqual(writes, [{ revision: 3, folders: ["~/existing", "~/.hermes/skills"] }]);
 });

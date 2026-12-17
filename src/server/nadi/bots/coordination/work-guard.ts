@@ -1,5 +1,11 @@
 /** Authorized cross-coordinator soft-guard for concurrent `(resourceKey, role)` workers. */
-import type { ConversationId, TaskId, Tx } from "@earendil-works/pi-durable";
+import {
+    type ConversationId,
+    type TaskId,
+    type Tx,
+    InboxDoc,
+    LiveDoc,
+} from "@earendil-works/pi-durable";
 import type { NadiApp } from "../../../app.ts";
 import type { User } from "../../../runtime/config.ts";
 import { blankAsUndefined } from "../../../runtime/optional-args.ts";
@@ -8,6 +14,8 @@ import { isDeletedInTx } from "../../../sessions/lifecycle/session-cleanup.ts";
 import { duration } from "../../../sessions/runs/background.ts";
 import { quoted } from "../../../sessions/runs/fence.ts";
 import { SessionsDoc, SubagentsDoc, type SubagentWork } from "../../../storage/docs.ts";
+import { posix } from "node:path";
+import { onComputer } from "../../computer/computer.ts";
 import { ownerOf } from "../owner.ts";
 import {
     DelegationsDoc,
@@ -23,11 +31,11 @@ export const WORK_ROLES = ["build", "review"] as const;
 export type WorkRole = (typeof WORK_ROLES)[number];
 
 const MAX_RESOURCE_KEY_CHARS = 256;
-const WORKTREE_SEGMENT = /^(.*?\/\.worktrees\/[^/]+)(?:\/|$)/;
+const WORKTREE_SEGMENT = /^(.*?\/(?:\.worktrees\/[^/]+|worktrees\/[a-z0-9-]+-[a-f0-9]{6}))(?:\/|$)/;
 const WORKTREE_PREFIX = "worktree:";
 
 export type WorkConflict = {
-    kind: "delegation" | "subagent";
+    kind: "delegation" | "subagent" | "linked session";
     id: string;
     label: string;
     targetChat: ConversationId;
@@ -54,7 +62,7 @@ type ConflictScope =
     | { kind: "local"; chat: ConversationId };
 
 /**
- * Derive a worktree resource key ONLY when `path` resolves inside a specific `/.worktrees/<slug>` checkout.
+ * Derive a worktree resource key for repository checkouts and Nadi-generated checkout names.
  * Never locks a shared repository root or arbitrary directory automatically.
  */
 export function worktreeResourceKey(path: string | undefined): string | undefined {
@@ -64,7 +72,9 @@ export function worktreeResourceKey(path: string | undefined): string | undefine
         return undefined;
     }
 
-    const canonical = canonicalHostPath(expandHome(trimmed)).replaceAll("\\", "/");
+    const canonical = onComputer(trimmed)
+        ? posix.normalize(trimmed)
+        : canonicalHostPath(expandHome(trimmed)).replaceAll("\\", "/");
     const match = WORKTREE_SEGMENT.exec(canonical);
 
     if (match === null) {
@@ -73,7 +83,7 @@ export function worktreeResourceKey(path: string | undefined): string | undefine
 
     const root = match[1]!;
 
-    return `${WORKTREE_PREFIX}${root}`;
+    return `${WORKTREE_PREFIX}${onComputer(trimmed) ? "computer" : "host"}:${root}`;
 }
 
 /** Normalize an explicit resource key (empty treated as absent), else auto-derive from a worktree path. */
@@ -87,18 +97,20 @@ export function resolveResourceKey(
         return worktreeResourceKey(fallbackPath);
     }
 
+    let key = trimmed;
+
     if (trimmed.startsWith(`${WORKTREE_PREFIX}/`) || trimmed.startsWith(`${WORKTREE_PREFIX}~/`)) {
         const rawPath = trimmed.slice(WORKTREE_PREFIX.length);
         const derived = worktreeResourceKey(rawPath);
 
-        if (derived !== undefined) {
-            return derived;
-        }
-
-        return `${WORKTREE_PREFIX}${canonicalHostPath(expandHome(rawPath)).replaceAll("\\", "/")}`;
+        key =
+            derived ??
+            (onComputer(rawPath)
+                ? `worktree:computer:${posix.normalize(rawPath)}`
+                : `worktree:host:${canonicalHostPath(expandHome(rawPath)).replaceAll("\\", "/")}`);
     }
 
-    return trimmed.slice(0, MAX_RESOURCE_KEY_CHARS);
+    return key.slice(0, MAX_RESOURCE_KEY_CHARS);
 }
 
 /** Infer `"build"` / `"review"` from `builder` / `reviewer` when a resource key is present, or use explicit role. */
@@ -260,7 +272,10 @@ function findReceiptConflict(
             continue;
         }
 
-        if (item.resourceKey === query.resourceKey && item.role === query.role) {
+        if (
+            resolveResourceKey(item.resourceKey) === query.resourceKey &&
+            item.role === query.role
+        ) {
             return {
                 kind: "delegation",
                 id,
@@ -388,7 +403,7 @@ async function scanChatSubagents(
 
     for (const [reporterKey, work] of Object.entries(subDoc.work ?? {})) {
         if (
-            work.resourceKey !== query.resourceKey ||
+            resolveResourceKey(work.resourceKey) !== query.resourceKey ||
             work.role !== query.role ||
             isSubagentExcluded(chat, work, query, reused) ||
             !(await workInScope(app, tx, scope, items, work))
@@ -431,6 +446,65 @@ function scopeFor(app: NadiApp, query: WorkConflictQuery): ConflictScope {
     return { kind: "local", chat: query.callerChat };
 }
 
+function privateLink(app: NadiApp, owner: User, chat: ConversationId, parent: ConversationId) {
+    return (
+        !app.sessionMeta(parent)?.groupRoom &&
+        app.isOwnerPrivateSession(owner, chat) &&
+        app.isOwnerPrivateSession(owner, parent)
+    );
+}
+
+/** Links convey no access: both ends must be private to this owner. */
+async function linkedConflict(
+    app: NadiApp,
+    tx: Tx,
+    owner: User,
+    query: WorkConflictQuery,
+    chats: ConversationId[],
+): Promise<WorkConflict | undefined> {
+    for (const [key, meta] of Object.entries((await tx.doc(SessionsDoc)).items)) {
+        const link = meta.linkedFrom;
+
+        if (!link || meta.worktree?.release || meta.groupRoom) {
+            continue;
+        }
+
+        const chat = asChatId(key);
+        const parent = asChatId(String(link.id));
+
+        if (!privateLink(app, owner, chat, parent)) {
+            continue;
+        }
+
+        if (!chats.includes(chat)) {
+            chats.push(chat);
+        }
+
+        if (
+            chat === query.callerChat ||
+            chat === query.sameTargetChat ||
+            (link.role ?? "build") !== query.role ||
+            worktreeResourceKey(meta.cwd) !== query.resourceKey
+        ) {
+            continue;
+        }
+
+        if ((await tx.doc(LiveDoc, chat)).run || (await tx.doc(InboxDoc, chat)).items.length) {
+            return {
+                kind: "linked session",
+                id: key,
+                label: key,
+                targetChat: chat,
+                ownerChat: parent,
+                role: query.role,
+                resourceKey: query.resourceKey,
+            };
+        }
+    }
+
+    return undefined;
+}
+
 /**
  * Shared authorized conflict lookup across active delegations and subagents in the caller's scope.
  * Never crosses Group/private boundaries, pre-join Group audiences, or unauthorized sessions.
@@ -440,6 +514,7 @@ export async function findWorkConflict(
     tx: Tx,
     query: WorkConflictQuery,
 ): Promise<WorkConflict | undefined> {
+    query = { ...query, resourceKey: resolveResourceKey(query.resourceKey) ?? query.resourceKey };
     const scope = scopeFor(app, query);
     const { items } = await tx.doc(DelegationsDoc);
     const scoped = await activeInScopeReceipts(app, tx, scope, items);
@@ -452,6 +527,15 @@ export async function findWorkConflict(
     }
 
     const chats = await chatsToScan(app, tx, scope, scoped, query.callerChat);
+
+    if (scope.kind === "owner") {
+        const linked = await linkedConflict(app, tx, scope.owner, query, chats);
+
+        if (linked) {
+            return linked;
+        }
+    }
+
     const scanCtx: SubagentScanContext = { scope, items, query, reused };
 
     for (const chat of chats) {
@@ -491,7 +575,7 @@ export function formatWorkConflict(
     }
 
     return (
-        `Active ${conflict.role} subagent ${quoted(conflict.id, 60)} (parent /s/${String(conflict.ownerChat)}, chat /s/${String(conflict.targetChat)}${elapsed}) ` +
+        `Active ${conflict.role} ${conflict.kind} ${quoted(conflict.id, 60)} (parent /s/${String(conflict.ownerChat)}, chat /s/${String(conflict.targetChat)}${elapsed}) ` +
         `already holds ${quoted(conflict.resourceKey, 200)}. ` +
         `Inspect its status or wait for it to finish; ` +
         `pass replace: true only to override explicitly (replace does not stop or prove the prior worker stopped).`

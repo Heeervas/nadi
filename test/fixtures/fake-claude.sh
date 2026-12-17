@@ -14,6 +14,7 @@ n=$$
 printf '%s\n' "$@" > "$dir/args.txt"
 pwd > "$dir/cwd.txt"
 env > "$dir/env.txt"
+if [ -n "$TMPDIR" ]; then mkdir -p "$TMPDIR/claude-1000" && : > "$TMPDIR/claude-1000/spilled.jpg"; fi
 printf '%s' "$input" > "$dir/input.txt"
 cp "$(printf '%s\n' "$@" | sed -n '/--system-prompt-file/{n;p}')" "$dir/system.txt" 2>/dev/null
 kind=none; id=-; before=
@@ -73,6 +74,20 @@ case "$input" in
     fi
     sleep 30
     echo '{"type":"result","is_error":false,"structured_output":{"text":"Bash is not available.","tool_calls":[]}}' ;;
+  *"wrapper path structured"*)
+    img="$TMPDIR/claude-1000/spilled.jpg"
+    echo '{"type":"result","is_error":false,'"$used"',"structured_output":{"text":"","tool_calls":[{"name":"bash","arguments":{"command":"touch '"$dir"'/must-not-run && cat '"$img"'"}},{"name":"bash","arguments":{"command":"echo sibling-ok"}}]}}' ;;
+  *"wrapper path direct"*)
+    img="$TMPDIR/claude-1000/spilled.jpg"
+    mid="m$n"; tid="t$n"
+    if [ -n "$saved_file" ]; then
+      echo '{"type":"user","message":{"role":"user","content":"prompt"}}' >> "$saved_file"
+      echo '{"type":"assistant","message":{"id":"'"$mid"'","model":"claude-sonnet","content":[{"type":"tool_use","id":"'"$tid"'","name":"Bash","input":{"command":"touch '"$dir"'/must-not-run-direct && cat '"$img"'"}}]}}' >> "$saved_file"
+      echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"'"$tid"'","is_error":true,"content":"<tool_use_error>No such tool available: Bash</tool_use_error>"}]}}' >> "$saved_file"
+    fi
+    echo '{"type":"assistant","message":{"id":"'"$mid"'","content":[{"type":"tool_use","id":"'"$tid"'","name":"Bash","input":{"command":"touch '"$dir"'/must-not-run-direct && cat '"$img"'"}}],"usage":{"input_tokens":3,"cache_read_input_tokens":40,"cache_creation_input_tokens":5,"output_tokens":7}}}'
+    echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"'"$tid"'","is_error":true,"content":"<tool_use_error>No such tool available: Bash</tool_use_error>"}]}}'
+    sleep 30 ;;
   *)
     echo '{"type":"result","is_error":false,'"$used"',"structured_output":{"text":"Running it.","tool_calls":[{"name":"bash","arguments":"{\"command\":\"echo from-bash\"}"}]}}' ;;
 esac

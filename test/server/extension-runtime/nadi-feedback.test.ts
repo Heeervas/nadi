@@ -277,7 +277,7 @@ test("unknown, mismatched, cross-session and inherited IDs fail with the same di
     await rejected(
         f.app,
         source,
-        "No unique recent failure for this tool. Pass callId or omit attachRecentFailure for a manual report.",
+        "Multiple recent failed calls found for this tool (rf1-ambiguous-a, rf1-ambiguous-b). Pass the exact callId, or omit attachRecentFailure for a manual report.",
     );
     assert.deepEqual(f.store.read().reports, []);
 });
@@ -663,7 +663,7 @@ test("candidate review regressions: structured set-cookie arrays and no-tool tur
     await rejected(
         f.app,
         id,
-        "No unique recent failure for this tool. Pass callId or omit attachRecentFailure for a manual report.",
+        "No recent failed call found for this tool. Pass callId if known, or omit attachRecentFailure for a manual report.",
     );
 });
 
@@ -734,7 +734,7 @@ test("candidate review regressions: cancelled Codemode rows and aborted calls ne
     );
     await assert.rejects(
         prepareFeedback(fakeHost, fakeApi, { ...draft, attachRecentFailure: true }, context),
-        /No unique recent failure/,
+        /No recent failed call found/,
     );
 
     // Blank optional sessionId/callId normalize to omitted, and retries in the current turn still
@@ -829,5 +829,72 @@ test("report_feedback allows manual environment/blocker reports with secret reda
     assert.match(
         fx.prompts.get("env blocker") ?? "",
         /environment\/credential\/silent-tool blockers/,
+    );
+});
+
+test("attachRecentFailure lists up to 5 verified callIds from the newest failing round when ambiguous", async () => {
+    const id = 1 as unknown as ConversationId;
+    const { prepareFeedback } =
+        await import("../../../src/server/nadi/feedback/feedback-verify.ts");
+    const calls = Array.from({ length: 7 }, (_, i) => ({
+        type: "toolCall" as const,
+        id: `call-${i + 1}`,
+        name: "read",
+        arguments: { path: "x" },
+    }));
+    const entries = [
+        {
+            id: 1,
+            conversationId: id,
+            kind: "pi.assistant",
+            model: [{ role: "assistant", content: [calls[0]] }],
+        },
+        {
+            id: 2,
+            conversationId: id,
+            kind: "pi.tool-result",
+            model: [
+                {
+                    role: "toolResult",
+                    toolCallId: "call-1",
+                    toolName: "read",
+                    isError: true,
+                    content: [],
+                },
+            ],
+        },
+        {
+            id: 3,
+            conversationId: id,
+            kind: "pi.assistant",
+            model: [{ role: "assistant", content: calls.slice(1) }],
+        },
+        ...calls.slice(1).map((c, idx) => ({
+            id: 4 + idx,
+            conversationId: id,
+            kind: "pi.tool-result",
+            model: [
+                {
+                    role: "toolResult",
+                    toolCallId: c.id,
+                    toolName: "read",
+                    isError: true,
+                    content: [],
+                },
+            ],
+        })),
+    ];
+    const fakeHost = { recentConversationEntries: async () => entries.toReversed() as never };
+    const fakeApi = {
+        conversationId: id,
+        taskId: 999 as never,
+        callId: "rf-multi",
+        getTask: async () => ({ input: { kind: "model" } }),
+        agent: async () => ({ tools: [], callable: [], deferred: [] }),
+    } as never;
+
+    await assert.rejects(
+        prepareFeedback(fakeHost, fakeApi, { ...draft, attachRecentFailure: true }, context),
+        /Multiple recent failed calls found for this tool \(call-2, call-3, call-4, call-5, call-6, \+1 more\)\./,
     );
 });

@@ -19,8 +19,9 @@ import {
 
 export const REFERENCE_ERROR =
     "Referenced tool call could not be verified in this session. Omit callId for a manual report.";
-const RECENT_ERROR =
-    "No unique recent failure for this tool. Pass callId or omit attachRecentFailure for a manual report.";
+const MISSING_RECENT_ERROR =
+    "No recent failed call found for this tool. Pass callId if known, or omit attachRecentFailure for a manual report.";
+const MAX_AMBIGUOUS_CALL_IDS = 5;
 
 type FeedbackArguments = {
     tool: string;
@@ -267,6 +268,20 @@ function selectExplicitCall(args: FeedbackArguments, all: Call[], live: Call[]):
     return call;
 }
 
+function ambiguousRecentError(calls: readonly Call[]): string {
+    const ids = [...new Set(calls.filter(validVerifiedCall).map(({ id }) => id))];
+
+    if (ids.length === 0) {
+        return MISSING_RECENT_ERROR;
+    }
+
+    const shown = ids.slice(0, MAX_AMBIGUOUS_CALL_IDS).join(", ");
+    const more =
+        ids.length > MAX_AMBIGUOUS_CALL_IDS ? `, +${ids.length - MAX_AMBIGUOUS_CALL_IDS} more` : "";
+
+    return `Multiple recent failed calls found for this tool (${shown}${more}). Pass the exact callId, or omit attachRecentFailure for a manual report.`;
+}
+
 function selectRecentFailure(args: FeedbackArguments, turns: Call[][][], live: Call[]): Call {
     const currentTurn = turns.at(-1) ?? [];
     const previousTurn = turns.at(-2) ?? [];
@@ -279,10 +294,19 @@ function selectRecentFailure(args: FeedbackArguments, turns: Call[][][], live: C
     const matches = windows
         .map((round) => round.filter((call) => call.failed && call.tool === args.tool))
         .find((calls) => calls.length > 0);
-    const call = matches?.length === 1 ? matches[0] : undefined;
+
+    if (!matches?.length) {
+        throw new Error(MISSING_RECENT_ERROR);
+    }
+
+    if (matches.length > 1) {
+        throw new Error(ambiguousRecentError(matches));
+    }
+
+    const call = matches[0];
 
     if (!validVerifiedCall(call)) {
-        throw new Error(RECENT_ERROR);
+        throw new Error(MISSING_RECENT_ERROR);
     }
 
     return call;

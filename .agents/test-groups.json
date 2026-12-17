@@ -677,7 +677,7 @@
                 "src/server/http/browser-routes.ts",
                 "src/server/extensions/browser.ts",
                 "src/server/access/browser-logins.ts",
-                "web/browser/{browser-panel,browser}.js",
+                "web/browser/{browser-panel,browser,input}.js",
                 "web/sessions/composer/browser-paste.js"
             ],
             "tests": [
@@ -828,6 +828,52 @@
             ],
             "tests": ["test/server/bots/agent-files/nadi-agent-file-raw.test.ts"]
         },
+        "worker-policy-escalation": {
+            "paths": [
+                "src/server/nadi/tools/{worker-policy,origin-escalation,capability-request,tool-policy,approvals}.ts",
+                "src/server/extensions/ask.ts",
+                "src/server/extensions/antigravity/launch-auth.ts",
+                "src/server/storage/docs.ts"
+            ],
+            "tests": [
+                "test/server/tools/worker-policy.test.ts",
+                "test/server/tools/origin-escalation.test.ts",
+                "test/server/tools/nadi-capability-request.test.ts"
+            ]
+        },
+        "worker-context": {
+            "paths": [
+                "src/server/nadi/bots/coordination/{worker-context,worker-admission}.ts",
+                "src/server/nadi/bots/bot-workspaces.ts",
+                "src/server/nadi/context/samskara-context.ts",
+                "src/server/extensions/{memory,prompt,subagents}.ts",
+                "src/server/storage/memory.ts",
+                "src/server/work/files/workspace.ts",
+                "src/server/sessions/lifecycle/linked-sessions.ts"
+            ],
+            "tests": [
+                "test/server/bots/coordination/worker-context.test.ts",
+                "test/server/bots/coordination/nadi-delegations.test.ts",
+                "test/server/tools/nadi-tool-policy.test.ts"
+            ]
+        },
+        "team-router": {
+            "paths": [
+                "src/server/nadi/bots/coordination/team-{actions,ops,reporter,router}.ts",
+                "src/server/extensions/agent-teams.ts",
+                "src/server/extensions/subagents.ts",
+                "src/server/sessions/lifecycle/linked-sessions.ts",
+                "src/server/nadi/bots/coordination/delegations.ts",
+                "src/server/nadi/bots/coordination/delegation-provenance.ts",
+                "src/server/work/code/worktrees.ts"
+            ],
+            "tests": [
+                "test/server/bots/coordination/team-router.test.ts",
+                "test/server/sessions/subagents/agent-teams.test.ts",
+                "test/server/sessions/lifecycle/linked-sessions.test.ts",
+                "test/server/bots/coordination/nadi-delegations.test.ts"
+            ]
+        },
         "bot-rename": {
             "paths": [
                 "src/server/http/api.ts",
@@ -908,7 +954,7 @@
                 "src/server/nadi/agent-files/{agent-file-edit,agent-files}.ts",
                 "src/server/nadi/bots/{bots,bot-settings,owner}.ts",
                 "src/server/nadi/tools/{policy-types,tool-policy}.ts",
-                "src/server/nadi/bots/coordination/{intercom,delegation-entries,delegation-provenance,delegations,group-activity,groups,profile-sessions,work-guard}.ts",
+                "src/server/nadi/bots/coordination/{intercom,delegate-verbs,delegation-entries,delegation-provenance,delegations,group-activity,groups,profile-sessions,work-guard}.ts",
                 "src/server/sessions/lifecycle/order.ts",
                 "src/server/nadi/context/chat-search.ts",
                 "web/bots/{bot-profile,bot-workspace,profile-session-list,profile-session-start,task-receipt}.js",

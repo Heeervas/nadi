@@ -134,7 +134,7 @@ export default function createGuard(host: NadiHost) {
                     const judged =
                         lancet?.decision.action === "block"
                             ? lancet
-                            : (judgeLiveDatabase(call.name, args, cwd) ?? lancet);
+                            : (judgeLiveDatabase(call.name, args, cwd, host.dataDir) ?? lancet);
 
                     if (judged === undefined) {
                         return undefined;

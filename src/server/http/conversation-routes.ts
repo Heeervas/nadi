@@ -477,13 +477,13 @@ export async function conversationRoutes(
     }
 
     if (third === "worktree" && method === "POST") {
-        const body = await readJson<{ remove?: unknown; force?: unknown }>(request);
+        const body = await readJson<{ remove?: unknown }>(request);
 
         if (body.remove !== true) {
             throw new HttpError(400, "Only removing a worktree is asked for here");
         }
 
-        await app.commands.removeWorktree(id, user, body.force);
+        await app.commands.removeWorktree(id, user);
 
         return json(response, 200, { ok: true });
     }

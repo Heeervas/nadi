@@ -97,6 +97,8 @@ let app: App;
 
 before(async () => {
     app = await openApp(faux);
+    // These read the subagent tool's own declaration, offered only where team's quick mode is not.
+    await app.setExtensionEnabled(owner(app), "agent-teams.ts", false);
 });
 
 after(async () => {

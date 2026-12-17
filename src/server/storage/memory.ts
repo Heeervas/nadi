@@ -9,7 +9,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, posix, resolve } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { ConversationId, Tx } from "@earendil-works/pi-durable";
 import type { NadiApp } from "../app.ts";
@@ -107,6 +107,13 @@ async function projectOf(cwd: string): Promise<Project> {
     return { key, name: named(name, key) };
 }
 
+/** A placed Computer folder's project: the folder itself, kept apart from a Host folder at the same path. */
+async function computerProject(cwd: string): Promise<Project> {
+    const folder = posix.normalize(cwd);
+
+    return { key: `computer:${folder}`, name: named(posix.basename(folder), folder) };
+}
+
 export class Memory {
     readonly #app: NadiApp;
     readonly #projects = new Map<string, { at: number; project: Promise<Project> }>();
@@ -116,20 +123,28 @@ export class Memory {
         this.#app = app;
     }
 
-    /** The project of a conversation working in `cwd`. */
+    /**
+     * The project of a conversation working in `cwd`. A folder placed on the Computer at a path the Computer does not
+     * claim (a bind Host may have too) is the Computer's own: never Host's git, never Host's lessons for that path.
+     */
     async project(
         conversationId: ConversationId,
         cwd: string | undefined,
     ): Promise<Project | undefined> {
         const app = this.#app;
         const folder = cwd ?? app.cwdOf(conversationId);
+        const placedRemote = !app.claims(folder) && !app.onHost(conversationId);
+        const key = placedRemote ? `computer\0${folder}` : folder;
 
         const now = this.#app.now();
-        let cached = this.#projects.get(folder);
+        let cached = this.#projects.get(key);
 
         if (cached === undefined || now - cached.at > PROJECT_FOR_MS) {
-            cached = { at: now, project: projectOf(folder) };
-            this.#projects.set(folder, cached);
+            cached = {
+                at: now,
+                project: placedRemote ? computerProject(folder) : projectOf(folder),
+            };
+            this.#projects.set(key, cached);
         }
 
         return cached.project;

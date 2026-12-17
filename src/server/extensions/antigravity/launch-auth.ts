@@ -10,6 +10,7 @@ import type {
     NadiHost,
 } from "../../extension-runtime/host.ts";
 import { CONVERSATION_ID } from "./steps.ts";
+import { escalate } from "../../nadi/tools/origin-escalation.ts";
 import type { BackgroundAuth, BackgroundTask } from "../../sessions/runs/background.ts";
 import type { AntigravityRunBinding, AntigravityScope } from "../../storage/docs.ts";
 
@@ -804,32 +805,24 @@ async function approve(
     memoKey: string,
     hostRemember?: HostRemember,
 ) {
-    return (
-        (await api.memo<ApprovalAnswer>(memoKey, context)) ??
-        (await api.memo(
-            memoKey,
-            await host.approvals.request(
-                {
-                    id: `${api.taskId}:${api.callId}:${hash(memoKey).slice(0, 16)}`,
-                    conversationId: api.conversationId,
-                    taskId: api.taskId,
-                    callId: api.callId,
-                    tool: "antigravity",
-                    ownerOnly: true,
-                    ...(state.external || turn.scope !== undefined
-                        ? { hostLaunch: true as const }
-                        : {}),
-                    ...(hostRemember === undefined ? {} : { hostRemember }),
-                    ...(turn.approvalRoute === undefined
-                        ? {}
-                        : { bubbleTo: turn.approvalRoute.chat }),
-                    subject: subject(state.payload, turn.approvalRoute?.bot),
-                    reason: guard.label,
-                    createdAt: Date.now(),
-                },
-                context,
-            ),
-            context,
-        ))
-    );
+    const display = turn.approvalRoute?.chat;
+
+    return escalate(host, api, context, {
+        id: `${api.taskId}:${api.callId}:${hash(memoKey).slice(0, 16)}`,
+        memoKey,
+        // Display only (`origin-escalation.ts`): the owner chat at the verified root of this hand-off.
+        route:
+            display === undefined
+                ? undefined
+                : { execution: api.conversationId, provenance: "delegated", display },
+        card: {
+            tool: "antigravity",
+            ownerOnly: true,
+            ...(state.external || turn.scope !== undefined ? { hostLaunch: true as const } : {}),
+            ...(hostRemember === undefined ? {} : { hostRemember }),
+            subject: subject(state.payload, turn.approvalRoute?.bot),
+            reason: guard.label,
+        },
+        expires: false,
+    });
 }

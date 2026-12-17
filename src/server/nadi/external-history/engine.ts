@@ -15,12 +15,14 @@ import {
 import {
     bounded,
     changedResolution,
+    DEADLINE_MS,
     deadlineError,
     HistoryBudget,
     invalidHandle,
     MAX_BYTES,
     MAX_ENTRIES,
     MAX_OUTPUT,
+    PROBE_DEADLINE_MS,
     sinceTime,
     unavailable,
     unsupported,
@@ -98,6 +100,7 @@ const MAX_CALLS = 4;
 function boundedWork<T>(
     signal: AbortSignal | undefined,
     work: (budget: HistoryBudget, signal: AbortSignal) => Promise<T>,
+    deadlineMs = DEADLINE_MS,
 ) {
     if (active >= MAX_CALLS) {
         throw new HttpError(429, "External history is busy. Try again shortly.");
@@ -105,7 +108,7 @@ function boundedWork<T>(
 
     const controller = new AbortController();
     const effective = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    const budget = new HistoryBudget(effective);
+    const budget = new HistoryBudget(effective, deadlineMs);
 
     if (!budget.remainingMs) {
         throw deadlineError();
@@ -133,31 +136,41 @@ export function probeSource(
     dataDir: string,
     signal?: AbortSignal,
 ): Promise<ResultSource> {
-    return boundedWork(signal, async (budget, signal) => {
-        const summary = sourceSummary(source);
+    return boundedWork(
+        signal,
+        async (budget, signal) => {
+            const summary = sourceSummary(source);
 
-        if (source.harness === "hermes-sqlite") {
-            const result = await queryHermes(source, dataDir, { kind: "probe" }, budget, signal);
+            if (source.harness === "hermes-sqlite") {
+                const result = await queryHermes(
+                    source,
+                    dataDir,
+                    { kind: "probe" },
+                    budget,
+                    signal,
+                );
 
-            return {
-                ...summary,
-                resolvedMode: result.resolvedMode,
-                snapshotAgeSeconds: result.snapshotAgeSeconds,
-            };
-        }
+                return {
+                    ...summary,
+                    resolvedMode: result.resolvedMode,
+                    snapshotAgeSeconds: result.snapshotAgeSeconds,
+                };
+            }
 
-        jsonlConnector(source.harness);
-        const root = await jsonlRoot(source.path, dataDir);
-        const dir = await openJsonlDir(root);
+            jsonlConnector(source.harness);
+            const root = await jsonlRoot(source.path, dataDir);
+            const dir = await openJsonlDir(root);
 
-        if (!dir) {
-            throw unavailable();
-        }
+            if (!dir) {
+                throw unavailable();
+            }
 
-        await dir.close();
+            await dir.close();
 
-        return { ...summary, resolvedMode: "live" as const };
-    });
+            return { ...summary, resolvedMode: "live" as const };
+        },
+        PROBE_DEADLINE_MS,
+    );
 }
 
 function searchRequest(args: SearchArgs, since: number): SearchRequest {

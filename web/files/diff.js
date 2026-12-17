@@ -826,28 +826,34 @@ export function reloadChanges(id = store.state.conversationId) {
     return known.pending;
 }
 
-/**
- * What changed in this conversation's folder, `{ changes, error }`, fetched when first wanted and again a moment after
- * the conversation moves on (Pi's edits show up on their own) while `live`. A tab out of sight waits until it shows
- * again; with nothing new since the last answer and Pi quiet, the answer holds (Refresh asks again).
- */
+/** Panels fetch on mount and follow edits while live; the top bar only needs the badge. */
 export function useChanges(live = true) {
-    const id = store.state.conversationId;
+    const badge = live === "badge";
+    const { conversationId, view } = store.state;
+    // Navigation selects the session before its history arrives. That first view isn't a new turn.
+    const id = badge ? view.conversation?.id : conversationId;
     const known = changesCache.get(id);
-    const lastEntry = store.state.view.order?.at(-1);
-    const busy = store.state.view.live?.busy;
+    const lastEntry = view.order?.at(-1);
+    const busy = view.live?.busy;
 
     useEffect(() => {
-        if (!changesCache.get(id)?.data) {
+        if (!badge && !changesCache.get(id)?.data) {
             reloadChanges(id);
         }
-    }, [id]);
-    // The first look after it shows (or turns live) always asks: the folder can have changed outside the conversation
-    // (an editor, a terminal, another session), and so can it while the tab was out of sight.
+    }, [id, badge]);
+    const previous = useRef({ id, lastEntry, busy });
+    // A visible panel also picks up changes made outside the conversation.
     const first = useRef(true);
 
     useEffect(() => {
-        if (!live) {
+        // The badge shares panel results but never starts a scan on mount or during a turn.
+        const before = previous.current;
+
+        previous.current = { id, lastEntry, busy };
+        const idleBadge =
+            badge && (busy || before.id !== id || (!before.busy && before.lastEntry === lastEntry));
+
+        if (!live || idleBadge) {
             first.current = true;
 
             return;
@@ -861,6 +867,10 @@ export function useChanges(live = true) {
             }
 
             reloadChanges(id);
+
+            if (badge) {
+                document.removeEventListener("visibilitychange", shown);
+            }
         };
 
         const shown = () => !document.hidden && look(true);

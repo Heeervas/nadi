@@ -14,6 +14,22 @@ const expression = (script, ...args) =>
     `(${script})(${args.map((value) => JSON.stringify(value)).join(",")})`;
 const size = (page) => page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
 
+const MODIFIER_ONLY = new Set([
+    "Shift",
+    "Control",
+    "Alt",
+    "Meta",
+    "AltGraph",
+    "CapsLock",
+    "Dead",
+    "Process",
+    "Unidentified",
+]);
+const POINTER_TYPES = new Set(["click", "mouse", "wheel"]);
+const ASCII_PRINTABLE = /^[\x21-\x7e]$/;
+/** Last pointer coordinates dispatched per page, avoiding redundant humanized moves. */
+const pointerPos = new WeakMap();
+
 async function locate(page, target, enabled = false) {
     if (Number.isFinite(target.x) && Number.isFinite(target.y)) {
         return { x: target.x, y: target.y, label: `the point ${target.x},${target.y}` };
@@ -37,19 +53,56 @@ function press(page, key, modifiers) {
     return page.keyboard.press([...held.filter((part) => part !== actual), actual].join("+"));
 }
 
-async function pointer(page, event, width, height) {
+async function movePointer(page, x, y, mark, eventKind) {
+    const last = pointerPos.get(page);
+
+    if (last?.x === x && last?.y === y) {
+        return;
+    }
+
+    mark("mouse-move", eventKind);
+    await page.mouse.move(x, y);
+    pointerPos.set(page, { x, y });
+}
+
+function pointerKind(event) {
+    if (event.type === "wheel") {
+        return "mouse-wheel";
+    }
+
+    if (event.action === "up") {
+        return "mouse-up";
+    }
+
+    if (event.action === "down") {
+        return "mouse-down";
+    }
+
+    return "mouse-move";
+}
+
+async function pointer(page, event, width, height, signal, mark) {
     const x = clamp(Number(event.x) || 0, 0, width);
     const y = clamp(Number(event.y) || 0, 0, height);
     const button = event.button === "right" || event.button === "middle" ? event.button : "left";
     const clickCount = clamp(Math.round(Number(event.count) || 1), 1, 3);
 
     if (event.type === "click") {
-        return page.mouse.click(x, y, { button, clickCount });
+        mark("mouse-click", "mouse-click");
+        await page.mouse.click(x, y, { button, clickCount });
+        pointerPos.set(page, { x, y });
+
+        return;
     }
 
-    await page.mouse.move(x, y);
+    const kind = pointerKind(event);
+
+    await movePointer(page, x, y, mark, kind);
+    signal?.throwIfAborted();
 
     if (event.type === "wheel") {
+        mark("mouse-wheel", kind);
+
         return page.mouse.wheel(
             clamp(Number(event.dx) || 0, -5000, 5000),
             clamp(Number(event.dy) || 0, -5000, 5000),
@@ -57,26 +110,109 @@ async function pointer(page, event, width, height) {
     }
 
     if (event.action === "up") {
+        mark("mouse-up", kind);
         await page.mouse.up({ button, clickCount });
     } else if (event.action === "down") {
+        mark("mouse-down", kind);
         await page.mouse.down({ button, clickCount });
     }
 }
 
-async function input(page, { events }) {
-    const { width, height } = await size(page);
+const isPassiveMove = (event) =>
+    event?.type === "mouse" && event.action === "move" && event.pressed !== true;
+
+function compactInputEvents(events) {
+    const out = [];
 
     for (const event of events.slice(0, 200)) {
-        if (event?.type === "key") {
-            const key = String(event.key ?? "");
+        const last = out.at(-1);
 
-            if (key.length === 1 || Object.hasOwn(KEYS, key)) {
-                await press(page, key, Number(event.modifiers) & 15);
+        if (isPassiveMove(event) && isPassiveMove(last)) {
+            out[out.length - 1] = event;
+            continue;
+        }
+
+        if (
+            isPassiveMove(last) &&
+            (event?.type === "click" ||
+                event?.type === "wheel" ||
+                (event?.type === "mouse" && event.action === "down"))
+        ) {
+            out.pop();
+        }
+
+        out.push(event);
+    }
+
+    return out;
+}
+
+async function dispatchKey(page, event, mark) {
+    const key = String(event.key ?? "");
+
+    if (key === "" || MODIFIER_ONLY.has(key)) {
+        return;
+    }
+
+    const modifiers = Number(event.modifiers) & 15;
+    const singleChar = [...key].length === 1;
+
+    if (singleChar && (modifiers & 7) === 0 && key !== " ") {
+        if (!ASCII_PRINTABLE.test(key)) {
+            mark("keyboard-insert", "key");
+            await page.keyboard.insertText(key);
+
+            return;
+        }
+
+        // `event.key` already holds the layout-resolved character (e.g. Spanish Shift+7 = "/", Shift+0 = "=").
+        // Pass modifiers=0 so Playwright does not re-apply US Shift on top and turn "/" into "?".
+        mark("keyboard-press", "key");
+
+        try {
+            await press(page, key, 0);
+        } catch (error) {
+            if (/Unknown key/i.test(String(error))) {
+                mark("keyboard-insert", "key");
+                await page.keyboard.insertText(key);
+
+                return;
             }
+
+            throw error;
+        }
+
+        return;
+    }
+
+    if (singleChar || Object.hasOwn(KEYS, key)) {
+        mark("keyboard-press", "key");
+        await press(page, key, modifiers);
+    }
+}
+
+const noop = () => {};
+
+async function input(page, { events, signal, mark = noop }, chat) {
+    const batch = compactInputEvents(events);
+    const hasPointer = batch.some((event) => POINTER_TYPES.has(event?.type));
+    let bounds = chat?.viewport;
+
+    if (hasPointer && !bounds) {
+        mark("size");
+        bounds = await size(page);
+    }
+
+    for (const event of batch) {
+        signal?.throwIfAborted();
+
+        if (event?.type === "key") {
+            await dispatchKey(page, event, mark);
         } else if (event?.type === "text") {
+            mark("keyboard-insert", "text");
             await page.keyboard.insertText(String(event.text ?? "").slice(0, 10_000));
-        } else if (["click", "mouse", "wheel"].includes(event?.type)) {
-            await pointer(page, event, width, height);
+        } else if (POINTER_TYPES.has(event?.type)) {
+            await pointer(page, event, bounds.width, bounds.height, signal, mark);
         }
     }
 }
@@ -107,6 +243,7 @@ async function click(page, { target }) {
     const before = page.url();
 
     await page.mouse.click(point.x, point.y);
+    pointerPos.set(page, { x: point.x, y: point.y });
 
     return { label: point.label, covered: point.covered, navigated: page.url() !== before };
 }
@@ -151,6 +288,7 @@ async function type(page, { target, text, append, submit, signal }) {
 
     if (point !== undefined) {
         await page.mouse.click(point.x, point.y);
+        pointerPos.set(page, { x: point.x, y: point.y });
     }
 
     const label = point?.label ?? "the focused field";
@@ -273,7 +411,7 @@ export const actions = {
     hover: async (page, { target }) => {
         const point = await locate(page, target);
 
-        await page.mouse.move(point.x, point.y);
+        await movePointer(page, point.x, point.y);
 
         return point.label;
     },
@@ -287,7 +425,7 @@ export const actions = {
         const { width, height } = await size(page);
         const amount = dy ?? Math.round(height * 0.8);
 
-        await page.mouse.move(target?.x ?? width / 2, target?.y ?? height / 2);
+        await movePointer(page, target?.x ?? width / 2, target?.y ?? height / 2);
         await page.mouse.wheel(0, amount);
         await sleep(150);
 

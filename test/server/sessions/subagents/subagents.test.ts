@@ -6,6 +6,7 @@ import {
     cleanUp,
     context,
     fakeTab,
+    home,
     lastText,
     newSession,
     openApp,
@@ -15,8 +16,10 @@ import {
     root,
     scriptedModel,
     until,
+    work,
 } from "../../../helpers.ts";
 import assert from "node:assert/strict";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
@@ -757,5 +760,168 @@ test("subagent(spawn) enforces (resourceKey, role) soft-guard, preserves same-wo
             10_000,
         );
         gates = {};
+    }
+});
+
+test("subagent(status) shows delivery states and reads only record.reported.at(-1) on single-name idle queries", async () => {
+    const id = await orchestrate({ spawn: ["alpha", "beta"], rounds: 0, sleep: 0 });
+    const textOfResult = (res: Awaited<ReturnType<typeof sendSubagentCall>>) =>
+        res?.content?.map((part) => part.text ?? "").join("") ?? "";
+
+    await until(
+        async () =>
+            (await delivered(id)).alpha === 1 &&
+            (await delivered(id)).beta === 1 &&
+            !app.isBusy(id),
+        "both subagents answered",
+        10_000,
+    );
+
+    // A later unrelated direct-chat turn to alpha must NEVER leak into parent's status readback.
+    const alphaId = (await app.harness.snapshot(SubagentsDoc, id, context))!.agents.alpha!
+        .conversationId;
+
+    await app.commands.submit(alphaId, owner(app), {
+        text: "private direct chat turn",
+        requestId: "direct-chat-after-report",
+    });
+    await until(() => !app.isBusy(alphaId), "direct chat finished", 10_000);
+
+    const allOut = textOfResult(
+        await sendSubagentCall(id, { action: "status", name: "all" }, `status-all-${id}`),
+    );
+
+    assert.match(allOut, /alpha: idle · answered/);
+    assert.match(allOut, /beta: idle · answered/);
+    assert.doesNotMatch(allOut, /result of alpha/, '"all" stays compact without verdict bodies');
+
+    const singleOut = textOfResult(
+        await sendSubagentCall(id, { action: "status", name: "alpha" }, `status-one-${id}`),
+    );
+
+    assert.match(singleOut, /^alpha: idle · answered\nresult of alpha$/);
+
+    // Mark beta as held and verify held status suppresses verdict readback; mark alpha failed and verify failed suppresses verdict readback.
+    await app.harness.commit(async (tx) => {
+        const doc = await tx.doc(SubagentsDoc, id);
+
+        doc.agents.beta!.held = true;
+        doc.agents.alpha!.failed = true;
+        doc.agents.alpha!.error = "rate limit";
+    }, context);
+
+    const heldOut = textOfResult(
+        await sendSubagentCall(id, { action: "status", name: "beta" }, `status-held-${id}`),
+    );
+
+    assert.equal(heldOut, "beta: idle · report held");
+    const failedOut = textOfResult(
+        await sendSubagentCall(id, { action: "status", name: "alpha" }, `status-failed-${id}`),
+    );
+
+    assert.equal(failedOut, "alpha: idle · failed (rate limit)");
+});
+
+test("subagent supports UI-bot self-delegation via unnamed derivation and rejects non-bot self", async () => {
+    const textOfResult = (res: Awaited<ReturnType<typeof sendSubagentCall>>) =>
+        res?.content?.map((part) => part.text ?? "").join("") ?? "";
+    const activeFolder = join(work, "self-deleg-active");
+
+    mkdirSync(activeFolder, { recursive: true });
+    const { id: uiBot } = await app.bots.create(owner(app), {
+        name: "Ops Helper",
+        kind: "host",
+        folder: activeFolder,
+        instructions: "OPS_HELPER_SELF_RULE",
+    });
+
+    await app.commands.configure(uiBot, owner(app), {
+        model: { provider: "faux", modelId: "faux-1" },
+    });
+    await app.toolPolicies.save(owner(app), uiBot, { tools: ["read", "subagent"] });
+
+    const selfRes = await sendSubagentCall(
+        uiBot,
+        { action: "spawn", name: "ops-self", agent: "self", message: "Check self" },
+        `self-1-${uiBot}`,
+    );
+
+    assert.equal(selfRes?.isError, false);
+    assert.match(
+        textOfResult(selfRes),
+        new RegExp(
+            `Started ops-self.*Environment: Host \\(${activeFolder.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)\\.`,
+        ),
+    );
+    assert.equal(
+        (
+            await sendSubagentCall(
+                uiBot,
+                { action: "spawn", name: "ops-own", agent: "ops helper", message: "Check own" },
+                `self-2-${uiBot}`,
+            )
+        )?.isError,
+        false,
+    );
+
+    const childId = (await app.harness.snapshot(SubagentsDoc, uiBot, context))!.agents["ops-self"]!
+        .conversationId;
+    const childDoc = await app.harness.snapshot(AgentDoc, childId, context);
+
+    assert.equal(childDoc?.cwd, activeFolder, "self-delegation keeps active cwd");
+    assert.match(childDoc?.instructions ?? "", /OPS_HELPER_SELF_RULE/);
+    const childTools = (await (await app.conversation(childId)).agent(context)).tools.map(
+        (t) => t.name,
+    );
+
+    assert.ok(childTools.includes("read"));
+    assert.ok(!childTools.includes("subagent"), "depth-1 omit strips subagent");
+    assert.ok(!childTools.includes("write"), "self-delegation respects parent tool ceiling");
+
+    const plain = await newSession(app);
+    const plainSelf = await sendSubagentCall(
+        plain,
+        { action: "spawn", name: "nope", agent: "self", message: "No bot" },
+        `plain-self-${plain}`,
+    );
+
+    assert.equal(plainSelf?.isError, true);
+    assert.match(textOfResult(plainSelf), /only available in a bot session/);
+    await until(() => !app.isBusy(uiBot) && !app.isBusy(childId) && !app.isBusy(plain), "settled");
+});
+
+test("subagent resolves unambiguous Markdown file stems alongside display names", async () => {
+    const activeFolder = join(work, "stem-deleg-active");
+    const agentDir = join(home, ".agents", "agents");
+    const stemFile = join(agentDir, "dev-coordinator.md");
+
+    mkdirSync(activeFolder, { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(
+        stemFile,
+        `---\nname: Dev Coordinator\ndescription: Coordinates dev work\nnoidFolder: ${activeFolder}\ntools: [read]\n---\nCOORD_STEM_RULE\n`,
+    );
+    await app.bots.syncAgentFiles();
+
+    try {
+        const caller = await newSession(app);
+        const stemRes = await sendSubagentCall(
+            caller,
+            { action: "spawn", name: "stem-coord", agent: "dev-coordinator", message: "Check" },
+            `stem-1-${caller}`,
+        );
+
+        assert.equal(stemRes?.isError, false);
+        const stemChild = (await app.harness.snapshot(SubagentsDoc, caller, context))!.agents[
+            "stem-coord"
+        ]!.conversationId;
+
+        assert.match(
+            (await app.harness.snapshot(AgentDoc, stemChild, context))?.instructions ?? "",
+            /COORD_STEM_RULE/,
+        );
+        await until(() => !app.isBusy(caller) && !app.isBusy(stemChild), "stem settled");
+    } finally {
+        rmSync(stemFile, { force: true });
     }
 });

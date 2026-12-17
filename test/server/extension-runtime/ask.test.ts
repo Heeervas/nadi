@@ -16,6 +16,10 @@ import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi
 import { checkValues } from "../../../src/server/sessions/submissions/asks.ts";
 import type { User } from "../../../src/server/runtime/config.ts";
 import { waitMs } from "../../../src/server/nadi/tools/approvals.ts";
+import createAsk from "../../../src/server/extensions/ask.ts";
+import type { ApprovalRequest, NadiHost } from "../../../src/server/extension-runtime/host.ts";
+import type { EscalationRoute } from "../../../src/server/nadi/tools/origin-escalation.ts";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 const options = [
     { label: "Postgres", description: "One server" },
@@ -166,4 +170,71 @@ test("a filler question is refused with a tool error, and a real short one is no
             );
         }
     }
+});
+
+test("a hand-off's answered question is not asked again after a restart, and binds to its route", async () => {
+    const memo = new Map<string, unknown>();
+    const asked: ApprovalRequest[] = [];
+    let route: EscalationRoute = {
+        execution: 7 as never,
+        provenance: "delegated",
+        work: { kind: "delegation", receipt: "r1" },
+        display: 3 as never,
+    };
+    const host = {
+        escalationRoute: async () => route,
+        botOf: () => undefined,
+        approvals: {
+            request: async (request: ApprovalRequest) => {
+                asked.push(request);
+
+                return { allow: true, values: { q1: "SQLite" } };
+            },
+            answer: () => {},
+        },
+    } as unknown as NadiHost;
+    const api = {
+        conversationId: 7,
+        taskId: "t1",
+        callId: "c1",
+        memo: async (key: string, value: unknown, context?: unknown) => {
+            if (context !== undefined && !memo.has(key)) {
+                memo.set(key, value);
+            }
+
+            return memo.get(key);
+        },
+    };
+    const tool = createAsk(host).tools![0]!;
+    const run = async () =>
+        JSON.stringify(
+            await tool.execute(
+                { questions: [questions[0]!] } as never,
+                api as never,
+                BACKGROUND_CONTEXT,
+            ),
+        );
+
+    assert.match(await run(), /Database: SQLite/);
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0]!.bubbleTo, 3);
+
+    // A restart after the answer but before the reply was kept: the decision is reused, no second card.
+    const [reply] = [...memo.keys()].filter((key) => !key.endsWith(".decision"));
+
+    assert.ok(reply?.startsWith("pocket.ask.") && memo.has(`${reply}.decision`));
+    memo.delete(reply!);
+    assert.match(await run(), /Database: SQLite/);
+    assert.equal(asked.length, 1);
+
+    // Another route (here, another hand-off) never takes it: asked again.
+    route = { ...route, work: { kind: "delegation", receipt: "r2" } };
+    await run();
+    assert.equal(asked.length, 2);
+
+    // The owner's own chat keeps its earlier memo key.
+    route = { execution: 7 as never, provenance: "owner" };
+    memo.set("pocket.ask", { text: "Database: Postgres" });
+    assert.match(await run(), /Database: Postgres/);
+    assert.equal(asked.length, 2);
 });

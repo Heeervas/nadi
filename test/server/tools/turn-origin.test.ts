@@ -539,7 +539,8 @@ async function recovered(
     change: () => unknown,
     /** What the tool itself says when it runs, and what a revocation says instead. */
     [ran, denied]: readonly [RegExp, RegExp],
-    revoke: boolean,
+    /** `detached`: the call runs in a child's turn, which may reach its effect after `start`'s own turn ends. */
+    { revoke, detached = false }: { revoke: boolean; detached?: boolean },
 ) {
     const check = app.toolPolicies.atEffect.bind(app.toolPolicies);
     const entered = Promise.withResolvers<void>();
@@ -553,7 +554,8 @@ async function recovered(
 
         return awaitWithContext(new Promise<never>(() => undefined), args[2]);
     });
-    const early = start();
+    const started = start();
+    const early = detached ? started.then(() => entered.promise) : started;
 
     early.catch(() => undefined);
     assert.equal(await Promise.race([entered.promise, early]), undefined, "held at its effect");
@@ -614,7 +616,7 @@ for (const revoke of [false, true]) {
                 () => said(id, call),
                 () => app.toolPolicies.save(owner(app), id, off as never),
                 [ran, OFF],
-                revoke,
+                { revoke },
             );
         });
     }
@@ -633,7 +635,7 @@ for (const revoke of [false, true]) {
             () => delegate(id, ls, { source: caller }),
             () => allow([]),
             [/guarded\.txt/, /may no longer delegate it/],
-            revoke,
+            { revoke },
         );
         assert.match(
             await said(id, ls),
@@ -654,7 +656,7 @@ for (const revoke of [false, true]) {
             () => app.toolPolicies.save(owner(app), id, { tools: ["subagent"] }),
             // There is no Docker here: past the check, the tool itself looks for the Computer.
             [/Could not make .* on the shared computer/, OFF],
-            revoke,
+            { revoke, detached: true },
         );
     });
 }
@@ -842,4 +844,112 @@ test("owner wake followed by a human delegates from the human input", async (t) 
     assert.equal(receipt?.input, human.id);
     assert.equal(receipt.unverifiedBatch, undefined);
     await until(() => !app.isBusy(builder) && !app.isBusy(main), "delegation settles");
+});
+
+test("Computer owner chats mark their own and delegated wakes clean, so a wake in an owner turn keeps its origin", async (t) => {
+    const id = await bot("Remote", "computer");
+    const chat = await app.conversation(id);
+    const watch = watchFacts(t);
+    const me = owner(app).id;
+    const producers: [boolean, unknown][] = [];
+    const check = app.toolPolicies.atEffect;
+
+    t.mock.method(app.toolPolicies, "atEffect", async (...args: Parameters<typeof check>) => {
+        const { conversationId, taskId } = args[1];
+
+        producers.push([
+            await app.isDirectOwnerModelTurn(conversationId, taskId),
+            await app.harness.commit(
+                (tx) => app.bots.delegations.helperOrigin(tx, conversationId, taskId),
+                context,
+            ),
+        ]);
+        await check.apply(app.toolPolicies, args);
+    });
+    assert.equal(app.onHost(id), false);
+    await admit(id, "call bots {}", ownRequest(me, "remote-direct"));
+    assert.equal(
+        producers.at(-1)?.[0],
+        true,
+        "an owner turn's background work wakes as the owner's",
+    );
+    await delegate(id, "call bots {}");
+    assert.deepEqual(producers.at(-1), [
+        false,
+        { delegation: watch.receipts()![0], cleanDelegationWake: true },
+    ]);
+
+    // A clean wake in an owner turn keeps the owner's origin; an unproven one never upgrades it.
+    for (const clean of [true, false]) {
+        const request = `subagent-reports:remote-${String(clean)}:1`;
+
+        await app.harness.commit(async (tx) => {
+            const delegation = Object.keys((await tx.doc(DelegationsDoc)).items).at(-1)!;
+
+            (await tx.doc(SubagentsDoc, id)).wakes = {
+                [request]: {
+                    names: ["scout"],
+                    origin: clean ? { delegation, cleanDelegationWake: true } : { delegation },
+                },
+            };
+        }, context);
+        watch.during = () =>
+            app.harness.commit(
+                (tx) =>
+                    chat.admit(tx, {
+                        type: "input",
+                        requestId: ownRequest(me, `remote-continue-${String(clean)}`),
+                        whenBusy: "steer",
+                        content: "Continúa: call bots {}",
+                    }),
+                context,
+            );
+        await admit(id, "call bots {}", request);
+        assert.equal(watch.inputs(), 2, request);
+        assert.deepEqual(
+            watch.last(),
+            clean ? ["direct-owner", true] : ["external-or-guest", true],
+            request,
+        );
+        await until(() => !app.isBusy(id), "the turn settles");
+    }
+});
+
+test("on Computer, a clean wake from an open hand-off's subagent keeps it owner-delegated", async (t) => {
+    const id = await bot("Remote helper", "computer");
+    const chat = await app.conversation(id);
+    const watch = watchFacts(t);
+
+    for (const clean of [true, false]) {
+        const request = `subagent-reports:remote-delegated-${String(clean)}:1`;
+
+        watch.during = () =>
+            app.harness.commit(async (tx) => {
+                const { items } = await tx.doc(DelegationsDoc);
+                const delegation = Object.keys(items).at(-1)!;
+
+                delete items[delegation]!.outcome;
+                delete items[delegation]!.delivery;
+                (await tx.doc(SubagentsDoc, id)).wakes = {
+                    [request]: {
+                        names: ["scout"],
+                        origin: clean ? { delegation, cleanDelegationWake: true } : { delegation },
+                    },
+                };
+                await chat.admit(tx, {
+                    type: "input",
+                    requestId: request,
+                    whenBusy: "steer",
+                    content: "call bots {}",
+                });
+            }, context);
+        await delegate(id, "call bots {}");
+        assert.equal(watch.inputs(), 2, request);
+        assert.deepEqual(
+            watch.last(),
+            clean ? ["owner-delegated", true] : ["external-or-guest", true],
+            request,
+        );
+        await until(() => !app.isBusy(id), "the turn settles");
+    }
 });

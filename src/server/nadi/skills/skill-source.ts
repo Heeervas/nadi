@@ -5,8 +5,9 @@
  * the owner only ever trusts what the card showed. With a downloads folder set, those same bytes are written to a
  * private stage there and moved into place without replacing anything; without one, the folder is trusted where it is.
  *
- * Limits: links, pipes and devices are refused rather than followed. A trusted folder that changes later is not
- * checked again: trusting is of a folder at one moment.
+ * Limits: in-place trust and replayed destinations refuse links, pipes and devices; copied imports skip links and
+ * special files, warn on the card, and exclude them from the copied manifest. A trusted folder that changes later is
+ * not checked again: trusting is of a folder at one moment.
  */
 import { createHash } from "node:crypto";
 import {
@@ -28,7 +29,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { parse } from "yaml";
 import { HttpError } from "../../runtime/errors.ts";
 import { canonicalHostPath, hostRealpath } from "../../runtime/paths.ts";
-import { FOLDER_LIMITS } from "./skill-folders.ts";
+import { FOLDER_LIMITS, IGNORED_ENTRIES } from "./skill-folders.ts";
 
 const MAX_BYTES = 64 * 1024 * 1024;
 const SCRIPT = /\.(m?js|cjs|ts|py|sh|bash|rb|pl)$/;
@@ -49,15 +50,18 @@ export type SkillSourceScan = {
     scripts: string[];
     signals: string[];
     license: string[];
+    skipped: string[];
     files: number;
     bytes: number;
 };
 
+type WalkOptions = { skipSpecial?: boolean; skipped?: string[] };
+
 type Entry =
     { rel: string; dir: true } | { rel: string; dir: false; content: Buffer; mode: number };
 
-/** Every entry under `root`, sorted, each file read once; refuses links, special files and folders past the bounds. */
-function walkSource(root: string, visit: (entry: Entry) => void): string {
+/** Every entry under `root`, sorted, each file read once; refuses or (when copying) skips links and special files. */
+function walkSource(root: string, visit: (entry: Entry) => void, options?: WalkOptions): string {
     const lines: string[] = [];
     let entries = 0;
     let bytes = 0;
@@ -78,6 +82,10 @@ function walkSource(root: string, visit: (entry: Entry) => void): string {
         }
 
         for (const name of readdirSync(folder).sort()) {
+            if (options?.skipSpecial === true && IGNORED_ENTRIES.has(name)) {
+                continue;
+            }
+
             const path = join(folder, name);
             const rel = relative(root, path).split(sep).join("/");
             const stat = lstatSync(path);
@@ -101,6 +109,8 @@ function walkSource(root: string, visit: (entry: Entry) => void): string {
 
                 lines.push(`${rel}\0file\0${content.length}\0${sha256(content)}`);
                 visit({ rel, dir: false, content, mode });
+            } else if (options?.skipSpecial === true) {
+                options.skipped?.push(rel);
             } else {
                 // A link could lead out of the folder after it was trusted; a pipe could hang the read.
                 throw new HttpError(
@@ -116,7 +126,10 @@ function walkSource(root: string, visit: (entry: Entry) => void): string {
     return sha256(Buffer.from(lines.join("\n")));
 }
 
-export function scanSkillSource(root: string): SkillSourceScan {
+export function scanSkillSource(
+    root: string,
+    options?: { skipSpecial?: boolean },
+): SkillSourceScan {
     const scan: SkillSourceScan = {
         root,
         manifest: "",
@@ -124,6 +137,7 @@ export function scanSkillSource(root: string): SkillSourceScan {
         scripts: [],
         signals: [],
         license: [],
+        skipped: [],
         files: 0,
         bytes: 0,
     };
@@ -131,14 +145,18 @@ export function scanSkillSource(root: string): SkillSourceScan {
 
     const rootName = basename(root);
 
-    scan.manifest = walkSource(root, (entry) => {
-        scan.files += 1;
+    scan.manifest = walkSource(
+        root,
+        (entry) => {
+            scan.files += 1;
 
-        if (!entry.dir) {
-            scan.bytes += entry.content.length;
-            noteFile(entry.rel, entry.content, scan, signals, rootName);
-        }
-    });
+            if (!entry.dir) {
+                scan.bytes += entry.content.length;
+                noteFile(entry.rel, entry.content, scan, signals, rootName);
+            }
+        },
+        { skipSpecial: options?.skipSpecial, skipped: scan.skipped },
+    );
     scan.signals = [...signals];
 
     return scan;
@@ -243,7 +261,11 @@ const inside = (path: string, folder: string) => {
 };
 
 /** Where trusting `root` puts it: itself without a downloads folder or when already in it, else a free name there. */
-export function skillSourceTarget(root: string, downloads: string | undefined): string {
+export function skillSourceTarget(
+    root: string,
+    downloads: string | undefined,
+    reserved?: ReadonlySet<string>,
+): string {
     const realRoot = canonicalHostPath(root);
 
     if (downloads === undefined) {
@@ -265,7 +287,7 @@ export function skillSourceTarget(root: string, downloads: string | undefined): 
     for (let n = 1; n < 100; n++) {
         const path = join(realDownloads, n === 1 ? slug : `${slug}-${n}`);
 
-        if (lstatSync(path, { throwIfNoEntry: false }) === undefined) {
+        if (!reserved?.has(path) && lstatSync(path, { throwIfNoEntry: false }) === undefined) {
             return path;
         }
     }
@@ -273,62 +295,103 @@ export function skillSourceTarget(root: string, downloads: string | undefined): 
     throw new HttpError(409, `${downloads} has too many folders called ${slug}.`);
 }
 
-/**
- * Put the folder the owner trusted at `target` (from `skillSourceTarget`), as the card showed it (`manifest`):
- * in place, it is read again and compared; elsewhere, its bytes, read once, go to a private stage beside `target`
- * that becomes `target` only if their manifest matches and nothing is there yet. Throws, writing nothing, otherwise.
- */
-export function placeSkillSource(root: string, target: string, manifest: string): void {
-    if (target === root) {
-        if (walkSource(root, () => {}) !== manifest) {
-            throw new HttpError(409, `${root} changed after the owner saw it.`);
+function ensureReadableParent(dir: string): void {
+    const created = mkdirSync(dir, { recursive: true });
+
+    for (let cur = dir; created !== undefined; cur = dirname(cur)) {
+        chmodSync(cur, 0o755);
+
+        if (cur === created || dirname(cur) === cur) {
+            break;
         }
-
-        return;
     }
+}
 
-    // Already copied (a replay after a restart): the same manifest there is done.
-    const existing = lstatSync(target, { throwIfNoEntry: false });
-
-    if (existing !== undefined) {
-        if (!existing.isSymbolicLink() && walkSource(target, () => {}) === manifest) {
-            return;
-        }
-
-        throw new HttpError(409, `${target} is taken; ask again.`);
-    }
-
-    mkdirSync(dirname(target), { recursive: true });
-
+function stageSkillSource(root: string, target: string, manifest: string): string {
+    ensureReadableParent(dirname(target));
     const stage = mkdtempSync(join(dirname(target), ".nadi-skills-"));
 
     try {
-        const copied = walkSource(root, (entry) => {
-            const path = join(stage, ...entry.rel.split("/"));
+        const copied = walkSource(
+            root,
+            (entry) => {
+                const path = join(stage, ...entry.rel.split("/"));
 
-            if (entry.dir) {
-                mkdirSync(path);
-            } else {
-                writeFileSync(path, entry.content, { flag: "wx", mode: entry.mode | 0o600 });
-            }
-        });
+                if (entry.dir) {
+                    mkdirSync(path);
+                    chmodSync(path, 0o755);
+                } else {
+                    const mode = (entry.mode & 0o100) !== 0 ? 0o755 : entry.mode | 0o644;
+
+                    writeFileSync(path, entry.content, { flag: "wx", mode });
+                    chmodSync(path, mode);
+                }
+            },
+            { skipSpecial: true },
+        );
 
         if (copied !== manifest) {
             throw new HttpError(409, `${root} changed after the owner saw it.`);
         }
 
-        if (lstatSync(target, { throwIfNoEntry: false }) !== undefined) {
-            throw new HttpError(409, `${target} appeared while copying; ask again.`);
-        }
-
         chmodSync(stage, 0o755);
-        // A non-empty folder at `target` makes this fail rather than be replaced.
-        renameSync(stage, target);
+
+        return stage;
     } catch (error) {
         rmSync(stage, { recursive: true, force: true });
 
         throw error;
     }
+}
+
+/** Verify and place one or more trusted folders atomically: any failure cleans up all stages without renaming. */
+export function placeSkillSources(
+    items: readonly { root: string; target: string; manifest: string }[],
+): void {
+    const staged: { stage: string; target: string }[] = [];
+
+    try {
+        for (const { root, target, manifest } of items) {
+            if (target === root) {
+                if (walkSource(root, () => {}) !== manifest) {
+                    throw new HttpError(409, `${root} changed after the owner saw it.`);
+                }
+
+                continue;
+            }
+
+            const existing = lstatSync(target, { throwIfNoEntry: false });
+
+            if (existing !== undefined) {
+                if (!existing.isSymbolicLink() && walkSource(target, () => {}) === manifest) {
+                    continue;
+                }
+
+                throw new HttpError(409, `${target} is taken; ask again.`);
+            }
+
+            staged.push({ stage: stageSkillSource(root, target, manifest), target });
+        }
+
+        for (const { target } of staged) {
+            if (lstatSync(target, { throwIfNoEntry: false }) !== undefined) {
+                throw new HttpError(409, `${target} appeared while copying; ask again.`);
+            }
+        }
+
+        for (const entry of staged) {
+            renameSync(entry.stage, entry.target);
+            entry.stage = "";
+        }
+    } catch (error) {
+        staged.forEach(({ stage }) => stage && rmSync(stage, { recursive: true, force: true }));
+
+        throw error;
+    }
+}
+
+export function placeSkillSource(root: string, target: string, manifest: string): void {
+    placeSkillSources([{ root, target, manifest }]);
 }
 
 /** The card's lines about a scanned folder, short enough to read on a phone. Its text is the download's: one line each. */
@@ -356,5 +419,8 @@ export function describeSkillSource(scan: SkillSourceScan): string[] {
         `Scripts (${scan.scripts.length}): ${list(scan.scripts, 8) || "none"}`,
         `License or author: ${list(scan.license, 4) || "none found"}`,
         ...(scan.signals.length === 0 ? [] : [`⚠ ${list(scan.signals, 6)}`]),
+        ...(scan.skipped.length === 0
+            ? []
+            : [`⚠ Skipped links/special files (${scan.skipped.length}): ${list(scan.skipped, 6)}`]),
     ];
 }

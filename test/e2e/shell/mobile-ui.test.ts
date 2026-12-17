@@ -886,6 +886,27 @@ test(
     },
 );
 
+test("the top bar waits for a turn before requesting Changes", real, async (t) => {
+    const id = await newSession(app);
+
+    await say(app, id, "existing history");
+    await fresh();
+    const reads = t.mock.method(app.workspace, "changes");
+
+    await goTo(id);
+    await until(
+        async () =>
+            (await page.evaluate('document.body.innerText.includes("existing history")')) ===
+            "true",
+        "loaded session",
+    );
+    // Wait beyond the quiet refresh delay: loading history isn't a new turn.
+    await new Promise((resolve) => setTimeout(resolve, 1800));
+    assert.equal(reads.mock.callCount(), 0);
+    await say(app, id, "another turn");
+    await until(() => reads.mock.calls.some((call) => call.arguments[0] === id), "badge refresh");
+});
+
 test(
     "Refresh in Changes reads the diffs on screen again, even when the file list is the same",
     real,
@@ -1432,6 +1453,7 @@ async function checkFabAndOverflow(vp: { width: number; height: number; mobile: 
         s: { right: number; bottom: number; width: number };
         j: { right: number; top: number; width: number };
         overflow: number;
+        overflowX: string;
         tableScroll: number;
     }>(`
         const sc = document.querySelector(".scroller");
@@ -1445,6 +1467,7 @@ async function checkFabAndOverflow(vp: { width: number; height: number; mobile: 
             s: { right: s.right, bottom: s.bottom, width: s.width },
             j: { right: j.right, top: j.top, width: j.width },
             overflow: sc.scrollWidth - sc.clientWidth,
+            overflowX: getComputedStyle(sc).overflowX,
             tableScroll: t ? t.scrollWidth - t.clientWidth : 0,
         });
     `);
@@ -1453,6 +1476,7 @@ async function checkFabAndOverflow(vp: { width: number; height: number; mobile: 
     assert.ok(Math.abs(rects.s.right - rects.j.right) <= 1, "Scratch and Jump align on the right");
     assert.ok(Math.abs(rects.s.width - rects.j.width) <= 1, "Scratch and Jump share one width");
     assert.ok(rects.overflow <= 1, "scroller does not overflow horizontally");
+    assert.equal(rects.overflowX, "hidden", "scroller avoids mixed clip/auto overflow on WebKit");
 
     if (vp.mobile) {
         assert.ok(rects.tableScroll > 20, "wide table scrolls inside its own box on mobile");

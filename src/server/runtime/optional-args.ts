@@ -45,7 +45,9 @@ const ownProp = (props: Readonly<Record<string, SchemaNode>>, key: string) =>
     Object.hasOwn(props, key) ? props[key] : undefined;
 const hasPresent = (v: Record<string, unknown>, k: string) =>
     Object.hasOwn(v, k) && v[k] !== undefined;
-const isRawEmpty = (v: unknown): boolean =>
+
+/** An empty optional value as GPT-style models send it: `null`, blank text, `[]` or `{}`. */
+export const isRawEmpty = (v: unknown): boolean =>
     v == null ||
     (typeof v === "string" && v.trim() === "") ||
     (Array.isArray(v) && v.length === 0) ||

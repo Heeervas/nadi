@@ -21,12 +21,11 @@ import {
     unresolved,
 } from "../../subagents/subagents.js";
 import { useConversation } from "../stream/conversation-view.js";
-import { api, attempt, canSteer, navigate, openTool, store } from "../stream/store.js";
+import { api, attempt, canSteer, navigate, notify, openTool, store } from "../stream/store.js";
 import { fromServer } from "./seen.js";
 import { sessionMark } from "./session-state.js";
 import {
     compareTreeSiblings,
-    displaySessionTitle,
     sessionKind,
     sessionNamingPresentation,
     sessionVisualState,
@@ -34,7 +33,27 @@ import {
     sheenDelayStyle,
     workingSheenClass,
 } from "./session-kind.js";
-import { SessionNamingCues } from "./session-row-parts.js";
+import {
+    CostTag,
+    LineageCompletedRow,
+    LineageGuides,
+    LineageNodeContext,
+    LineageNodeDrawer,
+    LineageReplyBar,
+    LineageResultBadge,
+    LineageResultStripBadge,
+    LineageReviewToast,
+    LineageRowActions,
+    SessionNamingCues,
+    StatusBadge,
+} from "./session-row-parts.js";
+import {
+    delegatedActionsOf,
+    delegatedContextOf,
+    delegatedCostOf,
+    delegatedDetailsOf,
+    delegatedKindOf,
+} from "./session-tree.js";
 import { html, Icon, timeAgo } from "../../shell/ui.js";
 
 /** A chat to open. The Group root, Host runs and unavailable (pruned) targets have no `id`: none is a chat. */
@@ -61,7 +80,7 @@ function nodeIconName(node) {
 
 function edgeTag(node) {
     if (node.edge === "delegation") {
-        const who = node.botName ? `→ ${node.botName}` : "Delegation";
+        const who = node.botName ? `Bot · ${node.botName}` : "Bot";
         const raw = node.status ?? node.outcome;
         let status = raw;
 
@@ -72,14 +91,19 @@ function edgeTag(node) {
         return status ? `${who} · ${status}` : who;
     }
 
+    const kind = delegatedKindOf(node);
+
+    if (kind) {
+        return kind.role ? `${kind.label} · ${kind.role}` : kind.label;
+    }
+
     return (
         {
             root: "Root",
             group: "Group",
             fork: "Fork",
-            subagent: "Subagent",
             host: "Host",
-        }[node.edge] ?? "Linked"
+        }[node.edge] ?? "Session"
     );
 }
 
@@ -127,42 +151,99 @@ function mergeReusedReview(pick, other) {
 
 const hasHostChild = (node) => (node.children ?? []).some((child) => child.edge === "host");
 
+function mergeFoldedNode(pick, other, onMerge) {
+    pick.children = [...pick.children, ...other.children];
+    pick.reusedTarget = undefined;
+    mergeReusedReview(pick, other);
+
+    if (!pick.unread && other.unread) {
+        pick.unread = true;
+    }
+
+    if (pick.state === "idle" && other.state !== "idle") {
+        pick.state = other.state;
+    }
+
+    pick.live ??= other.live;
+    pick.title ??= other.title;
+    pick.updatedAt ??= other.updatedAt;
+    onMerge?.(other, pick);
+}
+
+function pickFoldedNode(first, child, startedAt) {
+    if (first.edge === "delegation" && child.edge === "linked") {
+        return first;
+    }
+
+    if (child.edge === "delegation" && first.edge === "linked") {
+        return child;
+    }
+
+    const at = (each) => each.at ?? startedAt.get(each) ?? 0;
+    const childWins =
+        (child.state !== "idle" && first.state === "idle") ||
+        (child.state === first.state && at(child) > at(first));
+
+    return childWins ? child : first;
+}
+
+function foldHostDelegationChild(child, byChat, hostDelegationByChat, kept, onMerge) {
+    const existing = byChat.get(child.id);
+
+    if (existing?.edge === "linked") {
+        mergeFoldedNode(child, existing, onMerge);
+        byChat.delete(child.id);
+        kept[kept.indexOf(existing)] = child;
+    } else {
+        kept.push(child);
+    }
+
+    if (!hostDelegationByChat.has(child.id)) {
+        hostDelegationByChat.set(child.id, child);
+    }
+}
+
 /**
- * Hand-offs to one chat it reused are one node, as the session list shows that chat once: the one still at work
- * (it keeps its Stop), else the newest; it carries the others' children. Receipts with Host runs stay separate so
- * each Host run remains under the receipt whose brief started it.
+ * Hand-offs (and linked nodes) to one chat are one node, as the session list shows that chat once:
+ * delegation beats linked; among delegations, the one still at work keeps its Stop, else newest.
+ * Receipts with Host runs stay separate so each Host run remains under the receipt whose brief started it.
  */
-function foldReusedDelegations(node, startedAt) {
+function foldReusedDelegations(node, startedAt, onMerge) {
     const byChat = new Map();
+    const hostDelegationByChat = new Map();
     const kept = [];
 
     for (const child of node.children) {
-        foldReusedDelegations(child, startedAt);
+        foldReusedDelegations(child, startedAt, onMerge);
 
-        if (child.edge !== "delegation" || child.id === undefined || hasHostChild(child)) {
+        const foldable = child.edge === "delegation" || child.edge === "linked";
+
+        if (!foldable || child.id === undefined) {
             kept.push(child);
+            continue;
+        }
+
+        if (child.edge === "delegation" && hasHostChild(child)) {
+            foldHostDelegationChild(child, byChat, hostDelegationByChat, kept, onMerge);
             continue;
         }
 
         const first = byChat.get(child.id);
 
         if (first === undefined) {
-            byChat.set(child.id, child);
-            kept.push(child);
+            if (child.edge === "linked" && hostDelegationByChat.has(child.id)) {
+                mergeFoldedNode(hostDelegationByChat.get(child.id), child, onMerge);
+            } else {
+                byChat.set(child.id, child);
+                kept.push(child);
+            }
+
             continue;
         }
 
-        const at = (each) => each.at ?? startedAt.get(each) ?? 0;
-        const pick =
-            (child.state !== "idle" && first.state === "idle") ||
-            (child.state === first.state && at(child) > at(first))
-                ? child
-                : first;
-        const other = pick === child ? first : child;
+        const pick = pickFoldedNode(first, child, startedAt);
 
-        pick.children = [...pick.children, ...other.children];
-        pick.reusedTarget = undefined;
-        mergeReusedReview(pick, other);
+        mergeFoldedNode(pick, pick === child ? first : child, onMerge);
         byChat.set(child.id, pick);
         kept[kept.indexOf(first)] = pick;
     }
@@ -189,6 +270,100 @@ const emptyShapeCounts = () => ({
     failed: 0,
     results: 0,
 });
+
+function markPinnedNodes(root, spine) {
+    const pinned = new Set();
+
+    if (!root) {
+        return pinned;
+    }
+
+    const walk = (node) => {
+        const childPinned = node.children.map(walk).some((each) => each === true);
+        const ownPinned =
+            spine.has(node) ||
+            node.state !== "idle" ||
+            node.reviewPending === true ||
+            node.unread === true;
+
+        if (ownPinned || childPinned) {
+            pinned.add(node);
+
+            return true;
+        }
+
+        return false;
+    };
+
+    walk(root);
+
+    return pinned;
+}
+
+function settleLineageTree(root, current, startedAt, recencyOf) {
+    let activeCurrent = current;
+
+    if (root) {
+        foldReusedDelegations(root, startedAt, (dropped, kept) => {
+            if (activeCurrent === dropped) {
+                activeCurrent = kept;
+            }
+        });
+    }
+
+    const spine = new Set();
+
+    const holdsCurrent = (node) => {
+        const holds =
+            node === activeCurrent || node.children.map(holdsCurrent).some((each) => each === true);
+
+        if (holds) {
+            spine.add(node);
+        }
+
+        return holds;
+    };
+
+    const isActive = (node) =>
+        node.state === "waiting" || node.state === "working" || node.state === "failed";
+    const siblings = { isCurrent: (node) => spine.has(node), isActive, recencyOf };
+
+    const settle = (node) => {
+        node.children.sort((a, b) => compareTreeSiblings(a, b, siblings));
+        node.children.forEach(settle);
+    };
+
+    if (root) {
+        holdsCurrent(root);
+        settle(root);
+    }
+
+    return { current: activeCurrent, pinned: markPinnedNodes(root, spine) };
+}
+
+function pendingDelegationNode(row, sessionsById) {
+    const target = Number(row.target);
+    const open = row.state === "Queued" || row.state === "Running";
+
+    return {
+        ...(Number.isFinite(target) ? { id: target } : {}),
+        nodeKey: `delegation:${row.id}`,
+        delegationId: row.id,
+        edge: "delegation",
+        botName: row.name,
+        live: Number.isFinite(target) ? sessionsById.get(target) : undefined,
+        state: open ? "working" : row.status === "Failed" ? "failed" : "idle",
+        unread: false,
+        taskState: row.state,
+        status: row.status,
+        place: row.place,
+        folder: row.folder,
+        ...(typeof row.preview === "string" ? { preview: row.preview } : {}),
+        ...(typeof row.stopPath === "string" ? { stopPath: row.stopPath } : {}),
+        ...reviewProps(row, row),
+        children: [],
+    };
+}
 
 /**
  * The tree as the bar shows it: live states laid over the server's, subagents this browser put away or someone hid left
@@ -322,53 +497,13 @@ function shape({ tree, currentId, agents = [], away = 0, sessions, delegations =
                 continue;
             }
 
-            const target = Number(row.target);
-            const open = row.state === "Queued" || row.state === "Running";
-            const node = {
-                ...(Number.isFinite(target) ? { id: target } : {}),
-                nodeKey: `delegation:${row.id}`,
-                delegationId: row.id,
-                edge: "delegation",
-                botName: row.name,
-                live: Number.isFinite(target) ? sessionsById.get(target) : undefined,
-                state: open ? "working" : row.status === "Failed" ? "failed" : "idle",
-                unread: false,
-                taskState: row.state,
-                status: row.status,
-                place: row.place,
-                folder: row.folder,
-                ...(typeof row.preview === "string" ? { preview: row.preview } : {}),
-                ...(typeof row.stopPath === "string" ? { stopPath: row.stopPath } : {}),
-                ...reviewProps(row, row),
-                children: [],
-            };
+            const node = pendingDelegationNode(row, sessionsById);
 
             startedAt.set(node, typeof row.at === "number" ? row.at : Infinity);
             current.children.push(node);
         }
     }
 
-    if (root) {
-        foldReusedDelegations(root, startedAt);
-    }
-
-    // One order for every kind: the way to this chat first, then what is going on (waiting, working, failed), then
-    // history, newest first in each; the server's order on a tie.
-    const spine = new Set();
-
-    const holdsCurrent = (node) => {
-        const holds =
-            node === current || node.children.map(holdsCurrent).some((each) => each === true);
-
-        if (holds) {
-            spine.add(node);
-        }
-
-        return holds;
-    };
-
-    const isActive = (node) =>
-        node.state === "waiting" || node.state === "working" || node.state === "failed";
     const recencyOf = (node) =>
         Math.max(
             node.updatedAt ?? 0,
@@ -378,17 +513,10 @@ function shape({ tree, currentId, agents = [], away = 0, sessions, delegations =
             node.agent?.answeredAt ?? 0,
             startedAt.get(node) ?? 0,
         );
-    const siblings = { isCurrent: (node) => spine.has(node), isActive, recencyOf };
+    const settled = settleLineageTree(root, current, startedAt, recencyOf);
+    const pinned = settled.pinned;
 
-    const settle = (node) => {
-        node.children.sort((a, b) => compareTreeSiblings(a, b, siblings));
-        node.children.forEach(settle);
-    };
-
-    if (root) {
-        holdsCurrent(root);
-        settle(root);
-    }
+    current = settled.current;
 
     // Past the caps: what can be stopped first, then the rest, newest first in each.
     const overflow = (tree.overflowActive ?? [])
@@ -447,7 +575,7 @@ function shape({ tree, currentId, agents = [], away = 0, sessions, delegations =
         count(node, false);
     }
 
-    return { root, overflow, counts, agents: shownAgents, current, busy };
+    return { root, overflow, counts, agents: shownAgents, current, busy, pinned };
 }
 
 /** "1 fork · 2 delegations · 3 subagents · 1 linked": the kinds there are, none of a kind left out. */
@@ -481,15 +609,61 @@ function summaryText(counts, hiddenParent) {
     return parts.join(" · ");
 }
 
-/** The tree in rows, depth first, with which ancestors' lines run on past each row. */
-function flatten(root) {
+const SETTLED_VISIBLE = 5;
+
+const parentExpandKey = (node) => node.nodeKey ?? `${node.edge}:${node.id}`;
+
+function visibleChildrenOf(node, pinned, expandedParents) {
+    const settled = node.children.filter((child) => !pinned?.has(child));
+
+    if (settled.length <= SETTLED_VISIBLE) {
+        return { children: node.children, hiddenCount: 0, expanded: false };
+    }
+
+    const hiddenCount = settled.length - SETTLED_VISIBLE;
+    const expanded = expandedParents?.has(parentExpandKey(node)) === true;
+
+    if (expanded) {
+        return { children: node.children, hiddenCount, expanded: true };
+    }
+
+    const keepSettled = new Set(settled.slice(0, SETTLED_VISIBLE));
+
+    return {
+        children: node.children.filter((child) => pinned.has(child) || keepSettled.has(child)),
+        hiddenCount,
+        expanded: false,
+    };
+}
+
+/** The tree in rows, depth first, with which ancestors' lines run on past each row, collapsing older settled siblings. */
+function flatten(root, pinned, expandedParents) {
     const rows = [];
 
     const walk = (node, depth, continues, isLast) => {
-        rows.push({ node, depth, continues, isLast });
-        node.children.forEach((child, index) =>
-            walk(child, depth + 1, [...continues, !isLast], index === node.children.length - 1),
+        rows.push({ kind: "node", node, depth, continues, isLast });
+        const { children, hiddenCount, expanded } = visibleChildrenOf(
+            node,
+            pinned,
+            expandedParents,
         );
+        const total = children.length + (hiddenCount > 0 ? 1 : 0);
+
+        children.forEach((child, index) =>
+            walk(child, depth + 1, [...continues, !isLast], index === total - 1),
+        );
+
+        if (hiddenCount > 0) {
+            rows.push({
+                kind: "toggle",
+                parentKey: parentExpandKey(node),
+                hiddenCount,
+                expanded,
+                depth: depth + 1,
+                continues: [...continues, !isLast],
+                isLast: true,
+            });
+        }
     };
 
     walk(root, 0, [], true);
@@ -537,76 +711,6 @@ function AgentWhen({ agent }) {
         : agent.answeredAt && `${status} ${timeAgo(fromServer(agent.answeredAt))}${dealt}`;
 
     return when ? html`<span class="lineage-node-when">${when}</span>` : null;
-}
-
-function LineageResultBadge({ node, state }) {
-    if (!node.reviewPending || state !== "idle") {
-        return null;
-    }
-
-    return html`<span class="sk-badge is-result" data-part="lineage-row-result"
-        >Result in chat</span
-    >`;
-}
-
-function LineageResultDismiss({ node, title, steers, onDismissReview }) {
-    const id = node.reviewDelegationId ?? node.delegationId;
-
-    if (!node.reviewPending || !id || !steers || !onDismissReview) {
-        return null;
-    }
-
-    return html`<button
-        type="button"
-        class="icon-button lineage-action"
-        data-part="lineage-result-dismiss"
-        aria-label=${`Dismiss result notice for ${title}`}
-        title="Dismiss without opening"
-        onClick=${(event) => {
-            event.stopPropagation();
-            onDismissReview({ id, label: node.botName || title });
-        }}
-    >
-        <${Icon} name="close" size=${13} />
-    </button>`;
-}
-
-function LineageResultStripBadge({ count }) {
-    if (!count) {
-        return null;
-    }
-
-    return html`<span class="sk-badge is-result" data-part="lineage-result-badge">
-        ${count} ${count === 1 ? "result in chat" : "results in chat"}
-    </span>`;
-}
-
-function LineageReviewToast({ toast, onUndo, onClose }) {
-    if (!toast) {
-        return null;
-    }
-
-    return html`<div class="lineage-review-toast" role="status" data-part="lineage-review-toast">
-        <span>${toast.label} · dismissed</span>
-        <span class="lineage-review-toast-actions">
-            <button
-                type="button"
-                class="text-action"
-                data-part="lineage-review-undo"
-                onClick=${onUndo}
-            >
-                Undo
-            </button>
-            <button
-                type="button"
-                class="icon-button lineage-review-toast-close"
-                aria-label="Close"
-                onClick=${onClose}
-            >
-                <${Icon} name="close" size=${12} />
-            </button>
-        </span>
-    </div>`;
 }
 
 function useReviewDismiss(currentId, onRefresh) {
@@ -657,66 +761,6 @@ function useReviewDismiss(currentId, onRefresh) {
     return { toast, dismiss, undo, clear: () => setToast(null) };
 }
 
-function LineageRowActions({
-    node,
-    agent,
-    host,
-    title,
-    steers,
-    stopAgent,
-    hideAgent,
-    stopTask,
-    onDismissReview,
-}) {
-    return html`${
-        agent?.busy &&
-        steers &&
-        html`<button
-            type="button"
-            class="icon-button lineage-action agent-stop"
-            aria-label=${`Stop ${agent.name}`}
-            title="Stop"
-            onClick=${stopAgent}
-        >
-            <${Icon} name="stop" size=${13} />
-        </button>`
-    }${
-        agent &&
-        !agent.busy &&
-        !agent.reporting &&
-        steers &&
-        html`<button
-            type="button"
-            class="icon-button lineage-action agent-hide"
-            aria-label=${`Hide ${agent.name}`}
-            title="Hide for everyone"
-            onClick=${hideAgent}
-        >
-            <${Icon} name="close" size=${13} />
-        </button>`
-    }${
-        !agent &&
-        !host &&
-        node.stopPath &&
-        steers &&
-        html`<button
-            type="button"
-            class="icon-button lineage-action"
-            data-part="lineage-stop"
-            aria-label=${`Stop task ${title}`}
-            title="Stop task"
-            onClick=${stopTask}
-        >
-            <${Icon} name="stop" size=${13} />
-        </button>`
-    }<${LineageResultDismiss}
-        node=${node}
-        title=${title}
-        steers=${steers}
-        onDismissReview=${onDismissReview}
-    />`;
-}
-
 function lineageStripLabel({ group, summary, counts, steers, lead, open, onRetry }) {
     return [
         group ? "Group lineage" : "Lineage",
@@ -733,88 +777,229 @@ function lineageStripLabel({ group, summary, counts, steers, lead, open, onRetry
         .join(" · ");
 }
 
-function LineageRow({ row, currentId, steers, onSelect, onRefresh, onDismissReview }) {
-    const { node, depth, continues, isLast } = row;
-    const { agent, live } = node;
-    const opens = opensChat(node) && node.unavailable !== true;
-    const host = node.edge === "host";
-    const hostRun = host && node.hostSessionId !== undefined && node.hostRunId && agyViewer();
-    const isCurrent = opens && node.id === currentId && !host;
-    const sessionLike = {
-        ...(live ?? { id: node.id, title: node.title }),
-        routine: live?.routine ?? node.routine,
-        routineKind: live?.routineKind ?? node.routineKind,
-        forkedFrom: live?.forkedFrom ?? (node.edge === "fork" ? 0 : undefined),
-        linkedFrom:
-            live?.linkedFrom ??
-            (node.edge === "delegation" || node.edge === "linked" ? 0 : undefined),
-    };
-    const pres = sessionNamingPresentation(sessionLike);
-    const leftIcon = pres.swapLeftIcon && !agent ? pres.leftIcon : nodeIconName(node);
-    const rawTitle =
-        agent?.name ??
-        live?.title ??
-        node.title ??
-        (opens ? `Session #${node.id}` : node.unavailable ? "Unavailable chat" : "Task");
-    const title = stripLeadingTitleMarker(rawTitle) || rawTitle;
-    const { state } = node;
-    const working = state === "working";
-    const badge =
-        state === "waiting"
-            ? steers
-                ? "Approve"
-                : "Waiting"
-            : state === "failed"
-              ? "Failed"
-              : null;
-    const idleManualClass = state === "idle" && pres.titleClass ? ` ${pres.titleClass}` : "";
-    const status = agent ? barState(agent) : undefined;
-    const sub = subtitle(node);
-    const boxClass = [
-        "lineage-row-box",
-        isCurrent && "is-current",
-        node.unread && "is-unread",
-        agent && `agent-row ${status}`,
-        workingSheenClass(sessionLike, working),
-    ]
-        .filter(Boolean)
-        .join(" ");
-    const subClass = [
-        "lineage-node-sub",
-        agent?.busy && "agent-now",
-        status === "failed" && "is-error",
-    ]
-        .filter(Boolean)
-        .join(" ");
-    const canOpen = opens || Boolean(hostRun);
+function useWorktreeAccept(node, worktree, onRefresh) {
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
 
-    const select = () => {
-        if (hostRun) {
-            onSelect(null);
-            openAgyRun(node.hostSessionId, node.hostRunId);
-        } else if (agent) {
-            onSelect(null);
-            openSubagent(node.id, agent);
-        } else if (opens) {
-            onSelect(node.id);
+    const accept = async () => {
+        if (busy || !opensChat(node)) {
+            return;
+        }
+
+        setBusy(true);
+        setError("");
+
+        try {
+            await api(`c/${node.id}/worktree`, { remove: true });
+            const branch = worktree?.branch ? ` Branch ${worktree.branch} stays read-only.` : "";
+
+            notify("info", `Worktree released.${branch}`);
+            onRefresh?.();
+        } catch (err) {
+            setError(err?.message || "Could not release worktree.");
+        } finally {
+            setBusy(false);
         }
     };
 
-    const stopAgent = () =>
-        attempt(() => api(`c/${node.id}/abort`, {})).finally(() => onRefresh?.());
-    const hideAgent = () => attempt(() => hide(agent)).finally(() => onRefresh?.());
+    return { busy, error, accept };
+}
 
-    // A task's Stop: the server may have settled it meanwhile (404, 409); the tree says so after it looks again.
-    const stopTask = (event) => {
-        event.stopPropagation();
-        api(node.stopPath, {})
+function stopLineageNode(node, actions, onRefresh) {
+    if (actions.canStopAgent || actions.canStopSession) {
+        return attempt(() => api(`c/${node.id}/abort`, {})).finally(() => onRefresh?.());
+    }
+
+    if (actions.canStopTask) {
+        return api(node.stopPath, {})
             .catch((error) => {
                 if (error?.status !== 404 && error?.status !== 409) {
                     attempt(() => Promise.reject(error));
                 }
             })
             .finally(() => onRefresh?.());
+    }
+
+    return undefined;
+}
+
+function lineageSessionLike(node) {
+    const live = node.live;
+    const isLinked = node.edge === "delegation" || node.edge === "linked";
+
+    return {
+        ...(live ?? { id: node.id, title: node.title }),
+        routine: live?.routine ?? node.routine,
+        routineKind: live?.routineKind ?? node.routineKind,
+        forkedFrom: live?.forkedFrom ?? (node.edge === "fork" ? 0 : undefined),
+        linkedFrom: live?.linkedFrom ?? (isLinked ? 0 : undefined),
     };
+}
+
+function lineageRawTitle(node, opens) {
+    const fallback = opens ? `Session #${node.id}` : node.unavailable ? "Unavailable chat" : "Task";
+
+    return node.agent?.name ?? node.live?.title ?? node.title ?? fallback;
+}
+
+function lineageStateBadge(state, steers) {
+    if (state === "waiting") {
+        return steers ? "Approve" : "Waiting";
+    }
+
+    return state === "failed" ? "Failed" : null;
+}
+
+function buildLineageRowModel(node, { currentId, steers, serverHome, currentSpend }) {
+    const { agent, state } = node;
+    const opens = opensChat(node) && node.unavailable !== true;
+    const host = node.edge === "host";
+    const hostRun = Boolean(
+        host && node.hostSessionId !== undefined && node.hostRunId && agyViewer(),
+    );
+    const isCurrent = opens && node.id === currentId && !host;
+    const sessionLike = lineageSessionLike(node);
+    const pres = sessionNamingPresentation(sessionLike);
+    const rawTitle = lineageRawTitle(node, opens);
+    const title = stripLeadingTitleMarker(rawTitle) || rawTitle;
+
+    return {
+        agent,
+        opens,
+        host,
+        hostRun,
+        isCurrent,
+        sessionLike,
+        pres,
+        rawTitle,
+        title,
+        state,
+        working: state === "working",
+        status: agent ? barState(agent) : undefined,
+        sub: subtitle(node),
+        ctx: delegatedContextOf(node, serverHome),
+        cost: delegatedCostOf(node, { isCurrent, currentSpend }),
+        details: delegatedDetailsOf(node, { home: serverHome, isCurrent, currentSpend }),
+        actions: delegatedActionsOf(node, { opens, isCurrent, host, steers }),
+        canOpen: opens || hostRun,
+        leftIcon: pres.swapLeftIcon && !agent ? pres.leftIcon : nodeIconName(node),
+        badge: lineageStateBadge(state, steers),
+    };
+}
+
+function LineageNodeMark({ model }) {
+    const idleManualClass =
+        model.state === "idle" && model.pres.titleClass ? ` ${model.pres.titleClass}` : "";
+    const glyph = model.agent && !model.agent.busy && model.status !== "waiting";
+
+    return html`<span class=${`sk-mark is-${model.state}${idleManualClass}`} aria-hidden="true">
+        ${
+            glyph
+                ? html`<span class="lineage-agent-mark">${MARKS[model.status]}</span>`
+                : html`<${Icon} name=${model.leftIcon} size=${13} stroke=${1.8} />`
+        }
+    </span>`;
+}
+
+function LineageNodeRight({ node, model }) {
+    const released = model.actions.worktree?.released;
+
+    return html`<span class="lineage-node-right">
+        ${!model.agent && html`<${SessionNamingCues} session=${model.sessionLike} />`}
+        <${StatusBadge} tone=${model.state} label=${model.badge} />
+        ${
+            released &&
+            html`<${StatusBadge}
+                tone="readonly"
+                label="Read-only"
+                title="Worktree released; branch preserved"
+                part="lineage-node-readonly"
+            />`
+        }
+        <${LineageResultBadge} node=${node} state=${model.state} />
+        <span class="lineage-node-edge">${edgeTag(node)}</span>
+        ${
+            node.reusedTarget &&
+            html`<span class="lineage-node-reused" title="Reused existing session">reused</span>`
+        }
+    </span>`;
+}
+
+function LineageNodeButton({ node, depth, model, onSelect }) {
+    const subClass = [
+        "lineage-node-sub",
+        model.agent?.busy && "agent-now",
+        model.status === "failed" && "is-error",
+    ]
+        .filter(Boolean)
+        .join(" ");
+
+    return html`<button
+        type="button"
+        class="lineage-node"
+        data-part="lineage-node"
+        data-session-id=${model.opens ? node.id : undefined}
+        data-depth=${depth}
+        data-state=${model.state}
+        aria-current=${model.isCurrent ? "page" : undefined}
+        title=${node.preview ? `${model.rawTitle}\n${node.preview}` : model.rawTitle}
+        disabled=${!model.canOpen}
+        onClick=${onSelect}
+    >
+        <${LineageNodeMark} model=${model} />
+        <span class="lineage-node-main">
+            <span class="lineage-node-line">
+                <span class=${`lineage-node-title ${model.agent ? "mono" : model.pres.titleClass}`}>
+                    ${model.title}
+                </span>
+                ${model.agent && html`<${AgentWhen} agent=${model.agent} />`}
+                <${CostTag}
+                    amount=${model.cost.amount}
+                    budget=${model.cost.budget}
+                    part="lineage-node-cost"
+                />
+                ${model.agent && html`<${SubagentModel} agent=${model.agent} />`}
+                ${model.agent?.reporting && html`<span class="agent-chip">report on its way to Pi</span>`}
+            </span>
+            ${model.sub && html`<span class=${subClass}>${model.sub}</span>`}
+            <${LineageNodeContext} ctx=${model.ctx} sub=${model.sub} />
+        </span>
+        <${LineageNodeRight} node=${node} model=${model} />
+    </button>`;
+}
+
+function LineageRow({ row, rowCtx, onSelect, onRefresh, onDismissReview }) {
+    const { node, depth, continues, isLast } = row;
+    const [detailsOpen, setDetailsOpen] = useState(false);
+    const [replyOpen, setReplyOpen] = useState(false);
+    const model = buildLineageRowModel(node, rowCtx);
+    const acceptState = useWorktreeAccept(node, model.actions.worktree, onRefresh);
+    const hasDrawer = model.details.length > 0 || model.actions.canReply || model.actions.canAccept;
+    const boxClass = [
+        "lineage-row-box",
+        model.isCurrent && "is-current",
+        node.unread && "is-unread",
+        model.agent && `agent-row ${model.status}`,
+        (detailsOpen || replyOpen) && "is-expanded",
+        workingSheenClass(model.sessionLike, model.working),
+    ]
+        .filter(Boolean)
+        .join(" ");
+
+    const select = () => {
+        if (model.hostRun) {
+            onSelect(null);
+            openAgyRun(node.hostSessionId, node.hostRunId);
+        } else if (model.agent) {
+            onSelect(null);
+            openSubagent(node.id, model.agent);
+        } else if (model.opens) {
+            onSelect(node.id);
+        }
+    };
+
+    const onStop = () => stopLineageNode(node, model.actions, onRefresh);
+    const onHide = () => attempt(() => hide(model.agent)).finally(() => onRefresh?.());
 
     return html`<div
         class="lineage-row"
@@ -822,137 +1007,126 @@ function LineageRow({ row, currentId, steers, onSelect, onRefresh, onDismissRevi
         style=${`--depth:${depth}`}
         data-node-key=${node.nodeKey}
     >
-        ${
-            depth > 0 &&
-            html`<span class="lineage-guides" aria-hidden="true">
-                ${continues.slice(1).map((on, index) =>
-                    on
-                        ? html`<span
-                                  key=${index}
-                                  class="lineage-trunk"
-                                  style=${`--at:${index}`}
-                              ></span>`
-                        : null,
-                )}
-                ${!isLast && html`<span class="lineage-trunk" style=${`--at:${depth - 1}`}></span>`}
-                <span
-                    class=${`lineage-elbow ${isLast ? "" : "is-tee"}`}
-                    style=${`--at:${depth - 1}`}
-                ></span>
-            </span>`
-        }
+        <${LineageGuides} depth=${depth} continues=${continues} isLast=${isLast} />
         <div
             class=${boxClass}
-            data-state=${state}
-            data-peek=${agent?.busy ? node.id : undefined}
-            style=${working ? sheenDelayStyle(node.id) : undefined}
+            data-state=${model.state}
+            data-peek=${model.agent?.busy ? node.id : undefined}
+            style=${model.working ? sheenDelayStyle(node.id) : undefined}
         >
-            <button
-                type="button"
-                class="lineage-node"
-                data-part="lineage-node"
-                data-session-id=${opens ? node.id : undefined}
-                data-depth=${depth}
-                data-state=${state}
-                aria-current=${isCurrent ? "page" : undefined}
-                title=${node.preview ? `${rawTitle}\n${node.preview}` : rawTitle}
-                disabled=${!canOpen}
-                onClick=${select}
-            >
-                <span class=${`sk-mark is-${state}${idleManualClass}`} aria-hidden="true">
-                    ${
-                        agent && !agent.busy && status !== "waiting"
-                            ? html`<span class="lineage-agent-mark">${MARKS[status]}</span>`
-                            : html`<${Icon} name=${leftIcon} size=${13} stroke=${1.8} />`
-                    }
-                </span>
-                <span class="lineage-node-main">
-                    <span class="lineage-node-line">
-                        <span class=${`lineage-node-title ${agent ? "mono" : pres.titleClass}`}>
-                            ${title}
-                        </span>
-                        ${agent && html`<${AgentWhen} agent=${agent} />`}
-                        ${agent && html`<${SubagentModel} agent=${agent} />`}
-                        ${
-                            agent?.reporting &&
-                            html`<span class="agent-chip">report on its way to Pi</span>`
-                        }
-                    </span>
-                    ${
-                        sub &&
-                        html`<span
-                            class=${subClass}
-                        >
-                            ${sub}
-                        </span>`
-                    }
-                </span>
-                <span class="lineage-node-right">
-                    ${!agent && html`<${SessionNamingCues} session=${sessionLike} />`}
-                    ${badge && html`<span class=${`sk-badge is-${state}`}>${badge}</span>`}
-                    <${LineageResultBadge} node=${node} state=${state} />
-                    <span class="lineage-node-edge">${edgeTag(node)}</span>
-                    ${
-                        node.reusedTarget &&
-                        html`<span class="lineage-node-reused" title="Reused existing session">
-                            reused
-                        </span>`
-                    }
-                </span>
-            </button>
-            <${LineageRowActions}
-                node=${node}
-                agent=${agent}
-                host=${host}
-                title=${title}
-                steers=${steers}
-                stopAgent=${stopAgent}
-                hideAgent=${hideAgent}
-                stopTask=${stopTask}
-                onDismissReview=${onDismissReview}
-            />
+            <div class="lineage-row-top">
+                <${LineageNodeButton} node=${node} depth=${depth} model=${model} onSelect=${select} />
+                <${LineageRowActions}
+                    node=${node}
+                    actions=${model.actions}
+                    title=${model.title}
+                    steers=${rowCtx.steers}
+                    busyAccept=${acceptState.busy}
+                    replyOpen=${replyOpen}
+                    detailsOpen=${detailsOpen}
+                    hasDrawer=${hasDrawer}
+                    onReply=${() => setReplyOpen((was) => !was)}
+                    onAccept=${acceptState.accept}
+                    onStop=${onStop}
+                    onHide=${onHide}
+                    onToggleDetails=${() => setDetailsOpen((was) => !was)}
+                    onDismissReview=${onDismissReview}
+                />
+            </div>
+            ${
+                acceptState.error &&
+                !detailsOpen &&
+                html`<div class="error lineage-inline-error lineage-row-error" role="alert">
+                    ${acceptState.error}
+                </div>`
+            }
+            ${
+                replyOpen &&
+                html`<${LineageReplyBar}
+                    node=${node}
+                    title=${model.title}
+                    onSent=${onRefresh}
+                    onClose=${() => setReplyOpen(false)}
+                />`
+            }
+            ${
+                detailsOpen &&
+                html`<${LineageNodeDrawer}
+                    details=${model.details}
+                    actions=${model.actions}
+                    canOpen=${model.canOpen}
+                    isCurrent=${model.isCurrent}
+                    busyAccept=${acceptState.busy}
+                    acceptError=${acceptState.error}
+                    onOpen=${select}
+                    onReply=${() => setReplyOpen(true)}
+                    onAccept=${acceptState.accept}
+                    onStop=${onStop}
+                    onHide=${onHide}
+                />`
+            }
         </div>
     </div>`;
 }
 
-/** The floating tree, opening out of the strip (its head): a spend limit holding reports back, the rows, and live work past the tree's caps. */
-function Popover({ shaped, tree, currentId, held, label, onSelect, onRefresh, review }) {
-    const scrollRef = useRef(null);
-    const steers = canSteer();
-    const rows = flatten(shaped.root);
+function PopoverRows({ rows, rowCtx, onToggleParent, onSelect, onRefresh, review }) {
+    return rows.map((row) =>
+        row.kind === "toggle"
+            ? html`<${LineageCompletedRow}
+                  key=${`completed:${row.parentKey}`}
+                  row=${row}
+                  onToggle=${onToggleParent}
+              />`
+            : html`<${LineageRow}
+                  key=${row.node.nodeKey ?? `${row.node.edge}:${row.node.id}:${row.depth}`}
+                  row=${row}
+                  rowCtx=${rowCtx}
+                  onSelect=${onSelect}
+                  onRefresh=${onRefresh}
+                  onDismissReview=${review?.dismiss}
+              />`,
+    );
+}
 
-    // The rows' peeks: what each working subagent does now.
+/** The floating tree, opening out of the strip (its head): a spend limit holding reports back, the rows, and live work past the tree's caps. */
+function Popover({
+    shaped,
+    tree,
+    currentId,
+    currentSpend,
+    held,
+    label,
+    expanded,
+    onSelect,
+    onRefresh,
+    review,
+}) {
+    const scrollRef = useRef(null);
+    const rowCtx = {
+        currentId,
+        steers: canSteer(),
+        serverHome: store.state.server?.home,
+        currentSpend,
+    };
+    const rows = flatten(shaped.root, shaped.pinned, expanded.parents);
+
     useOnScreen(scrollRef);
 
-    return html`<div
-        class="lineage-popover"
-        role="dialog"
-        aria-label=${label}
-        data-part="lineage-popover"
-    >
+    return html`<div class="lineage-popover" role="dialog" aria-label=${label} data-part="lineage-popover">
         <div class="lineage-scroll" ref=${scrollRef}>
             ${held && html`<${Held} why=${held} onRaise=${() => onSelect(null)} />`}
-            ${
-                tree.hiddenParent &&
-                html`<div class="lineage-note muted small">Earlier parent session is private</div>`
-            }
+            ${tree.hiddenParent && html`<div class="lineage-note muted small">Earlier parent session is private</div>`}
             <div class="lineage-tree" role="list">
-                ${rows.map(
-                    (row) => html`<${LineageRow}
-                        key=${row.node.nodeKey ?? `${row.node.edge}:${row.node.id}:${row.depth}`}
-                        row=${row}
-                        currentId=${currentId}
-                        steers=${steers}
-                        onSelect=${onSelect}
-                        onRefresh=${onRefresh}
-                        onDismissReview=${review?.dismiss}
-                    />`,
-                )}
+                <${PopoverRows}
+                    rows=${rows}
+                    rowCtx=${rowCtx}
+                    onToggleParent=${expanded.toggle}
+                    onSelect=${onSelect}
+                    onRefresh=${onRefresh}
+                    review=${review}
+                />
             </div>
-            ${
-                tree.truncated &&
-                html`<div class="lineage-note muted small">Showing nearest branch window</div>`
-            }
+            ${tree.truncated && html`<div class="lineage-note muted small">Showing nearest branch window</div>`}
             ${
                 shaped.overflow.length > 0 &&
                 html`<section class="lineage-overflow" aria-label="Active beyond tree">
@@ -962,8 +1136,7 @@ function Popover({ shaped, tree, currentId, held, label, onSelect, onRefresh, re
                             (node) => html`<${LineageRow}
                                 key=${`overflow:${node.nodeKey ?? node.id}`}
                                 row=${{ node, depth: 0, continues: [], isLast: true }}
-                                currentId=${currentId}
-                                steers=${steers}
+                                rowCtx=${rowCtx}
                                 onSelect=${onSelect}
                                 onRefresh=${onRefresh}
                                 onDismissReview=${review?.dismiss}
@@ -972,63 +1145,41 @@ function Popover({ shaped, tree, currentId, held, label, onSelect, onRefresh, re
                     </div>
                     ${
                         tree.overflowTruncated &&
-                        html`<div class="lineage-note muted small">
-                            More work is running than this list shows
-                        </div>`
+                        html`<div class="lineage-note muted small">More work is running than this list shows</div>`
                     }
                 </section>`
             }
         </div>
-        <${LineageReviewToast}
-            toast=${review?.toast}
-            onUndo=${review?.undo}
-            onClose=${review?.clear}
-        />
+        <${LineageReviewToast} toast=${review?.toast} onUndo=${review?.undo} onClose=${review?.clear} />
     </div>`;
 }
 
-/**
- * The bar itself, shared by chats and Groups: always drawn while it shows, so its hooks (peeks, ticking times, Escape)
- * hold. `putAwayAgents`: this browser may put it away, as it only shows finished subagents.
- */
-function LineageDock({
-    shaped,
-    tree,
-    currentId,
-    open,
-    setOpen,
-    held,
-    group = false,
-    putAwayAgents,
-    onPutAway,
-    onRefresh,
-    onRetry,
-}) {
-    const wrapRef = useRef(null);
-    const stripRef = useRef(null);
-    const triggerRef = useRef(null);
-    const [, tick] = useState(0);
-    const { counts, agents } = shaped;
-    const working = agents.filter((agent) => agent.busy);
-    const anyWorking = counts.working > 0;
-    const lead = ordered(working)[0];
-    const steers = canSteer();
-    const summary = summaryText(counts, tree.hiddenParent);
-    const review = useReviewDismiss(currentId, onRefresh);
+function useExpandedParents(currentId, tree) {
+    const groupId = tree?.groupId;
+    const [expandedParents, setExpandedParents] = useState(() => new Set());
 
-    // The folded line's peek: what the newest working subagent does now.
-    useOnScreen(stripRef);
-    // Elapsed times tick while a subagent works anywhere in the tree, past its caps too.
     useEffect(() => {
-        if (!shaped.busy) {
-            return undefined;
-        }
+        setExpandedParents(new Set());
+    }, [currentId, groupId]);
 
-        const timer = setInterval(() => tick((count) => count + 1), 1000);
+    const toggleParent = (parentKey) => {
+        setExpandedParents((prev) => {
+            const next = new Set(prev);
 
-        return () => clearInterval(timer);
-    }, [shaped.busy]);
+            if (next.has(parentKey)) {
+                next.delete(parentKey);
+            } else {
+                next.add(parentKey);
+            }
 
+            return next;
+        });
+    };
+
+    return { parents: expandedParents, toggle: toggleParent };
+}
+
+function useDockDismiss(open, setOpen, wrapRef, triggerRef) {
     useEffect(() => {
         if (!open) {
             return undefined;
@@ -1065,6 +1216,54 @@ function LineageDock({
             document.removeEventListener("keydown", onKeyDown, true);
         };
     }, [open]);
+}
+
+/**
+ * The bar itself, shared by chats and Groups: always drawn while it shows, so its hooks (peeks, ticking times, Escape)
+ * hold. `putAwayAgents`: this browser may put it away, as it only shows finished subagents.
+ */
+function LineageDock({
+    shaped,
+    tree,
+    currentId,
+    currentSpend,
+    open,
+    setOpen,
+    held,
+    group = false,
+    putAwayAgents,
+    onPutAway,
+    onRefresh,
+    onRetry,
+}) {
+    const wrapRef = useRef(null);
+    const stripRef = useRef(null);
+    const triggerRef = useRef(null);
+    const [, tick] = useState(0);
+    const expanded = useExpandedParents(currentId, tree);
+    const { counts, agents } = shaped;
+
+    const working = agents.filter((agent) => agent.busy);
+    const anyWorking = counts.working > 0;
+    const lead = ordered(working)[0];
+    const steers = canSteer();
+    const summary = summaryText(counts, tree.hiddenParent);
+    const review = useReviewDismiss(currentId, onRefresh);
+
+    // The folded line's peek: what the newest working subagent does now.
+    useOnScreen(stripRef);
+    // Elapsed times tick while a subagent works anywhere in the tree, past its caps too.
+    useEffect(() => {
+        if (!shaped.busy) {
+            return undefined;
+        }
+
+        const timer = setInterval(() => tick((count) => count + 1), 1000);
+
+        return () => clearInterval(timer);
+    }, [shaped.busy]);
+
+    useDockDismiss(open, setOpen, wrapRef, triggerRef);
 
     const select = (id) => {
         setOpen(false);
@@ -1110,18 +1309,8 @@ function LineageDock({
                                     ${counts.working} working
                                 </span>`
                             }
-                            ${
-                                counts.waiting > 0 &&
-                                html`<span class="sk-badge is-waiting">
-                                    ${counts.waiting} ${steers ? "needs you" : "waiting"}
-                                </span>`
-                            }
-                            ${
-                                counts.failed > 0 &&
-                                html`<span class="sk-badge is-failed">
-                                    ${counts.failed} failed
-                                </span>`
-                            }
+                            ${counts.waiting > 0 && html`<${StatusBadge} tone="waiting" label=${`${counts.waiting} ${steers ? "needs you" : "waiting"}`} />`}
+                            ${counts.failed > 0 && html`<${StatusBadge} tone="failed" label=${`${counts.failed} failed`} />`}
                             <${LineageResultStripBadge} count=${counts.results} />
                             ${held && html`<span class="lineage-strip-held">Reports wait</span>`}
                             ${
@@ -1177,8 +1366,10 @@ function LineageDock({
                         shaped=${shaped}
                         tree=${tree}
                         currentId=${currentId}
+                        currentSpend=${currentSpend}
                         held=${held}
                         label=${group ? "Group lineage" : "Conversation lineage"}
+                        expanded=${expanded}
                         onSelect=${select}
                         onRefresh=${onRefresh}
                         review=${review}
@@ -1449,6 +1640,8 @@ function onlyFinishedSubagents(root, conversationId, tree, overflow) {
     );
 }
 
+const spendOf = (here, view) => (here ? view.conversation?.spend : undefined);
+
 /** A 1:1 chat's bar: its lineage, hand-offs and subagents. The top bar's count of working subagents unfolds it. */
 export function LinkedSessions() {
     const { id: conversationId, view, main } = useConversation();
@@ -1508,6 +1701,7 @@ export function LinkedSessions() {
         shaped=${shaped}
         tree=${tree}
         currentId=${conversationId}
+        currentSpend=${spendOf(here, view)}
         open=${open}
         setOpen=${setOpen}
         held=${here ? view.subagentsHeld : null}

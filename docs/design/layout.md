@@ -42,9 +42,9 @@ at hairlines, a header line that runs across the whole width, quiet section head
   go to Noid. Its empty conversation starts with a few questions ("What needs me?", "What happened today?"), as a plain
   list.
   Since its tools act as you, Noid is yours alone: a guest you invite cannot see it.
-- **Every bot has the session tools too.** Any bot can list, read, start, message, follow, stop, and schedule sessions
-  when its job needs work in a folder on your machine. They act as you, so every bot is yours alone. Bots are not
-  sessions to these tools: a bot reaches another with `bot_intercom`. Making, changing, and archiving bots stays
+- **Every bot has the session tools too.** Any bot can list, read, follow, stop, and schedule sessions when its job
+  needs work in a folder on your machine; only Noid starts and messages them (`team` does that for other bots). They act as you, so every bot is yours alone. Bots are not
+  sessions to these tools: a bot reaches another with `bot_delegate`. Making, changing, and archiving bots stays
   Noid's.
 - **Edges to drag.** The sidebar, browser, and files edges, and the line between the bots and the sessions, use one
   splitter (`web/shell/splitter.js`) instead of separate copies.
