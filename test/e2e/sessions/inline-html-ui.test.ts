@@ -19,12 +19,23 @@ const source = `<input aria-label="Your note" style="display:block;width:180px">
 <details><summary>More info</summary>Native details work.</details>
 <script>
 const input = document.querySelector('input');
-const report = () => parent.postMessage({ visValue: input.value }, '*');
+const report = () => {
+    const box = input.getBoundingClientRect();
+    parent.postMessage({
+        visValue: input.value,
+        visFocused: document.activeElement === input,
+        visInput: { x: box.left + box.width / 2, y: box.top + box.height / 2 },
+    }, '*');
+};
 input.addEventListener('input', report);
+input.addEventListener('focus', report);
+input.addEventListener('blur', report);
 window.addEventListener('message', (event) => {
     if (event.source === parent && event.data === 'read-fixture-note') report();
 });
-report();
+const ready = () => requestAnimationFrame(() => requestAnimationFrame(report));
+if (document.readyState === 'complete') ready();
+else window.addEventListener('load', ready, { once: true });
 </script>`;
 const open = `A quick example\n\n\`\`\`html\n${source}\n`;
 const closed = `${open}\`\`\`\n`;
@@ -148,12 +159,23 @@ async function armRun(scope: string, immediate = false) {
     const frame = query(`${scope} .run-frame`);
     const run = query(`${scope} .rich-run`);
 
-    await ui.page.evaluate(`window.visValue = null;
-        window.addEventListener('message', (event) => {
-            if (event.source === ${frame}?.contentWindow && typeof event.data?.visValue === 'string') {
+    await ui.page.evaluate(`if (window.visMessageListener) {
+            window.removeEventListener('message', window.visMessageListener);
+        }
+        window.visValue = null;
+        window.visFocused = false;
+        window.visInput = null;
+        window.visSized = false;
+        window.visMessageListener = (event) => {
+            if (event.source !== ${frame}?.contentWindow) return;
+            if (event.data?.type === 'nadi-run-size') window.visSized = true;
+            if (typeof event.data?.visValue === 'string') {
                 window.visValue = event.data.visValue;
+                window.visFocused = event.data.visFocused === true;
+                window.visInput = event.data.visInput ?? null;
             }
-        });
+        };
+        window.addEventListener('message', window.visMessageListener);
         if (${immediate}) {
             const mounted = new MutationObserver(() => {
                 const button = ${run};
@@ -168,23 +190,60 @@ async function armRun(scope: string, immediate = false) {
         }`);
 }
 
+async function sandboxInputPoint() {
+    return ui.inPage<{ x: number; y: number }>(`
+        window.visFrame.scrollIntoView({ block: 'center' });
+        await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+        const box = window.visFrame.getBoundingClientRect();
+        return JSON.stringify({
+            x: box.x + window.visFrame.clientLeft + window.visInput.x,
+            y: box.y + window.visFrame.clientTop + window.visInput.y,
+        });
+    `);
+}
+
 async function runningExample(scope: string) {
     const frame = query(`${scope} .run-frame`);
 
-    await untilPage("window.visValue === ''", "script ran only after Run");
-
-    return ui.inPage<{ x: number; y: number }>(`
+    await untilPage(`${frame} !== null`, "run frame mounted");
+    await ui.page.evaluate(`
         window.visFrame = ${frame};
         window.visFrame.scrollIntoView({ block: 'center' });
-        const box = window.visFrame.getBoundingClientRect();
-        return JSON.stringify({ x: box.x + 35, y: box.y + 16 });
     `);
+    await untilPage(
+        "window.visValue === '' && window.visSized && window.visInput !== null",
+        "script ran only after Run",
+    );
+
+    return sandboxInputPoint();
 }
 
 async function runExample(scope: string) {
     await armRun(scope);
 
     return runningExample(scope);
+}
+
+async function typeInSandbox(text: string) {
+    await until(
+        async () => {
+            if (await ui.inPage<boolean>("return JSON.stringify(window.visFocused === true);")) {
+                return true;
+            }
+
+            await ui.page.click(await sandboxInputPoint());
+
+            return ui.inPage<boolean>(`
+                await new Promise((done) =>
+                    requestAnimationFrame(() => requestAnimationFrame(done)),
+                );
+                return JSON.stringify(window.visFocused === true);
+            `);
+        },
+        "focused input in the sandbox",
+        5_000,
+    );
+    await ui.page.type(undefined, text);
 }
 
 async function assertContinuedInput() {
@@ -222,7 +281,8 @@ test(
         `),
                 "true",
             );
-            await ui.page.type(await runExample(chat), "Keep this input");
+            await runExample(chat);
+            await typeInSandbox("Keep this input");
             await untilPage("window.visValue === 'Keep this input'", "typed in the sandbox");
             appendProse.resolve();
             await untilPage(

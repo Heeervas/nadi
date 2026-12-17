@@ -1135,7 +1135,8 @@ export class LinkedSessions implements LinkedSessionsApi {
         state: AgentState,
         opts: TeamLinkedCreateOptions,
     ): Promise<void> {
-        await this.#app.toolPolicies.derive(tx, source, child, opts.named);
+        // A team worker, named or not, keeps `request_capability` when its lead has it (never widened); a fork does not.
+        await this.#app.toolPolicies.derive(tx, source, child, opts.named, [], true);
 
         if (opts.named !== undefined) {
             state.cwd = opts.settings.cwd;

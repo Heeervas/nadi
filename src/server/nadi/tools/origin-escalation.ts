@@ -4,7 +4,8 @@
  * - execution: the chat whose call waits (`ApprovalRequest.conversationId`). It keeps its own authority.
  * - provenance: the work that call does, read from the chat's live run: one tracked hand-off (its brief, or a result
  *   coming back to the bot it was handed to), the owner's own chat, or the one message a worker runs now (its native
- *   submission, and the hand-off or Group turn its reporter recorded for it, `SubagentsDoc.work`).
+ *   submission, and the hand-off or Group turn its reporter recorded for it, `SubagentsDoc.work`; for a linked
+ *   `team` session, its lead's operation for that message, `TeamWorkDoc`).
  * - display: the chat that also shows the card (`bubbleTo`): the owner's chat at the root of the hand-off chain, the
  *   Group room that asked, or the worker's root chat.
  * - beneficiary: the bot a permanent grant saves to: the execution chat's own bot, never the display chat's. A worker
@@ -29,7 +30,12 @@ import {
 import { isDeepStrictEqual } from "node:util";
 import type { NadiApp } from "../../app.ts";
 import type { ApprovalAnswer, ApprovalRequest } from "../../extension-runtime/host.ts";
-import { BotPoliciesDoc, SubagentsDoc, type HelperOrigin } from "../../storage/docs.ts";
+import {
+    BotPoliciesDoc,
+    SubagentsDoc,
+    TeamWorkDoc,
+    type HelperOrigin,
+} from "../../storage/docs.ts";
 import {
     DelegationsDoc,
     MAX_AUTHORITY_HOPS,
@@ -37,6 +43,7 @@ import {
 } from "../bots/coordination/delegation-provenance.ts";
 import { delegatedInput, incomingDelegationReceipt } from "../bots/coordination/delegations.ts";
 import { ownerOf } from "../bots/owner.ts";
+import { isTeamOperationActive } from "../bots/coordination/team-ops.ts";
 import { spawnRunEligible } from "../bots/coordination/worker-admission.ts";
 import { workerIn } from "../bots/coordination/worker-context.ts";
 import { denyInTime } from "./approvals.ts";
@@ -191,13 +198,47 @@ async function chatRoute(
     return via === undefined ? undefined : { ...base, ...via };
 }
 
-/** The reporter that sent a worker this message, and whose work it does (`SubagentsDoc.work`). */
-async function reporterOf(app: NadiApp, tx: Tx, id: ConversationId, submission: string) {
+/**
+ * A linked session (a `team` session worker) works for its lead, never as its bot: only removing privileges may rest
+ * on that link alone. What it may get comes from its lead's operation for the message it runs (`leadOperation`).
+ */
+export function isLinkedWorker(app: NadiApp, id: ConversationId): boolean {
+    return app.parentOf(id) === undefined && app.sessionMeta(id)?.linkedFrom !== undefined;
+}
+
+const leadOf = (app: NadiApp, id: ConversationId) =>
+    app.sessionMeta(id)!.linkedFrom!.id as unknown as ConversationId;
+
+/** The lead's live operation that sent this message: by its submission, or by request id while it is admitted. */
+async function leadOperation(app: NadiApp, tx: Tx, id: ConversationId, sub: SubmissionRecord) {
+    const { operations } = await tx.doc(TeamWorkDoc, leadOf(app, id));
+
+    return Object.values(operations).find(
+        (op) =>
+            op.engine === "session" &&
+            op.worker === id &&
+            isTeamOperationActive(op) &&
+            (op.submission === undefined
+                ? op.requestId === sub.requestId
+                : op.submission === sub.id),
+    );
+}
+
+/**
+ * Whose work the message a worker runs does: its reporter's record (`SubagentsDoc.work`), or a linked worker's lead
+ * operation. Undefined when none sent it, as a sibling's message.
+ */
+async function reporterOf(app: NadiApp, tx: Tx, id: ConversationId, sub: SubmissionRecord) {
     const parent = app.parentOf(id);
-    const work = parent === undefined ? undefined : (await tx.doc(SubagentsDoc, parent)).work;
+
+    if (parent === undefined) {
+        return leadOperation(app, tx, id, sub);
+    }
+
+    const { work } = await tx.doc(SubagentsDoc, parent);
 
     return Object.values(work ?? {}).find(
-        (each) => each.child === id && String(each.submission) === submission,
+        (each) => each.child === id && String(each.submission) === String(sub.id),
     );
 }
 
@@ -228,6 +269,30 @@ async function originHolds(
 }
 
 /**
+ * The work a worker's message does, while it holds: its origin and open hand-off, if any. A linked worker's message
+ * must be its lead's operation; a message none sent (a sibling's, the owner's own there) does no work.
+ */
+async function workerWork(
+    app: NadiApp,
+    tx: Tx,
+    id: ConversationId,
+    sub: SubmissionRecord,
+    ownerId: string,
+) {
+    const reporter = await reporterOf(app, tx, id, sub);
+
+    if (reporter === undefined && isLinkedWorker(app, id)) {
+        return undefined;
+    }
+
+    const held = await originHolds(app, tx, reporter?.origin, ownerId);
+
+    return held === false
+        ? undefined
+        : { origin: reporter?.origin, via: held === true ? undefined : held };
+}
+
+/**
  * A worker's card shows where the work of the message it runs now goes: the hand-off or Group turn its reporter
  * recorded, or its root chat. A worker spawned by outside input carries that warning.
  */
@@ -243,19 +308,19 @@ async function workerRoute(
         return undefined;
     }
 
+    // The message the run started with, whoever recorded it: the key stays the same once its lead fills its operation.
     const work = {
         kind: "worker" as const,
         chat: Number(id),
         submission: String(live.run.inputs[0]),
     };
-    const origin = (await reporterOf(app, tx, id, work.submission))?.origin;
-    const held = await originHolds(app, tx, origin, ownerId);
+    const holds = await workerWork(app, tx, id, live.subs[0]!, ownerId);
 
-    if (held === false) {
+    if (holds === undefined) {
         return undefined;
     }
 
-    const via = held === true ? undefined : held;
+    const { origin, via } = holds;
     const binding = workerIn(await tx.doc(BotPoliciesDoc), app, id);
     const external =
         via?.externalRelay === true ||
@@ -267,14 +332,14 @@ async function workerRoute(
         execution: id,
         provenance: "worker",
         work,
-        display: via?.display ?? app.rootOf(id),
+        display: via?.display ?? app.rootOf(isLinkedWorker(app, id) ? leadOf(app, id) : id),
         ...(audience === undefined ? {} : { audience }),
         ...(external ? { externalRelay: true as const } : {}),
     };
 }
 
 async function routeIn(app: NadiApp, tx: Tx, id: ConversationId, ownerId: string) {
-    return app.parentOf(id) === undefined
+    return app.parentOf(id) === undefined && !isLinkedWorker(app, id)
         ? chatRoute(app, tx, id, ownerId)
         : workerRoute(app, tx, id, ownerId);
 }
@@ -338,14 +403,13 @@ export async function workOpen(app: NadiApp, tx: Tx, id: ConversationId, work: W
     }
 
     const sub = await tx.submission(work.submission as unknown as SubmissionId);
-    const origin = (await reporterOf(app, tx, id, work.submission))?.origin;
 
-    return (
-        Number(id) === work.chat &&
-        sub?.conversationId === id &&
-        sub.status === "placed" &&
-        (await originHolds(app, tx, origin, owner.id)) !== false
-    );
+    if (Number(id) !== work.chat || sub?.conversationId !== id || sub.status !== "placed") {
+        return false;
+    }
+
+    // A linked worker's work is its lead's operation: gone or stopped, the work is closed.
+    return (await workerWork(app, tx, id, sub, owner.id)) !== undefined;
 }
 
 type Asker = {

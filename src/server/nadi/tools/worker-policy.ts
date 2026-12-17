@@ -15,6 +15,8 @@
  * - Exclusions (the target's `excludeTools`, template ones included, and `!server:tool` denies), system tools and the
  *   placement win over every grant: inherited, borrowed, temporary or work-scoped (`ToolPolicies.#grantCeiling`).
  * - `request_capability` is always there: what a worker lacks it asks for, for its task only.
+ * - A linked session worker (`team` session engine) always has `team` to message its team: `team-router.ts` keeps a
+ *   worker whose own profile lacks it to `ask`, `reply`, `send` and `list`.
  * - Workers bound before this (no `composition` on their record) keep the earlier rule: everything intersected, no MCP.
  */
 import type { Context } from "@earendil-works/chord/context";
@@ -24,6 +26,9 @@ import type { BotProfile } from "../bots/bots.ts";
 import { mcpToolName } from "../mcp/tools.ts";
 import { CAPABILITY_REQUEST_TOOL } from "./capability-request.ts";
 import type { ToolSelection } from "./policy-types.ts";
+
+/** The team tool: a linked session worker's way to message its team. */
+export const TEAM_TOOL = "team";
 
 /** Stored on a named child's record (`BotPolicies.namedChildren`): it follows this file's rule. */
 export const WORKER_COMPOSITION = 1;
@@ -52,6 +57,8 @@ export type WorkerPolicy = {
     caller: Filter[];
     composed: boolean;
     delegated: boolean;
+    /** A linked session worker: it may message its team with `team`. */
+    peer: boolean;
     mcp: WorkerMcp;
     excluded: (name: string) => boolean;
     system: (name: string) => boolean;
@@ -69,6 +76,10 @@ export function workerAllows(policy: WorkerPolicy): (name: string) => boolean {
         // A worker asks for what it lacks; the owner's card decides.
         if (name === CAPABILITY_REQUEST_TOOL) {
             return policy.composed;
+        }
+
+        if (name === TEAM_TOOL && policy.peer) {
+            return true;
         }
 
         if (mcpToolName(name)) {

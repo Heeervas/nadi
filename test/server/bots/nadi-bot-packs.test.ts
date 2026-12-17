@@ -395,6 +395,7 @@ test("Host packs get separate folders; leads can delegate and Reviewer remains r
         "browser",
         "bot_delegate",
         "subagent",
+        "team",
         "ask",
         "artifact",
         "memory",
@@ -743,6 +744,7 @@ function assertStarterContract(
 
     if (file === "dev-coordinator.md") {
         assert.ok(tools.includes("subagent"), "dev-coordinator.md includes subagent");
+        assert.ok(tools.includes("team"), "dev-coordinator.md includes team beside subagent");
         assert.deepEqual(frontmatter.delegates, ["scout", "researcher", "builder", "reviewer"]);
     }
 

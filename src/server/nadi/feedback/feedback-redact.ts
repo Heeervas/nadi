@@ -4,7 +4,8 @@ const HEADERS = "authorization|proxy-authorization|cookie|set-cookie|x-api-key|x
 const SECRET_KEYS = `api[_-]?key|(?:access|refresh|id)[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|pwd|secret|token|${HEADERS}`;
 
 export const TOOL_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
-export const CALL_ID = /^[a-zA-Z0-9_.:-]{1,256}(?:\/c[1-9]\d{0,2})?$/;
+// Providers join item IDs with `|` (e.g. `call_x|fc_y`); keep it literal, never a separator.
+export const CALL_ID = /^[a-zA-Z0-9_.:|-]{1,256}(?:\/c[1-9]\d{0,2})?$/;
 
 // Adapted from title redaction; tool diagnostics can include entire headers and URLs.
 function redact(text: string): string {

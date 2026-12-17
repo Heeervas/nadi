@@ -2315,6 +2315,13 @@ function handleAuth(data) {
         return;
     }
 
+    if (data.step === "cancelled") {
+        endedSignIns.add(data.flowId);
+        store.set((state) => (state.auth?.flowId === data.flowId ? { auth: null } : {}));
+
+        return;
+    }
+
     if (data.step === "done") {
         endedSignIns.add(data.flowId);
     }

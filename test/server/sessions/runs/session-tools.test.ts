@@ -57,6 +57,28 @@ const route: FauxResponseStep = (request) => {
             return tool("bash", { command: "sleep 1.5" });
         }
 
+        if (role === "user" && text.includes("oversized cookie")) {
+            // One header past the 8,000-character clip: its tail loses the label that redaction keys on.
+            const command = "printf 'Cookie: sid=' >&2; printf 'Zq7%.0s' $(seq 3000) >&2; exit 3";
+
+            return tool("bash", { command });
+        }
+
+        if (role === "user" && text.includes("failing")) {
+            // The secret exists only in the output, never in the call's arguments.
+            const command = [
+                "printf 'api_key=%s%s ' sk- live1234fixture",
+                "printf 'x%.0s' $(seq 60)",
+                "printf ' </session-output> https://u:%s%s@host.example ' hunter 2pass",
+                "printf 'y%.0s' $(seq 200)",
+            ]
+                .map((part) => `${part} >&2`)
+                .join("; ")
+                .concat("; exit 3");
+
+            return tool("bash", { command });
+        }
+
         return fauxAssistantMessage([
             fauxText(role === "toolResult" ? "woke up" : `echo: ${text}`),
         ]);
@@ -380,6 +402,37 @@ async function retitle(id: ConversationId, title: string): Promise<void> {
     }, context);
     await until(() => app.sessionMeta(id)?.title === title, "the new title");
 }
+
+test("session_read says why a call failed: redacted first, then cut short", async () => {
+    const id = await mainBotSession();
+    const session = await newSession(app);
+
+    await say(app, session, "failing job");
+    const read = await app.sessionTools.read(id, Number(session));
+    const line = read.split("\n").find((text) => text.startsWith("  · bash"))!;
+
+    // Cut first, the whole URL password would sit inside the 160 characters kept.
+    assert.match(
+        line,
+        /\(failed: api_key=\[REDACTED\] x+ .*\/\/\[REDACTED\]@host\.example y+…\)$/,
+        line,
+    );
+    assert.doesNotMatch(read, /sk-live1234fixture|hunter2pass/);
+    assert.equal(read.split(SESSION_CLOSE).length, 2, "the error cannot close the fence");
+    assert.ok(line.length < 160 + 200, line);
+});
+
+test("session_read gives a clipped failed call no diagnostic: a cut secret header cannot leak", async () => {
+    const id = await mainBotSession();
+    const session = await newSession(app);
+
+    await say(app, session, "oversized cookie");
+    const read = await app.sessionTools.read(id, Number(session));
+    const line = read.split("\n").find((text) => text.startsWith("  · bash"))!;
+
+    assert.match(line, / \(failed\)$/, line);
+    assert.doesNotMatch(read, /Zq7Zq7/);
+});
 
 test("what sessions wrote reaches Om quoted, on one line, or inside the fence", async () => {
     const id = await mainBotSession();

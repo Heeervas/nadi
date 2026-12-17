@@ -30653,6 +30653,10 @@ body:has(.scratch-sheet) .overlay:is([data-for="sheet"], .pop-overlay) {
     overflow-wrap: anywhere;
 }
 
+.starter-updates + .starter-updates {
+    margin-top: calc(10px * var(--space-y));
+}
+
 .starter-updates label {
     display: inline-flex;
     align-items: center;

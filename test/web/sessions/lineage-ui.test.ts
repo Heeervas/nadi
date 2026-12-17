@@ -1546,7 +1546,11 @@ function clutteredLineageTree(rootId: number, currentId: number) {
     };
 }
 
-async function openClutteredPopover(rootId: number, currentId: number) {
+async function openClutteredPopover(
+    rootId: number,
+    currentId: number,
+    tree: Record<string, unknown> = clutteredLineageTree(rootId, currentId),
+) {
     await page.navigate(`${base}/s/${currentId}`);
     await until(
         () =>
@@ -1555,7 +1559,7 @@ async function openClutteredPopover(rootId: number, currentId: number) {
             ),
         "session ready",
     );
-    await stubLineage(clutteredLineageTree(rootId, currentId));
+    await stubLineage(tree);
     await page.evaluate(
         `(await import("/sessions/stream/store.js")).store.set({ sessionsRevision: Date.now() }); 1`,
     );
@@ -1632,6 +1636,112 @@ test(
                 `return JSON.stringify(document.querySelector('[data-part="lineage-completed-toggle"]').textContent.trim())`,
             ),
             "+3 completed",
+        );
+    },
+);
+
+function unreadSettledTree(
+    rootId: number,
+    currentId: number,
+    unreadOlderId: number,
+    unreadGrandId: number,
+) {
+    const now = Date.now();
+    const del = (key: string, id: number, at: number, extra: Record<string, unknown> = {}) => ({
+        id,
+        nodeKey: `delegation:${key}`,
+        delegationId: key,
+        botName: "Worker",
+        title: key,
+        edge: "delegation",
+        state: "idle",
+        at,
+        children: [],
+        ...extra,
+    });
+    const link = (id: number, at: number) => ({
+        id,
+        nodeKey: `linked:${id}`,
+        title: `Linked ${id}`,
+        edge: "linked",
+        state: "idle",
+        at,
+        children: [],
+    });
+
+    return {
+        currentId,
+        root: {
+            id: rootId,
+            nodeKey: `session:${rootId}`,
+            title: "Owner chat",
+            edge: "root",
+            state: "idle",
+            children: [
+                ...Array.from({ length: 5 }, (_, i) =>
+                    del(`recent-${i}`, 996_000 + i, now + (5 - i) * 10_000),
+                ),
+                link(unreadOlderId, now - 200_000),
+                del("settled-parent", 996_100, now - 250_000, {
+                    children: [link(unreadGrandId, now - 260_000)],
+                }),
+                del("pin-working", 996_201, now - 300_000, { state: "working" }),
+                del("pin-waiting", 996_202, now - 310_000, { state: "waiting" }),
+                del("pin-failed", 996_203, now - 320_000, { state: "failed" }),
+                del("pin-review", 996_204, now - 330_000, { reviewPending: true }),
+                link(currentId, now - 340_000),
+            ],
+        },
+        counts: { delegations: 10, linked: 3, forks: 0, subagents: 0, hosts: 0 },
+    };
+}
+
+test(
+    "settled unread children fold into +N completed while spine, active, failed, and review stay pinned",
+    real,
+    async () => {
+        const rootId = Number(await newSession(ui.app));
+        const currentId = Number(await newSession(ui.app));
+        const unreadOlderId = await newSession(ui.app);
+        const unreadGrandId = await newSession(ui.app);
+
+        await say(ui.app, unreadOlderId, "Unread older child finished");
+        await say(ui.app, unreadGrandId, "Unread grandchild finished");
+        await page.setViewport(VIEWPORTS.mobile);
+        await openClutteredPopover(
+            rootId,
+            currentId,
+            unreadSettledTree(rootId, currentId, Number(unreadOlderId), Number(unreadGrandId)),
+        );
+
+        const collapsed = await inPage<{ keys: string[]; toggleText: string }>(`
+            return JSON.stringify({
+                keys: [...document.querySelectorAll('.lineage-tree [data-node-key]')].map((el) => el.dataset.nodeKey),
+                toggleText: document.querySelector('[data-part="lineage-completed-toggle"]').textContent.trim(),
+            });
+        `);
+
+        assert.equal(collapsed.toggleText, "+2 completed");
+        assert.ok(!collapsed.keys.includes(`linked:${unreadOlderId}`));
+        assert.ok(!collapsed.keys.includes("delegation:settled-parent"));
+
+        for (const pinnedKey of [
+            `linked:${currentId}`,
+            "delegation:pin-working",
+            "delegation:pin-waiting",
+            "delegation:pin-failed",
+            "delegation:pin-review",
+        ]) {
+            assert.ok(collapsed.keys.includes(pinnedKey), `${pinnedKey} stays pinned`);
+        }
+
+        await page.click({ selector: '[data-part="lineage-completed-toggle"]' });
+        await until(
+            () =>
+                inPage<boolean>(
+                    `return JSON.stringify(document.querySelector('[data-node-key="linked:${unreadOlderId}"] .lineage-row-box.is-unread') !== null && document.querySelector('[data-node-key="linked:${unreadGrandId}"] .lineage-row-box.is-unread') !== null)`,
+                ),
+            "folded unread children revealed with unread styling",
         );
     },
 );

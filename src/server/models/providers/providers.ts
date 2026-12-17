@@ -98,6 +98,8 @@ export function renewalRefused(error: unknown): boolean {
 interface AuthFlow {
     id: string;
     userId: string;
+    providerId: string;
+    providerName: string;
     prompts: Map<
         string,
         { resolve: (value: string) => void; reject: (error: Error) => void; requiresKey: boolean }
@@ -300,25 +302,67 @@ export class Providers {
         });
     }
 
+    #sendAuth(flow: AuthFlow, data: Record<string, unknown>): void {
+        for (const client of this.#app.clients) {
+            if (client.user.id === flow.userId) {
+                client.send("auth", {
+                    flowId: flow.id,
+                    providerId: flow.providerId,
+                    providerName: flow.providerName,
+                    ...data,
+                });
+            }
+        }
+    }
+
+    #cancelFlow(flow: AuthFlow, notify = true): void {
+        this.#flows.delete(flow.id);
+
+        for (const prompt of flow.prompts.values()) {
+            prompt.reject(new Error("cancelled"));
+        }
+
+        flow.prompts.clear();
+        flow.abort.abort();
+
+        if (notify) {
+            this.#sendAuth(flow, { step: "cancelled" });
+        }
+    }
+
+    #cancelMatchingFlows(predicate: (flow: AuthFlow) => boolean): void {
+        for (const flow of [...this.#flows.values()]) {
+            if (predicate(flow)) {
+                this.#cancelFlow(flow);
+            }
+        }
+    }
+
     startLogin(user: User, providerId: string, type: "api_key" | "oauth"): string {
         const app = this.#app;
+
+        // Abort any abandoned or superseded sign-in for this provider or user so ModelRuntime's
+        // per-provider credential queue cannot deadlock behind an unanswered prompt.
+        this.#cancelMatchingFlows(
+            (existing) => existing.providerId === providerId || existing.userId === user.id,
+        );
+
+        // Its name, as the Providers sheet shows it, for the dialog's title and the notice when it worked.
+        const providerName = app.models.getProvider(providerId)?.name ?? providerId;
         const flow: AuthFlow = {
             id: randomUUID(),
             userId: user.id,
+            providerId,
+            providerName,
             prompts: new Map(),
             abort: new AbortController(),
         };
 
         this.#flows.set(flow.id, flow);
 
-        // Its name, as the Providers sheet shows it, for the dialog's title and the notice when it worked.
-        const providerName = app.models.getProvider(providerId)?.name ?? providerId;
-
         const send = (data: Record<string, unknown>) => {
-            for (const client of app.clients) {
-                if (client.user.id === user.id) {
-                    client.send("auth", { flowId: flow.id, providerId, providerName, ...data });
-                }
+            if (!flow.abort.signal.aborted) {
+                this.#sendAuth(flow, data);
             }
         };
 
@@ -326,8 +370,12 @@ export class Providers {
 
         const interaction = {
             signal: flow.abort.signal,
-            prompt: (prompt: AuthPrompt) =>
-                new Promise<string>((resolvePrompt, rejectPrompt) => {
+            prompt: (prompt: AuthPrompt) => {
+                if (flow.abort.signal.aborted) {
+                    return Promise.reject(new Error("cancelled"));
+                }
+
+                return new Promise<string>((resolvePrompt, rejectPrompt) => {
                     const promptId = randomUUID();
 
                     lastPromptType = prompt.type;
@@ -338,13 +386,18 @@ export class Providers {
                     });
                     const { signal, ...shown } = prompt;
 
-                    signal?.addEventListener("abort", () => {
-                        flow.prompts.delete(promptId);
-                        send({ step: "prompt-closed", promptId });
-                        rejectPrompt(new Error("cancelled"));
-                    });
+                    signal?.addEventListener(
+                        "abort",
+                        () => {
+                            flow.prompts.delete(promptId);
+                            send({ step: "prompt-closed", promptId });
+                            rejectPrompt(new Error("cancelled"));
+                        },
+                        { once: true },
+                    );
                     send({ step: "prompt", promptId, prompt: shown });
-                }),
+                });
+            },
             notify: (event: unknown) => send({ step: "event", event }),
         };
 
@@ -391,12 +444,10 @@ export class Providers {
             throw new HttpError(400, "Enter an API key.");
         }
 
-        flow.prompts.delete(promptId);
-
         if (value === undefined) {
-            prompt.reject(new Error("cancelled"));
-            flow.abort.abort();
+            this.#cancelFlow(flow);
         } else {
+            flow.prompts.delete(promptId);
             prompt.resolve(value);
         }
     }
@@ -409,15 +460,11 @@ export class Providers {
             return;
         }
 
-        for (const prompt of flow.prompts.values()) {
-            prompt.reject(new Error("cancelled"));
-        }
-
-        flow.prompts.clear();
-        flow.abort.abort();
+        this.#cancelFlow(flow);
     }
 
     async logout(providerId: string): Promise<void> {
+        this.#cancelMatchingFlows((flow) => flow.providerId === providerId);
         await this.#app.models.logout(providerId);
         await this.#app.models.getAvailable().catch(() => []);
         this.#signedInOrOut(providerId);
@@ -441,8 +488,8 @@ export class Providers {
     close(): void {
         this.modelRefresh.close();
 
-        for (const flow of this.#flows.values()) {
-            flow.abort.abort();
+        for (const flow of [...this.#flows.values()]) {
+            this.#cancelFlow(flow, false);
         }
     }
 }

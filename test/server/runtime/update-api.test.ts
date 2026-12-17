@@ -24,7 +24,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { refuseNewerDataVersion, stampDataVersion } from "../../../src/data-version.ts";
 import { checkForUpdate } from "../../../src/launcher/recovery/update-git.ts";
 import { createHandler } from "../../../src/server/http.ts";
-import type { UpdateHost, UpdateRequest } from "../../../src/server/nadi/updates.ts";
+import {
+    customBotAdvisoryFor,
+    type UpdateHost,
+    type UpdateRequest,
+} from "../../../src/server/nadi/updates.ts";
 
 after(cleanUp);
 
@@ -682,4 +686,27 @@ test("an updater that dies without reporting leaves Nadi stopped", unix, async (
     assert.deepEqual(await f.exited, [0, null], f.output());
     assert.match(f.output(), /without saying whether the checkout can run, so Nadi stays stopped/);
     assert.doesNotMatch(f.output(), /Starting the server/);
+});
+
+test("customBotAdvisory tracks installed release and hides on failed updates", unix, async (t) => {
+    assert.equal(customBotAdvisoryFor("0.15.9"), undefined);
+    const advisory = customBotAdvisoryFor("0.16.0");
+
+    assert.equal(advisory?.id, "orchestration-unification-0.16");
+    assert.match(advisory?.prompt ?? "", /Nadi v0\.16\.0[^]*Do not edit/);
+    assert.equal(customBotAdvisoryFor("0.16.0", { ok: false }), undefined);
+
+    const checkout = join(root, "advisory-checkout");
+
+    mkdirSync(checkout, { recursive: true });
+    const { call, data } = await api(t, "advisory-api", { updateCheckout: checkout });
+
+    assert.equal((await call("GET")).body.customBotAdvisory?.id, "orchestration-unification-0.16");
+    writeFileSync(
+        join(data, "update.json"),
+        JSON.stringify({
+            lastUpdate: { ok: false, fromSha: "", toSha: "1".repeat(40), targetRef: "main" },
+        }),
+    );
+    assert.equal((await call("GET")).body.customBotAdvisory, undefined);
 });

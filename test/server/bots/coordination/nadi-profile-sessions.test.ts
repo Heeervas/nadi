@@ -1681,10 +1681,10 @@ test("only the owner can see or start a profile chat; generic bot tools cannot a
             assert.ok(!list.some((row: { id: number }) => row.id === Number(fresh)));
         }
 
-        await assert.rejects(app.sessionTools.read(main, Number(fresh)), /use bot_intercom/);
+        await assert.rejects(app.sessionTools.read(main, Number(fresh)), /use bot_delegate send/);
         await assert.rejects(
             app.sessionTools.send(main, Number(fresh), "not here", false, "none"),
-            /use bot_intercom/,
+            /use bot_delegate send/,
         );
 
         await say(app, fresh, "start here");

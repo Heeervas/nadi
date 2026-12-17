@@ -48,6 +48,7 @@ import {
     readable,
 } from "./session-history.ts";
 import { clip, defang, quoted } from "./fence.ts";
+import { sanitizeFeedbackText } from "../../nadi/feedback/feedback-redact.ts";
 import { git } from "../../work/code/git.ts";
 import { originRepo, parseRepo, requirePush, sameRepo } from "../../work/code/github.ts";
 import {
@@ -194,6 +195,43 @@ function callLine(name: string, args: Record<string, unknown>): string {
     ) as string | undefined;
 
     return first === undefined ? name : `${name} ${snippet(first, 120)}`;
+}
+
+const FAILURE_CHARS = 160;
+
+/** A failed call's own error, redacted before it is cut; bare `(failed)` when nothing safe is left. */
+function failureNote(text: string): string {
+    try {
+        const reason = snippet(
+            sanitizeFeedbackText(text, 1000)
+                .replace(/<\/?harness>/g, "")
+                .trim()
+                .replace(/^\[error\]\s*/i, ""),
+            FAILURE_CHARS,
+        );
+
+        return reason === "" ? " (failed)" : ` (failed: ${reason})`;
+    } catch {
+        return " (failed)";
+    }
+}
+
+/**
+ * This page's failed tool calls by call id, each with its compact diagnostic. A clipped output gets none: the clip can
+ * split a secret from the label its redaction keys on.
+ */
+function failureNotes(projected: readonly ClientEntry[]): Map<string, string> {
+    return new Map(
+        projected.flatMap((entry) => {
+            if (entry.kind !== "toolResult" || !entry.isError) {
+                return [];
+            }
+
+            const note = entry.clipped === undefined ? failureNote(entry.text) : " (failed)";
+
+            return [[entry.callId, note] as const];
+        }),
+    );
 }
 
 /** How long ago, in a word or two. */
@@ -479,7 +517,7 @@ export class SessionTools {
         // bots are reached as bots, with what bot mail keeps track of.
         if (this.isBot(id)) {
             throw new Error(
-                `${String(sessionId)} is a bot's session, which session tools do not read. For work you delegated there, call bot_delegate with only its id; to talk to the bot, use bot_intercom or bot_brief.`,
+                `${String(sessionId)} is a bot's session, which session tools do not read. For work you delegated there, call bot_delegate with only its id; to message the bot, use bot_delegate send or ask.`,
             );
         }
 
@@ -1142,11 +1180,7 @@ export class SessionTools {
         const id = this.#session(botId, user, sessionId);
         const meta = app.sessionMeta(id)!;
         const { projected, lastAnswer, part } = await this.#currentPage(id, entries, answerFrom);
-        const failed = new Set(
-            projected.flatMap((entry) =>
-                entry.kind === "toolResult" && entry.isError ? [entry.callId] : [],
-            ),
-        );
+        const failed = failureNotes(projected);
         const lines: string[] = [];
         const lineChars = this.#app.config.limit("sessionReadMessageChars");
         let shown = false;
@@ -1166,7 +1200,7 @@ export class SessionTools {
                         }
                     } else if (block.type === "toolCall") {
                         lines.push(
-                            `  · ${callLine(block.name, block.args)}${failed.has(block.id) ? " (failed)" : ""}`,
+                            `  · ${callLine(block.name, block.args)}${failed.get(block.id) ?? ""}`,
                         );
                     }
                 }

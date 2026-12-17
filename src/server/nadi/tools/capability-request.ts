@@ -51,6 +51,7 @@ import { fitsSkillList } from "../skills/skills.ts";
 import { describe } from "../../runtime/errors.ts";
 import {
     escalate,
+    isLinkedWorker,
     resolveEscalation,
     ROUTE_CHANGED,
     routeKey,
@@ -617,14 +618,19 @@ export class CapabilityRequest {
         return { origin, bot, anchorId };
     }
 
-    /** Who asks: an active bot's own chat, or a worker (subagent) of one, which may get its work's grant only. */
+    /**
+     * Who asks: an active bot's own chat, or a worker of one (a subagent, or a linked `team` session working for its
+     * lead's bot), which may get its work's grant only.
+     */
     requesterOf(id: ConversationId) {
         const app = this.#app;
 
         if (app.parentOf(id) === undefined) {
             const active = this.#activeBotOrigin(id);
 
-            return active === undefined ? undefined : { ...active, worker: false };
+            return active === undefined
+                ? undefined
+                : { ...active, worker: isLinkedWorker(app, id) };
         }
 
         const root = app.isDeleted(id) ? undefined : this.#activeBotOrigin(app.rootOf(id));
@@ -721,7 +727,11 @@ export class CapabilityRequest {
         const excluded = await app.toolPolicies.excludedFromGrants(id, resolved.agentToolNames);
 
         if (route === undefined) {
-            return reply("This task is no longer running, so nothing can be granted to it.");
+            return reply(
+                isLinkedWorker(app, id)
+                    ? "Only work your lead sent through team can get a grant here. Ask your lead (team ask), or put the need in your report."
+                    : "This task is no longer running, so nothing can be granted to it.",
+            );
         }
 
         // Forbidden, not missing: no card could give it.

@@ -5330,9 +5330,11 @@ export class NadiApp {
                 continue;
             }
 
-            const target = request.hostLaunch
-                ? (request.bubbleTo ?? request.conversationId)
-                : request.conversationId;
+            // The owner sees a linked worker's card once, on its lead's row; the card still runs in the worker.
+            const target =
+                request.hostLaunch || (includeHost && this.#bubblesToLead(request))
+                    ? (request.bubbleTo ?? request.conversationId)
+                    : request.conversationId;
             const session = String(this.rootOf(target));
             const kept = asks.get(session);
 
@@ -5344,13 +5346,20 @@ export class NadiApp {
 
             asks.set(session, {
                 ...approvalView(request, ASK_SUBJECT, ASK_REASON),
-                conversationId: Number(target),
+                conversationId: Number(request.hostLaunch ? target : request.conversationId),
                 at: request.createdAt,
                 count: (kept?.count ?? 0) + 1,
             });
         }
 
         return asks;
+    }
+
+    /** A linked `team` worker's card shown in its lead's chat (`origin-escalation.ts`). */
+    #bubblesToLead(request: ApprovalRequest): boolean {
+        const lead = this.sessionMeta(this.rootOf(request.conversationId))?.linkedFrom?.id;
+
+        return lead !== undefined && Number(request.bubbleTo) === lead;
     }
 
     /** What every person's session list is built from alike: worked out once for all the lists of one broadcast. */

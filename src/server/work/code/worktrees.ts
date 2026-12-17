@@ -95,14 +95,34 @@ async function copyNewFiles(
     return skipped;
 }
 
+/** Bring the source's uncommitted tracked changes and new files into `into`; returns the files too big to copy. */
+async function importUncommitted(
+    root: string,
+    into: string,
+    place: GitPlace,
+    env: ExecutionEnv | undefined,
+): Promise<string[]> {
+    const { git } = place;
+    // Uncommitted changes to tracked files, as a commit object that changes nothing here; empty when there are none.
+    const changes = (await git(root, ["stash", "create"])).trim();
+
+    if (changes !== "") {
+        await git(into, ["stash", "apply", changes]);
+    }
+
+    return copyNewFiles(root, into, place, env);
+}
+
 /**
  * Make a worktree for a session that works in `cwd`, under `folder`, named after `label`. Returns it, the folder
- * inside it that matches `cwd`, and the new files too big to copy.
+ * inside it that matches `cwd`, and the new files too big to copy. `clean` starts from the committed HEAD only,
+ * without the source's uncommitted changes or new files.
  */
 export async function createWorktree(
     app: NadiApp,
     cwd: string,
     label: string,
+    options: { clean?: boolean } = {},
 ): Promise<{ worktree: Worktree; cwd: string; skipped: string[] }> {
     const env = computerEnv(app, cwd);
     const place = env ? gitIn(env, context) : HOST_GIT;
@@ -149,14 +169,9 @@ export async function createWorktree(
     await git(root, ["worktree", "add", "-b", worktree.branch, worktree.path, "HEAD"]);
 
     try {
-        // Uncommitted changes to tracked files, as a commit object that changes nothing here; empty when there are none.
-        const changes = (await git(root, ["stash", "create"])).trim();
-
-        if (changes !== "") {
-            await git(worktree.path, ["stash", "apply", changes]);
-        }
-
-        const skipped = await copyNewFiles(root, worktree.path, place, env);
+        const skipped = options.clean
+            ? []
+            : await importUncommitted(root, worktree.path, place, env);
 
         if (!env) {
             app.managedStorage.recordWorktree(name);

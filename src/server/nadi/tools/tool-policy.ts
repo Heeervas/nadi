@@ -109,6 +109,7 @@ import {
     NO_WORKER_MCP,
     permits,
     profileExclusions,
+    TEAM_TOOL,
     WORKER_COMPOSITION,
     workerAllows,
     workerMcp,
@@ -163,7 +164,7 @@ import {
     type ToolSelection,
 } from "./policy-types.ts";
 import { mayStillDelegate } from "../bots/coordination/delegations.ts";
-import { workIsLive, workOpen, type WorkKey } from "./origin-escalation.ts";
+import { isLinkedWorker, workIsLive, workOpen, type WorkKey } from "./origin-escalation.ts";
 import { CHAT_SEARCH_EXTENSION, CHAT_SEARCH_TOOL } from "../context/chat-search.ts";
 import { SAMSKARA_TOOL_NAMES } from "../context/samskara-tools.ts";
 import { decideCapability, isPrivateOwnerChat } from "./turn-origin.ts";
@@ -829,6 +830,22 @@ const addOnce = (list: string[], name: string) => {
         list.push(name);
     }
 };
+
+/** A chat's tools without those its task grant added (`addGrantTool`): what it derives never inherits a task grant. */
+function withoutGrantTools(
+    tools: AgentState["tools"],
+    added: readonly string[],
+): AgentState["tools"] {
+    if (added.length === 0) {
+        return tools;
+    }
+
+    if (Array.isArray(tools)) {
+        return tools.filter((name) => !added.includes(name));
+    }
+
+    return { remove: [...new Set([...(tools?.remove ?? []), ...added])] };
+}
 
 /** Select a granted tool in the chat, remembering it was added so the grant's end takes it away again. */
 function addGrantTool(state: AgentState, record: GrantRecord, name: string) {
@@ -2793,8 +2810,11 @@ export class ToolPolicies {
         const record = await app.harness.snapshot(WorkGrantsDoc, id, context);
         const work = record?.work;
 
-        // A worker's parent link is known only once its parent was read: until then, each call checks it.
-        if (work === undefined || (work.kind === "worker" && app.parentOf(id) === undefined)) {
+        // A subagent's parent link is known only once its parent was read: until then, each call checks it.
+        if (
+            work === undefined ||
+            (work.kind === "worker" && app.parentOf(id) === undefined && !isLinkedWorker(app, id))
+        ) {
             return;
         }
 
@@ -6996,8 +7016,13 @@ export class ToolPolicies {
             return;
         }
 
+        const sourceTools = withoutGrantTools(
+            sourceState.tools,
+            (await tx.doc(WorkGrantsDoc, source)).addedAgentTools,
+        );
+
         if (named !== undefined) {
-            await this.#bindNamed(tx, source, child, named, omit);
+            await this.#bindNamed(tx, source, child, named, omit, sourceTools);
 
             return;
         }
@@ -7016,10 +7041,10 @@ export class ToolPolicies {
         }
 
         this.#deriveSkills(policies, source, child);
-        state.tools = intersectTools([state.tools, sourceState.tools, live]);
+        state.tools = intersectTools([state.tools, sourceTools, live]);
 
-        // A bot's subagent may keep it (never widened: only what its caller and its spawn's list allow); a fork, a
-        // linked session or Pi's own subagent never does.
+        // A bot's subagent or team session worker may keep it (never widened: only what its caller and its spawn's list
+        // allow); a fork, a linked session started outside team or Pi's own subagent never does.
         if (!botWorker(worker, origin)) {
             selectTools(state, [CAPABILITY_REQUEST_TOOL], false);
         }
@@ -7106,6 +7131,7 @@ export class ToolPolicies {
         child: ConversationId,
         named: NamedToolSelection,
         omit: readonly string[],
+        sourceTools: AgentState["tools"],
     ) {
         const { items } = await tx.doc(SessionsDoc);
         const match = Object.entries(items).find(
@@ -7139,7 +7165,8 @@ export class ToolPolicies {
 
         const tools = await this.#declareWorker(state, live, named, crossSide, {
             policies,
-            parent: sourceState.tools,
+            parent: sourceTools,
+            peer: linked,
         });
 
         policies.namedChildren ??= {};
@@ -7172,7 +7199,11 @@ export class ToolPolicies {
         live: NamedLive,
         named: NamedToolSelection,
         crossSide: boolean,
-        { policies, parent }: { policies: Policies; parent: AgentState["tools"] },
+        {
+            policies,
+            parent,
+            peer,
+        }: { policies: Policies; parent: AgentState["tools"]; peer: boolean },
     ) {
         const delegated = !crossSide && this.#mayDelegateTo(live.source, live.bot, policies);
         const { filter } = resolveToolProjection(live.bot, live.policy, true);
@@ -7188,6 +7219,11 @@ export class ToolPolicies {
         projectChatSearch(this.#app, state);
 
         const local = state.tools;
+
+        // Offered, not frozen into its own grant: `teamPeerOnly` reads that grant without this allowance.
+        if (peer) {
+            selectTools(state, [TEAM_TOOL], true);
+        }
 
         projectMcpSelection(
             state,
@@ -7293,6 +7329,7 @@ export class ToolPolicies {
         ctx: Context,
         named: NamedChild,
         policies: Policies,
+        peer = true,
     ): Promise<(name: string) => boolean> {
         const state = await this.#app.harness.snapshot(AgentDoc, child, ctx);
         const live = this.#namedLive(child, named.bot, policies);
@@ -7325,10 +7362,29 @@ export class ToolPolicies {
             caller: this.#callerFilters(live.source, parent, policies),
             composed,
             delegated,
+            peer: peer && isLinkedWorker(this.#app, child),
             mcp,
             excluded: this.#workerExclusions(named, live),
             system: (name) => systemTools.has(name),
         });
+    }
+
+    /**
+     * A named linked worker holds `team` only to message its team (`team-router.ts`) unless its own rule, without that
+     * allowance, grants it too. An unnamed one inherited its lead's own `team`.
+     */
+    async teamPeerOnly(id: ConversationId, ctx: Context): Promise<boolean> {
+        if (!isLinkedWorker(this.#app, id)) {
+            return false;
+        }
+
+        const policies = await this.#app.harness.snapshot(BotPoliciesDoc, ctx);
+        const named = policies?.namedChildren?.[String(id)];
+
+        return (
+            named !== undefined &&
+            !(await this.#namedWorkerTools(id, ctx, named, policies!, false))(TEAM_TOOL)
+        );
     }
 
     /** A worker's explicit exclusions; older workers have none beyond their frozen list. */
@@ -7360,7 +7416,7 @@ export class ToolPolicies {
 
         const origin = this.#app.bots.toolOrigin(id);
         const bot = origin?.bot;
-        const worker = this.#app.parentOf(id) !== undefined;
+        const worker = this.#app.parentOf(id) !== undefined || isLinkedWorker(this.#app, id);
         const base = (name: string) => placed(name) || (worker && systemTools.has(name));
 
         if (bot === undefined) {

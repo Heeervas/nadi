@@ -1,14 +1,29 @@
 // Updates of Nadi itself, in Settings → Server: the installed version and its channel, a check that only looks, and
 // an update that starts after a confirm. The server restarts for it; the page reads the outcome once it is back.
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api, closeSettings, openSettings, store } from "../../sessions/stream/store.js";
-import { html, Icon } from "../ui.js";
+import {
+    api,
+    attempt,
+    closeSettings,
+    openSettings,
+    store,
+    storedJSON,
+    storeJSON,
+} from "../../sessions/stream/store.js";
+import { copyText, html, Icon } from "../ui.js";
 import { FieldError, SaveBar, useSettingsDraft } from "./settings-form.js";
 
 const CHANNELS = [
     ["stable", "Stable"],
     ["main", "Main"],
 ];
+const DISMISSED_BOT_ADVISORIES = "nadi:dismissed-bot-advisories";
+
+function dismissedAdvisories() {
+    const stored = storedJSON(DISMISSED_BOT_ADVISORIES);
+
+    return Array.isArray(stored) ? stored : [];
+}
 
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const shortSha = (sha) => sha.slice(0, 7);
@@ -307,6 +322,78 @@ function StarterUpdateList({ state, section, hasPrimaryAbove, setSelected, apply
         </section>`;
 }
 
+function CustomBotAdvisory({ advisory }) {
+    const [dismissed, setDismissed] = useState(dismissedAdvisories);
+    const [copied, setCopied] = useState(false);
+
+    useEffect(() => {
+        setCopied(false);
+    }, [advisory?.id]);
+
+    if (!advisory || dismissed.includes(advisory.id)) {
+        return null;
+    }
+
+    const copy = () =>
+        attempt(async () => {
+            await copyText(advisory.prompt);
+            setCopied(true);
+        });
+
+    const dismiss = () => {
+        const next = [...new Set([...dismissedAdvisories(), advisory.id])];
+
+        storeJSON(DISMISSED_BOT_ADVISORIES, next);
+        setDismissed(next);
+    };
+
+    return html`<section
+        class="starter-updates"
+        data-part="custom-bot-advisory"
+        aria-labelledby="custom-bot-advisory-title"
+    >
+        <strong id="custom-bot-advisory-title">${advisory.title}</strong>
+        <span class="small muted">${advisory.summary}</span>
+        <details>
+            <summary>View prompt</summary>
+            <pre>${advisory.prompt}</pre>
+        </details>
+        <div class="server-update-actions">
+            <span class="small muted">
+                Paste into your main bot to review your custom bots. Nothing changes until you confirm.
+            </span>
+            <div class="server-update-buttons">
+                <button class="button small" type="button" onClick=${dismiss}>Dismiss</button>
+                <button class="button small" type="button" onClick=${copy}>
+                    ${copied ? "Copied" : "Copy prompt"}
+                </button>
+            </div>
+        </div>
+    </section>`;
+}
+
+function ChannelPicker({ form }) {
+    return html`<div
+        class="segmented"
+        role="group"
+        aria-label="Update channel"
+        data-setting="channel"
+    >
+        ${CHANNELS.map(
+            ([id, label]) => html`<button
+                key=${id}
+                type="button"
+                disabled=${form.saving}
+                class=${form.value("channel") === id ? "on" : ""}
+                aria-pressed=${String(form.value("channel") === id)}
+                onClick=${() => form.set("channel", id)}
+            >
+                ${label}
+            </button>`,
+        )}
+    </div>`;
+}
+
 /** `Row` is a Settings row (`settings.js`). */
 export function ServerUpdates({ Row, focus }) {
     const [status, setStatus] = useState(null);
@@ -424,28 +511,7 @@ export function ServerUpdates({ Row, focus }) {
             about=${html`<span class="mono">${currentBuild(status)}</span>`}
             footer=${html`<${FieldError} form=${form} name="channel" />`}
         >
-            ${
-                status.git &&
-                html`<div
-                    class="segmented"
-                    role="group"
-                    aria-label="Update channel"
-                    data-setting="channel"
-                >
-                    ${CHANNELS.map(
-                        ([id, label]) => html`<button
-                            key=${id}
-                            type="button"
-                            disabled=${form.saving}
-                            class=${form.value("channel") === id ? "on" : ""}
-                            aria-pressed=${String(form.value("channel") === id)}
-                            onClick=${() => form.set("channel", id)}
-                        >
-                            ${label}
-                        </button>`,
-                    )}
-                </div>`
-            }
+            ${status.git && html`<${ChannelPicker} form=${form} />`}
         <//>
         <${Row}
             title="Updates"
@@ -497,6 +563,7 @@ export function ServerUpdates({ Row, focus }) {
             focus=${focus}
             hasPrimaryAbove=${controls.hasPrimaryAbove}
         />
+        <${CustomBotAdvisory} advisory=${status.customBotAdvisory} />
         <${SaveBar} form=${form} />
     `;
 }

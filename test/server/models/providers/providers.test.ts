@@ -63,3 +63,37 @@ test("OAuth login failure separates server network reachability errors from reje
         "Sign-in did not finish. Try again.",
     );
 });
+
+test("restarting or logging out a provider cancels an abandoned login instead of deadlocking its queue", async () => {
+    const app = await openApp(scriptedModel());
+    const user = owner(app);
+    const tab = fakeTab(undefined, user);
+
+    await app.attach(tab.client);
+
+    try {
+        const authFor = (flowId: string) =>
+            tab.events
+                .filter((event) => event.event === "auth" && event.data.flowId === flowId)
+                .map((event) => event.data);
+
+        const first = app.providers.startLogin(user, "openai-codex", "oauth");
+
+        await until(() => authFor(first).some((data) => data.step === "prompt"), "first prompt");
+
+        const second = app.providers.startLogin(user, "openai-codex", "oauth");
+
+        await until(() => authFor(second).some((data) => data.step === "prompt"), "second prompt");
+        assert.ok(authFor(first).some((data) => data.step === "cancelled"));
+        assert.equal(
+            authFor(first).some((data) => data.step === "done"),
+            false,
+            "superseded flow does not emit a failure dialog",
+        );
+
+        await app.providers.logout("openai-codex");
+        assert.ok(authFor(second).some((data) => data.step === "cancelled"));
+    } finally {
+        await app.close();
+    }
+});

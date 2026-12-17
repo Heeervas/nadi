@@ -51,7 +51,7 @@ function askStep() {
 
 /** A worker's question ("WORKER_ASK"), "call TOOL {json}", or "send NAME text" (a follow-up queued behind the worker's running message). */
 function callStep(text: string) {
-    if (text.includes("WORKER_ASK") && !text.startsWith("spawn ")) {
+    if (text.includes("WORKER_ASK") && !/^(spawn|call) /.test(text)) {
         return askStep();
     }
 
@@ -524,4 +524,322 @@ test("a worker asks the owner: the card shows in its origin chat, and the reply 
 
     assert.ok(!(await declared(narrow)).includes("request_capability"), "not widened");
     assert.equal((await app.toolPolicies.allows(narrow, context))("request_capability"), false);
+});
+
+/** A linked worker's question shows on its lead and resumes it; the main bot's approvals list it where it runs. */
+async function assertLinkedQuestion(lead: ConversationId, start: object) {
+    await teamCall(lead, start);
+    const question = () => app.approvals.all().find((each) => each.tool === "ask");
+
+    await until(() => question() !== undefined, "the linked worker's question");
+    const asker = question()!.conversationId;
+    const listed = app.sessionTools
+        .approvals(app.sessionTools.mainBotSession()!)
+        .filter((each) => each.id === question()!.id);
+
+    assert.equal(question()!.bubbleTo, lead);
+    assert.deepEqual(
+        listed.map((each) => each.session),
+        [Number(asker)],
+    );
+    assert.equal(
+        await app.answerApproval(question()!.id, true, owner(app), false, { q1: "SQLite" }),
+        true,
+    );
+    await until(
+        async () =>
+            /Store: SQLite/.test(
+                JSON.stringify(await (await app.conversation(asker)).context(context)),
+            ),
+        "the worker resumed with the answer",
+    );
+}
+
+test("a linked team worker asks as its lead's worker: one Needs you row on the lead, this task only, never the lead's bot", async () => {
+    await app.setExtensionEnabled(owner(app), "agent-teams.ts", true);
+    await sync("wp-linked", "tools: [read, ask]");
+    const lead = await sync("wp-team-lead", "tools: [read, team]\ndelegates: [wp-linked]");
+    const ask = { kind: "tool", name: "grep", reason: "Search for this task" };
+    const search = { pattern: "needle-linked-scope", path: work };
+    const start = {
+        action: "start",
+        mode: "session",
+        agent: "wp-linked",
+        title: "Linked asker",
+        message: `WORKER_CHAIN request_capability ${JSON.stringify(ask)} THEN grep ${JSON.stringify(search)}`,
+    };
+
+    writeFileSync(join(work, "linked-scope.txt"), "needle-linked-scope\n");
+    await app.commands.submit(lead, owner(app), {
+        text: `call team ${JSON.stringify(start)}`,
+        requestId: crypto.randomUUID(),
+    });
+    const card = () => app.approvals.all().find((each) => each.tool === "request_capability");
+
+    await until(() => card() !== undefined, "the linked worker's card");
+    const worker = card()!.conversationId;
+    const row = (id: ConversationId) => app.sessions(owner(app)).find((s) => s.id === Number(id));
+
+    assert.equal(app.sessionMeta(worker)?.linkedFrom?.id, Number(lead));
+    assert.equal(card()!.bubbleTo, lead);
+    assert.match(card()!.subject, /A worker of wp-team-lead/);
+    assert.deepEqual(
+        card()!.form!.fields[0]!.choices.map((each) => each.label),
+        ["For this task", "Reject"],
+        "no permanent or turn grant on the lead's bot",
+    );
+    assert.equal(row(lead)?.approval?.count, 1, "the owner sees it once, on the lead");
+    assert.equal(
+        row(lead)?.approval?.conversationId,
+        Number(worker),
+        "it still runs in the worker",
+    );
+    assert.equal(row(worker)?.waiting, false);
+    assert.equal(
+        await app.answerApproval(card()!.id, true, owner(app), false, {
+            decision: "For this task",
+        }),
+        true,
+    );
+    await until(
+        async () =>
+            /linked-scope\.txt/.test(
+                JSON.stringify(await (await app.conversation(worker)).context(context)),
+            ),
+        "grep ran with the task's grant",
+    );
+    await until(() => !app.isBusy(worker), "the worker's task ended");
+    assert.equal((await app.toolPolicies.allows(lead, context))("grep"), false);
+    assert.equal((await app.toolPolicies.allows(worker, context))("grep"), false);
+
+    await assertLinkedQuestion(lead, { ...start, title: "Linked question", message: "WORKER_ASK" });
+
+    // A message its lead did not send (here the owner's own) gets no grant at all.
+    const { submissionId } = await app.commands.submit(worker, owner(app), {
+        text: `call request_capability ${JSON.stringify(ask)}`,
+        requestId: crypto.randomUUID(),
+    });
+
+    await (await app.harness.submission(submissionId, context))!.wait(context);
+    assert.equal(card(), undefined);
+    assert.match(
+        JSON.stringify(await (await app.conversation(worker)).context(context)),
+        /Only work your lead sent through team can get a grant/,
+    );
+});
+
+test("a linked worker's task grant stays its own: a quick helper it starts never inherits it", async () => {
+    await app.setExtensionEnabled(owner(app), "agent-teams.ts", true);
+    await sync("wp-grant-worker", "tools: [read, subagent]");
+    const lead = await sync(
+        "wp-grant-lead",
+        "tools: [read, bash, team]\ndelegates: [wp-grant-worker]",
+    );
+    const ask = { kind: "tool", name: "bash", reason: "Build for this task" };
+    const helper = { action: "start", message: "Check one file" };
+
+    await app.commands.submit(lead, owner(app), {
+        text: `call team ${JSON.stringify({
+            action: "start",
+            mode: "session",
+            agent: "wp-grant-worker",
+            title: "Granted worker",
+            message: `WORKER_CHAIN request_capability ${JSON.stringify(ask)} THEN team ${JSON.stringify(helper)}`,
+        })}`,
+        requestId: crypto.randomUUID(),
+    });
+    const card = () => app.approvals.all().find((each) => each.tool === "request_capability");
+
+    await until(() => card() !== undefined, "the linked worker's card");
+    const worker = card()!.conversationId;
+
+    await app.answerApproval(card()!.id, true, owner(app), false, { decision: "For this task" });
+    const quick = async () =>
+        Object.values((await app.harness.snapshot(SubagentsDoc, worker, context))?.agents ?? {})[0];
+
+    await until(async () => (await quick()) !== undefined, "the worker's quick helper");
+    const child = (await quick())!.conversationId;
+
+    assert.equal((await app.toolPolicies.allows(child, context))("bash"), false);
+    await until(() => !app.isBusy(worker) && !app.isBusy(child), "the task ended");
+    assert.equal((await app.toolPolicies.allows(child, context))("bash"), false);
+    assert.equal((await app.toolPolicies.allows(worker, context))("bash"), false);
+});
+
+test("a self team session keeps its lead's request_capability, asks as its worker, and a fork still does not", async () => {
+    await app.setExtensionEnabled(owner(app), "agent-teams.ts", true);
+    const lead = await sync("wp-self-lead", "tools: [read, team, request_capability]");
+    const narrow = await sync("wp-self-narrow", "tools: [read, team]");
+    const ask = { kind: "tool", name: "grep", reason: "Search for this task" };
+    const search = { pattern: "needle-self-scope", path: work };
+    const start = { action: "start", mode: "session", agent: "self", title: "Self asker" };
+    const workerOf = (id: ConversationId) =>
+        Number(
+            Object.entries(app.sessionCatalogue()).find(
+                ([, meta]) => meta.linkedFrom?.id === Number(id),
+            )![0],
+        ) as unknown as ConversationId;
+
+    writeFileSync(join(work, "self-scope.txt"), "needle-self-scope\n");
+    await teamCall(narrow, { ...start, message: "hi" });
+    const plain = workerOf(narrow);
+
+    assert.equal((await app.toolPolicies.allows(plain, context))("request_capability"), false);
+
+    await app.commands.submit(lead, owner(app), {
+        text: `call team ${JSON.stringify({
+            ...start,
+            message: `WORKER_CHAIN request_capability ${JSON.stringify(ask)} THEN grep ${JSON.stringify(search)}`,
+        })}`,
+        requestId: crypto.randomUUID(),
+    });
+    const card = () => app.approvals.all().find((each) => each.tool === "request_capability");
+
+    await until(() => card() !== undefined, "the self worker's card");
+    const worker = card()!.conversationId;
+
+    assert.equal(worker, workerOf(lead));
+    assert.equal(card()!.bubbleTo, lead);
+    assert.deepEqual(
+        card()!.form!.fields[0]!.choices.map((each) => each.label),
+        ["For this task", "Reject"],
+        "no permanent or turn grant on the lead's bot",
+    );
+    await app.answerApproval(card()!.id, true, owner(app), false, { decision: "For this task" });
+    await until(
+        async () =>
+            /self-scope\.txt/.test(
+                JSON.stringify(await (await app.conversation(worker)).context(context)),
+            ),
+        "grep ran with the task's grant",
+    );
+    await until(() => !app.isBusy(worker), "the worker's task ended");
+    assert.equal((await app.toolPolicies.allows(lead, context))("grep"), false);
+    assert.equal((await app.toolPolicies.allows(worker, context))("grep"), false);
+
+    // A manual fork of the worker is no team worker: it still loses request_capability.
+    const reply = (await app.transcripts.allEntries(worker, true)).findLast(
+        (entry) => entry.kind === "assistant",
+    )!;
+    const { id: fork } = await app.commands.fork(worker, owner(app), { entryId: reply.id });
+
+    assert.equal((await app.toolPolicies.allows(fork, context))("request_capability"), false);
+});
+
+/** The owner's message in `id`, run to its end; the last `team` result there. */
+async function teamCall(id: ConversationId, args: object) {
+    const { submissionId } = await app.commands.submit(id, owner(app), {
+        text: `call team ${JSON.stringify(args)}`,
+        requestId: crypto.randomUUID(),
+    });
+
+    await (await app.harness.submission(submissionId, context))!.wait(context);
+
+    return (await app.transcripts.allEntries(id, true)).findLast(
+        (entry) => entry.kind === "toolResult" && entry.name === "team",
+    ) as { text: string; isError: boolean };
+}
+
+/** Two siblings' question and answer, through their own `team` tools. */
+async function askAndReply(research: ConversationId, build: ConversationId, buildHere: string) {
+    const asked = await teamCall(research, {
+        action: "ask",
+        to: buildHere,
+        message: "Which port?",
+    });
+
+    assert.equal(asked.isError, false, asked.text);
+    const askId = /ask-[\w-]+/.exec(asked.text)![0];
+
+    await until(
+        async () =>
+            JSON.stringify(await (await app.conversation(build)).context(context)).includes(askId),
+        "the question reached the sibling",
+    );
+    const replied = await teamCall(build, {
+        action: "reply",
+        id: askId,
+        to: await app.linkedSessions.addressOf(build, research),
+        message: "Port 8080.",
+    });
+
+    assert.equal(replied.isError, false, replied.text);
+    await until(
+        async () =>
+            JSON.stringify(await (await app.conversation(research)).context(context)).includes(
+                "Port 8080.",
+            ),
+        "the reply reached the asker",
+    );
+}
+
+/** Peer-only workers message their team only; one's own subagent grant still starts quick workers via team. */
+async function assertPeerOnly(research: ConversationId, build: ConversationId, buildHere: string) {
+    for (const [who, verb] of [
+        [research, { action: "start", mode: "quick", message: "spawn" }],
+        [research, { action: "stop", to: buildHere }],
+        [research, { action: "accept", to: buildHere }],
+        [research, { action: "status", to: buildHere }],
+        [build, { action: "start", mode: "session", message: "spawn" }],
+    ] as const) {
+        const refused = await teamCall(who, verb);
+
+        assert.equal(refused.isError, true, `${verb.action} refused`);
+        assert.match(refused.text, /only to message its team/, refused.text);
+    }
+
+    // Its own subagent grant still starts quick workers through team, which the model sees instead.
+    const quick = await teamCall(build, { action: "start", message: "Check one file" });
+
+    assert.equal(quick.isError, false, quick.text);
+}
+
+test("named session siblings without team message each other through team, and only that", async () => {
+    await app.setExtensionEnabled(owner(app), "agent-teams.ts", true);
+    // Its profile lists team, but its start asked for read only: team is still for messaging only.
+    await sync("wp-sib-research", "tools: [read, team]");
+    await sync("wp-sib-build", "tools: [read, subagent]");
+    const lead = await sync(
+        "wp-sib-lead",
+        "tools: [read, team]\ndelegates: [wp-sib-research, wp-sib-build]",
+    );
+
+    for (const agent of ["wp-sib-research", "wp-sib-build"]) {
+        await teamCall(lead, {
+            action: "start",
+            mode: "session",
+            agent,
+            title: agent,
+            message: "hi",
+            ...(agent === "wp-sib-research" ? { tools: ["read"] } : {}),
+        });
+    }
+
+    const [research, build] = Object.entries(app.sessionCatalogue())
+        .filter(([, meta]) => meta.linkedFrom?.id === Number(lead))
+        .map(([id]) => Number(id) as unknown as ConversationId);
+
+    await until(() => !app.isBusy(research!) && !app.isBusy(build!), "both siblings idle");
+    const buildHere = await app.linkedSessions.addressOf(research!, build!);
+
+    await askAndReply(research!, build!, buildHere);
+
+    // The lead's own address for a sibling, copied into a brief, still reaches it.
+    const leadsAddress = await app.linkedSessions.addressOf(lead, build!);
+    const copied = await teamCall(research!, { action: "send", to: leadsAddress, message: "FYI" });
+
+    assert.equal(copied.isError, false, copied.text);
+    const byTitle = await teamCall(research!, {
+        action: "send",
+        to: "WP-SIB-BUILD",
+        message: "Hi",
+    });
+
+    assert.equal(byTitle.isError, false, byTitle.text);
+    const unknown = await teamCall(research!, { action: "send", to: "session-nope", message: "x" });
+
+    assert.equal(unknown.isError, true);
+    assert.ok(unknown.text.includes(buildHere), unknown.text);
+
+    await assertPeerOnly(research!, build!, buildHere);
 });

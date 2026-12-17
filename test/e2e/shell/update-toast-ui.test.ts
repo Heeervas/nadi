@@ -288,3 +288,57 @@ test(
         await assertSettingsClosed();
     },
 );
+
+test(
+    "custom-bot advisory renders without starter updates, copies prompt, and persists dismissal",
+    real,
+    async (t) => {
+        const { page, base } = ui;
+        const advisory = '[data-part="custom-bot-advisory"]';
+        const dismissedKey = "nadi:dismissed-bot-advisories";
+
+        t.after(() => page.evaluate(`localStorage.removeItem("${dismissedKey}")`));
+        await navigateOk(page, base);
+        await page.evaluate(`
+            localStorage.removeItem("${dismissedKey}");
+            window.__copiedPrompt = null;
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: { writeText: async (text) => { window.__copiedPrompt = text; } },
+            });
+            (await import("/sessions/stream/store.js")).openSettings("server");
+        `);
+        assert.ok(await page.waitFor({ selector: advisory }));
+        assert.equal(await page.evaluate(`document.querySelector('${starter}') === null`), "true");
+        const promptText = await page.evaluate(
+            `document.querySelector('${advisory} pre').textContent`,
+        );
+
+        assert.match(promptText, /Do not edit[^]*bot_delegate/);
+        await page.click({ selector: `${advisory} .server-update-buttons button:last-child` });
+        await until(
+            async () =>
+                (await page.evaluate(
+                    `document.querySelector('${advisory} .server-update-buttons button:last-child').textContent.trim()`,
+                )) === "Copied",
+            "copy button confirms copy",
+        );
+        assert.equal(await page.evaluate(`window.__copiedPrompt`), promptText);
+
+        await page.click({ selector: `${advisory} .server-update-buttons button:first-child` });
+        await until(
+            async () =>
+                (await page.evaluate(`document.querySelector('${advisory}') === null`)) === "true",
+            "advisory dismissed",
+        );
+        assert.match(
+            await page.evaluate(`localStorage.getItem("${dismissedKey}")`),
+            /orchestration-unification-0\.16/,
+        );
+        await page.press("Escape");
+        await assertSettingsClosed();
+        await page.evaluate(`(await import("/sessions/stream/store.js")).openSettings("server")`);
+        assert.ok(await page.waitFor({ selector: settings }));
+        assert.equal(await page.evaluate(`document.querySelector('${advisory}') === null`), "true");
+    },
+);

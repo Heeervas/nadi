@@ -1398,6 +1398,11 @@ test("starter templates parse cleanly, seed atomically without overwriting, and 
         [...parsed.keys()],
         ["full", "dev", "dev-review", "research", "assistant", "limited"],
     );
+    // Only the coding coordinator template grants `team`; the creation default and limited roles do not.
+    assert.deepEqual(
+        [...parsed].filter(([, recipe]) => recipe.tools?.includes("team")).map(([id]) => id),
+        ["dev"],
+    );
 
     const seedHome = mkdtempSync(join(root, "seed-home-"));
     const canonical = join(seedHome, ".agents", "nadi", "tool-templates.yaml");

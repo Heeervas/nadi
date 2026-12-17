@@ -129,7 +129,7 @@ test("real direct reports link settled calls, enrich one ID, and keep two manual
     const id = await newSession(f.app);
 
     await loadTools(f.app, id, REPORT, "read");
-    await f.run(id, "direct-fail", readFailure("rf1-direct"));
+    await f.run(id, "direct-fail", readFailure("call_rf1|fc_direct"));
     assert.equal((await results(f.app, id, "read")).at(-1)?.isError, true);
     await f.run(
         id,
@@ -143,13 +143,13 @@ test("real direct reports link settled calls, enrich one ID, and keep two manual
     assert.match(f.prompts.get("attach direct failure")!, /Redact secrets BEFORE calling/);
     const [before] = f.store.read().reports;
 
-    assert.equal(before?.callId, "rf1-direct");
+    assert.equal(before?.callId, "call_rf1|fc_direct");
     assert.equal(before.route, "direct");
     assert.deepEqual(before.fieldNames, ["path"]);
     await f.run(
         id,
         "enrich direct failure",
-        report({ callId: "rf1-direct", context: "Confirmed twice." }),
+        report({ callId: "call_rf1|fc_direct", context: "Confirmed twice." }),
     );
     await f.run(id, "manual reports", report(), report());
     const { reports } = f.store.read();
@@ -182,18 +182,18 @@ test("real Codemode verifies live shorthand and later settled receipts without u
     await f.run(
         id,
         "nested-fail",
-        codemode("rf1-code", `${failure}\n${nestedReport({ callId: "c1" })}`),
+        codemode("call_rf1|fc_code", `${failure}\n${nestedReport({ callId: "c1" })}`),
     );
     assert.match(f.prompts.get("nested-fail")!, /Redact secrets BEFORE calling/);
     const [before] = f.store.read().reports;
 
-    assert.equal(before?.callId, "rf1-code/c1");
+    assert.equal(before?.callId, "call_rf1|fc_code/c1");
     assert.equal(before.route, "codemode");
     assert.deepEqual(before.fieldNames, ["path"]);
     await f.run(
         id,
         "enrich nested failure",
-        codemode("rf1-enrich", nestedReport({ callId: "rf1-code/c1" })),
+        codemode("rf1-enrich", nestedReport({ callId: "call_rf1|fc_code/c1" })),
     );
     const [after] = f.store.read().reports;
 

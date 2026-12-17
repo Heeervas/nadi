@@ -114,6 +114,22 @@ export function isOwnerDelegationInput(
     );
 }
 
+/** A requested result already in `source`'s transcript (placed or done, with its result entry). Read-only. */
+export async function isPlacedResult(
+    tx: Tx,
+    sub: SubmissionRecord | undefined,
+    source: ConversationId,
+): Promise<boolean> {
+    return (
+        sub?.type === "input" &&
+        (sub.status === "placed" || sub.status === "done") &&
+        sub.conversationId === source &&
+        sub.requestId?.startsWith(RESULT_PREFIX) === true &&
+        sub.entry !== undefined &&
+        isResultEntry(await tx.entry(sub.entry))
+    );
+}
+
 async function priorResultReceiptId(
     tx: Tx,
     items: DelegationData["items"],
@@ -121,14 +137,7 @@ async function priorResultReceiptId(
     source: ConversationId,
     ownerId: string,
 ) {
-    if (
-        sub?.type !== "input" ||
-        (sub.status !== "placed" && sub.status !== "done") ||
-        sub.conversationId !== source ||
-        !sub.requestId?.startsWith(RESULT_PREFIX) ||
-        sub.entry === undefined ||
-        !isResultEntry(await tx.entry(sub.entry))
-    ) {
+    if (sub === undefined || !(await isPlacedResult(tx, sub, source))) {
         return undefined;
     }
 

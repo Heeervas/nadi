@@ -19,7 +19,7 @@ import {
 } from "../../../helpers.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -223,6 +223,10 @@ async function assertAcceptAndReadOnly(
 
 test("worktree: true + accept releases checkout cleanly, sets linkedFrom.role, enforces auth, and is replay-safe", async (t) => {
     const repo = makeGitRepo("wt-accept-repo");
+
+    // The lead's uncommitted work stays out of a team worker's checkout.
+    writeFileSync(join(repo, "README.md"), "lead edit\n");
+    writeFileSync(join(repo, "lead-draft.txt"), "draft\n");
     const app = await openApp(scriptedModel(), join(root, "wt-accept-data"));
 
     t.after(() => app.close());
@@ -262,6 +266,8 @@ test("worktree: true + accept releases checkout cleanly, sets linkedFrom.role, e
     assert.equal(meta?.linkedFrom?.id, Number(parent));
     assert.equal(meta?.linkedFrom?.role, "build");
     assert.ok(existsSync(meta!.worktree!.path));
+    assert.equal(readFileSync(join(meta!.worktree!.path, "README.md"), "utf8"), "hello\n");
+    assert.equal(existsSync(join(meta!.worktree!.path, "lead-draft.txt")), false);
 
     await until(async () => {
         const op = Object.values(

@@ -31,7 +31,7 @@ import {
 import { resolveNpm, updaterEnv } from "../../npm-cli.ts";
 import { APP_ROOT } from "../runtime/config.ts";
 import { describe, HttpError } from "../runtime/errors.ts";
-import { nadiVersion } from "../runtime/versions.ts";
+import { atLeast, nadiVersion } from "../runtime/versions.ts";
 
 /** One exact move, as the owner confirmed it. */
 type ZipUpdate = {
@@ -70,6 +70,34 @@ interface Installed {
     ref?: string;
 }
 
+export interface CustomBotAdvisory {
+    id: string;
+    title: string;
+    summary: string;
+    prompt: string;
+}
+
+interface ReleaseBotAdvisory extends CustomBotAdvisory {
+    since: string;
+}
+
+const CUSTOM_BOT_ADVISORIES: readonly ReleaseBotAdvisory[] = [
+    {
+        id: "orchestration-unification-0.16",
+        since: "0.16.0",
+        title: "Review custom bots after updating",
+        summary:
+            "This update unifies team orchestration, bot_delegate, portable worker context, and worktree acceptance. Custom bots are never changed automatically.",
+        prompt: [
+            "Review my custom bots after updating to Nadi v{version}. Do not edit any files or bot settings yet.",
+            "1. Inspect each custom bot's profile, instructions, tool groups, and delegation/MCP permissions.",
+            "2. Compare them against current Nadi capabilities: unified `team` orchestration, `bot_delegate`, portable worker context and memory modes, and worktree `accept`.",
+            "3. Propose concrete diffs or setting changes only where a custom bot benefits (for example adding `team` alongside `subagent` on coordinators — keep `subagent` wherever quick workers are used) or still references retired tools (`bot_intercom`, `session_start`, `session_send`).",
+            "4. Wait for my confirmation before applying any edits.",
+        ].join("\n"),
+    },
+];
+
 export interface UpdateStatus extends Installed {
     version: string;
     channel: Channel;
@@ -83,6 +111,7 @@ export interface UpdateStatus extends Installed {
         LastUpdate,
         "ok" | "at" | "targetRef" | "toSha" | "computerChanged" | "computerDown" | "error"
     >;
+    customBotAdvisory?: CustomBotAdvisory;
 }
 
 function confirmedSha(value: unknown, name: string): string {
@@ -122,10 +151,12 @@ export class Updates {
         const current = lastCheck?.channel === channel && lastCheck.currentSha === installed.sha;
 
         const git = isGitCheckout(this.#checkout);
+        const version = nadiVersion();
+        const shown = shownUpdate(lastUpdate, installed.sha);
 
         return {
             ...installed,
-            version: nadiVersion(),
+            version,
             channel,
             git,
             canApply: reason === undefined,
@@ -133,7 +164,8 @@ export class Updates {
             canApplyReason: reason,
             launcherRestartRecommended: this.#host.launcherRestartRecommended === true,
             lastCheck: current ? lastCheck : undefined,
-            lastUpdate: shownUpdate(lastUpdate, installed.sha),
+            lastUpdate: shown,
+            customBotAdvisory: customBotAdvisoryFor(version, shown),
         };
     }
 
@@ -376,4 +408,27 @@ function shownUpdate(last: LastUpdate | undefined, sha?: string): UpdateStatus["
     const { ok, at, targetRef, toSha, computerChanged, computerDown, error } = last;
 
     return { ok, at, targetRef, toSha, computerChanged, computerDown, error };
+}
+
+/** Post-update custom-bot review guidance for the installed version, hidden while a failed update notice is shown. */
+export function customBotAdvisoryFor(
+    version: string,
+    lastUpdate?: Pick<LastUpdate, "ok">,
+): CustomBotAdvisory | undefined {
+    if (lastUpdate?.ok === false) {
+        return undefined;
+    }
+
+    const match = CUSTOM_BOT_ADVISORIES.findLast((entry) => atLeast(version, entry.since));
+
+    if (!match) {
+        return undefined;
+    }
+
+    return {
+        id: match.id,
+        title: match.title,
+        summary: match.summary,
+        prompt: match.prompt.replaceAll("{version}", version),
+    };
 }

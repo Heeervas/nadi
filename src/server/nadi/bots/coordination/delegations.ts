@@ -103,6 +103,7 @@ import {
     type DelegationData,
     type Receipts,
     type TaskInput,
+    isPlacedResult,
 } from "./delegation-provenance.ts";
 import { safeBriefPreview } from "./group-activity.ts";
 import type { GroupOrigin } from "./groups.ts";
@@ -4434,8 +4435,13 @@ export class Delegations {
         return out;
     }
 
-    async #receiptVisible(tx: Tx, item: Receipt, group?: GroupOrigin) {
-        if (item.delivery !== "placed" || !(await this.#canPlace(tx, item))) {
+    async #receiptVisible(
+        tx: Tx,
+        item: Receipt,
+        group?: GroupOrigin,
+        placed = item.delivery === "placed",
+    ) {
+        if (!placed || !(await this.#canPlace(tx, item))) {
             return false;
         }
 
@@ -4724,8 +4730,15 @@ export class Delegations {
             }
 
             const item = receipts[args.id];
+            // The report turn can recall its own result before the watcher confirms delivery: read, never settle.
+            const placed =
+                item?.delivery === "placed" ||
+                (item !== undefined &&
+                    item.delivery === undefined &&
+                    item.write !== undefined &&
+                    (await isPlacedResult(tx, await tx.submission(item.write), source)));
 
-            if (item?.source !== source || !(await this.#receiptVisible(tx, item, group))) {
+            if (item?.source !== source || !(await this.#receiptVisible(tx, item, group, placed))) {
                 throw new Error("No such settled request in this conversation.");
             }
 

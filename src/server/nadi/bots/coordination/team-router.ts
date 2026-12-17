@@ -75,6 +75,10 @@ export {
 } from "./team-ops.ts";
 
 const READ_ONLY_ACTIONS = new Set<TeamAction>(["list", "status", "read"]);
+/** What a linked worker whose own profile lacks `team` may do with it: message its team. */
+const PEER_ACTIONS = new Set<TeamAction>(["ask", "reply", "send", "list"]);
+const PEER_ONLY =
+    "This worker has team only to message its team: ask, reply, send or list. Starting, stopping, reading or accepting work stays with its lead.";
 
 type AgentResolution = {
     self: boolean;
@@ -164,6 +168,8 @@ export class TeamRouter implements TeamToolApi {
         const args = normalizeTeamArgs(rawArgs);
         const deps = this.#actionDeps();
 
+        await this.#guardPeer(args, api.conversationId, ctx);
+
         switch (args.action) {
             case "list":
                 return { text: await teamList(deps, api, ctx) };
@@ -185,6 +191,26 @@ export class TeamRouter implements TeamToolApi {
                 return teamAccept(deps, args, api, ctx);
             default:
                 throw new HttpError(400, `Unknown team action: ${String(args.action)}`);
+        }
+    }
+
+    /** A peer-only worker's own `subagent` grant still starts quick workers through `team`, which offers it instead. */
+    async #guardPeer(args: TeamToolRequest, source: ConversationId, ctx: Context): Promise<void> {
+        if (
+            PEER_ACTIONS.has(args.action) ||
+            !(await this.#app.toolPolicies.teamPeerOnly(source, ctx))
+        ) {
+            return;
+        }
+
+        const quick =
+            args.action === "start" &&
+            args.mode !== "session" &&
+            args.worktree !== true &&
+            args.folder === undefined;
+
+        if (!quick || !(await this.#engineCaps(source, ctx)).canQuick) {
+            throw new HttpError(403, PEER_ONLY);
         }
     }
 
@@ -376,7 +402,13 @@ export class TeamRouter implements TeamToolApi {
         }
 
         const legacy = legacyCalls?.items[token];
-        const caps = await this.#engineCaps(source, ctx);
+        // A linked session cannot start sessions: its own quick workers are what `team start` gives it.
+        const caps = {
+            ...(await this.#engineCaps(source, ctx)),
+            ...(this.#app.sessionMeta(source)?.linkedFrom === undefined
+                ? {}
+                : { canSession: false }),
+        };
         const selected: EngineSelection =
             prior !== undefined
                 ? { engine: prior.engine, promotedWorktree: false }
@@ -480,7 +512,8 @@ export class TeamRouter implements TeamToolApi {
             return { cwd: targetCwd, placement: placed };
         }
 
-        const made = await createWorktree(this.#app, targetCwd, title);
+        // Workers start from committed HEAD: the lead's in-progress edits are not theirs to build on or accept.
+        const made = await createWorktree(this.#app, targetCwd, title, { clean: true });
 
         return {
             cwd: made.cwd,
@@ -786,9 +819,67 @@ export class TeamRouter implements TeamToolApi {
             return { engine: "quick", handle: op.handle, worker: op.worker };
         }
 
+        return this.#resolveFamilyPeer(source, handle, ctx, options);
+    }
+
+    async #siblingAddress(
+        source: ConversationId,
+        lead: ConversationId,
+        handle: string,
+        team: { address: string; title?: string }[],
+        ctx: Context,
+    ): Promise<string | undefined> {
+        const peers = (await this.#app.harness.snapshot(LinkedSessionPeersDoc, lead, ctx))?.peers;
+        const viaLead =
+            peers !== undefined && Object.hasOwn(peers, handle) ? peers[handle] : undefined;
+
+        if (viaLead !== undefined && viaLead !== Number(source)) {
+            return this.#app.linkedSessions.addressOf(source, viaLead as unknown as ConversationId);
+        }
+
+        const titled = team.filter(
+            (each) => each.title?.trim().toLowerCase() === handle.toLowerCase(),
+        );
+
+        return titled.length === 1 ? titled[0]!.address : undefined;
+    }
+
+    /**
+     * A sibling (a linked worker's) by its unique title, or by its lead's address for it (copied from a brief), resolved to the caller's
+     * own address. Otherwise the error names the caller's team, as `list` would, so it need not guess again.
+     */
+    async #resolveFamilyPeer(
+        source: ConversationId,
+        handle: string,
+        ctx: Context,
+        options?: { by?: string; requireSteer?: boolean },
+    ): Promise<ResolvedTarget> {
+        const app = this.#app;
+        const team = await app.linkedSessions.list(source);
+        const lead = app.sessionMeta(source)?.linkedFrom?.id as ConversationId | undefined;
+        // Only a worker resolves this way: a lead's handles are its own, and titles can change under it.
+        const address =
+            lead === undefined
+                ? undefined
+                : await this.#siblingAddress(source, lead, handle, team, ctx);
+
+        if (address !== undefined) {
+            const { target } = await app.linkedSessions.resolvePeer(source, address, options);
+
+            return { engine: "session", handle: address, worker: target };
+        }
+
+        const known = team
+            .slice(0, 8)
+            .map((each) =>
+                each.title === undefined
+                    ? each.address
+                    : `${each.address} ${quoted(each.title, 60)}`,
+            );
+
         throw new HttpError(
             404,
-            `No team worker named or addressed ${quoted(handle, 80)}. Use action: "list" to see active workers.`,
+            `No team worker named or addressed ${quoted(handle, 80)}.${known.length === 0 ? ' Use action: "list" to see active workers.' : ` Your team here: ${known.join(", ")}.`}`,
         );
     }
 

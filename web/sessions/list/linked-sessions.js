@@ -280,11 +280,7 @@ function markPinnedNodes(root, spine) {
 
     const walk = (node) => {
         const childPinned = node.children.map(walk).some((each) => each === true);
-        const ownPinned =
-            spine.has(node) ||
-            node.state !== "idle" ||
-            node.reviewPending === true ||
-            node.unread === true;
+        const ownPinned = spine.has(node) || node.state !== "idle" || node.reviewPending === true;
 
         if (ownPinned || childPinned) {
             pinned.add(node);

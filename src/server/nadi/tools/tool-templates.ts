@@ -48,9 +48,9 @@ templates:
         system: {mail: true, chatSearch: true, botSettings: true, sessionTools: true, desktop: true, sessionHistory: true, sessionHistoryPi: true}
     dev:
         label: Dev
-        description: Coding, file search, subagents, browser QA, delivery, memory, routines, reminders, media and image generation.
+        description: Coding, file search, team workers and subagents, browser QA, delivery, memory, routines, reminders, media and image generation.
         toolGroups: [core-coding, research-web, delivery, nadi-memory-tools, nadi-tool-helpers, reminders, media, nadi-subagent-tools, nadi-chat-tools, nadi-scheduling-tools]
-        tools: [image]
+        tools: [image, team]
         excludeTools: []
         mcp: []
         system: {mail: false, chatSearch: true, botSettings: false, sessionTools: false, desktop: false, sessionHistory: true, sessionHistoryPi: false}
