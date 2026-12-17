@@ -247,6 +247,20 @@ export function selectBotRoutineSessions(
     return picked.sort(compareSessionRecency);
 }
 
+function topLevelDelegation(chat, parent, profileId, anchorId) {
+    if (parent && !parent.archived) {
+        if (belongsToBot(parent, profileId, anchorId)) {
+            return true;
+        }
+
+        if (parent.bot || parent.profileId || parent.worksFor || parent.forkedFrom?.ownerBot) {
+            return false;
+        }
+    }
+
+    return chat.profileId === profileId || chat.worksFor?.id === profileId;
+}
+
 /**
  * Resolve active delegations for a bot (`3b-tree`):
  * - Active delegations whose parent chat is a visible root of this bot nest under that parent (`byParent`).
@@ -285,24 +299,11 @@ export function resolveBotActiveDelegations(
             continue;
         }
 
-        const parentOwnedByThisBot =
-            parent !== undefined && !parent.archived && belongsToBot(parent, profileId, anchorId);
-
-        if (parentOwnedByThisBot) {
-            seen.add(chat.id);
-            topLevel.push(chat);
+        if (chat.linkedFrom !== undefined && isDelegationChat(parent)) {
             continue;
         }
 
-        const parentHasAnyBot =
-            parent !== undefined &&
-            !parent.archived &&
-            (parent.bot !== undefined ||
-                parent.profileId !== undefined ||
-                parent.worksFor !== undefined ||
-                parent.forkedFrom?.ownerBot?.botId !== undefined);
-
-        if (!parentHasAnyBot && (chat.profileId === profileId || chat.worksFor?.id === profileId)) {
+        if (topLevelDelegation(chat, parent, profileId, anchorId)) {
             seen.add(chat.id);
             topLevel.push(chat);
         }

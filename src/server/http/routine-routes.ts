@@ -18,6 +18,7 @@ import { listRoutineCalendar } from "../triggers/routine-calendar.ts";
 import { listGates } from "../access/gates.ts";
 import { retainedRoutineModel, saveRoutineModel } from "../triggers/routine-model.ts";
 import { testInputs } from "../triggers/program-test.ts";
+import { MAX_PROGRAM_DECISION_BYTES } from "../triggers/routine-program.ts";
 import {
     createRoutine,
     editRoutine,
@@ -192,11 +193,16 @@ export async function recoverRoutineRoute(route: ApiRequest, home: ConversationI
 
 export async function testRoutineRoute(route: ApiRequest, home: ConversationId, id: string) {
     requireRoutine(route, home, id);
-    const body = await readJson<Record<string, unknown>>(route.request, 65536);
+    // Simulated responses and payload, each checked against its own limit (`program-test.ts`), within 2 MiB.
+    const body = await readJson<Record<string, unknown>>(
+        route.request,
+        2 * MAX_PROGRAM_DECISION_BYTES,
+    );
     const result = await route.app.testProgram(home, id, body);
 
     requireRoutine(route, home, id);
-    const { state: _, ...view } = result;
+    // What the program keeps stays on the server: the preview shows its decision.
+    const { state: _, quietState: _quiet, ...view } = result;
 
     return json(route.response, 200, view);
 }

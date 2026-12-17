@@ -27,7 +27,7 @@ import { inputsEligible } from "../../../../src/server/nadi/bots/coordination/wo
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { COMPUTER_HOME } from "../../../../src/server/nadi/computer/computer.ts";
-import { BotPoliciesDoc, SubagentsDoc } from "../../../../src/server/storage/docs.ts";
+import { BotPoliciesDoc, SessionsDoc, SubagentsDoc } from "../../../../src/server/storage/docs.ts";
 import { GroupsDoc } from "../../../../src/server/nadi/bots/coordination/groups.ts";
 import { startProfileSession } from "../../../../src/server/nadi/bots/coordination/profile-sessions.ts";
 import {
@@ -72,11 +72,20 @@ const calls = new Map<string, Parameters<typeof fauxToolCall>>([
     ["spawn target-reviewer", spawn("target-reviewer") as Parameters<typeof fauxToolCall>],
     ["save lesson", ["memory", { action: "add", text: "Workers build with make." }]],
 ]);
-const probes: { id: ConversationId; canRead: boolean; canWrite: boolean; target: boolean }[] = [];
+const probes: {
+    id: ConversationId;
+    canRead: boolean;
+    canWrite: boolean;
+    target: boolean;
+    profile: string | undefined;
+    native: Awaited<ReturnType<typeof workerNativeAccess>>;
+}[] = [];
 
 /** From inside a worker's live turn: what Samskara admits for it right now. */
 async function probeRunning(): Promise<void> {
-    for (const key of Object.keys(app.workerBindings().namedChildren ?? {})) {
+    const { namedChildren, selfWorkers } = app.workerBindings();
+
+    for (const key of Object.keys({ ...namedChildren, ...selfWorkers })) {
         const id = Number(key) as unknown as ConversationId;
         const run = (await app.harness.snapshot(LiveDoc, id, context))?.run;
 
@@ -89,42 +98,44 @@ async function probeRunning(): Promise<void> {
                 canRead: access.canRead,
                 canWrite: access.canWriteProfile,
                 target: target !== undefined,
+                profile: target?.profile,
+                native: await workerNativeAccess(app, id, context),
             });
         }
     }
 }
 
-const app = await openApp(
-    scriptedModel(async (request) => {
-        const { role, text } = lastText(request as never);
+const model = scriptedModel(async (request) => {
+    const { role, text } = lastText(request as never);
 
-        if (role === "user" && text.endsWith("probe late")) {
-            // The turn that sent it ends first: its provenance decides, not whichever parent run is live.
-            await until(async () => !(await running(callerComputer)), "the sender's turn ended");
-            await probeRunning();
+    if (role === "user" && text.endsWith("probe late")) {
+        // The turn that sent it ends first: its provenance decides, not whichever parent run is live.
+        await until(async () => !(await running(callerComputer)), "the sender's turn ended");
+        await probeRunning();
 
-            return fauxAssistantMessage([fauxText("probed")]);
-        }
+        return fauxAssistantMessage([fauxText("probed")]);
+    }
 
-        if (role === "user" && text.endsWith("probe memory")) {
-            await probeRunning();
+    if (
+        role === "user" &&
+        (text.endsWith("probe memory") ||
+            text.includes("\nprobe memory\n</linked-session-message>"))
+    ) {
+        await probeRunning();
 
-            return fauxAssistantMessage([fauxText("probed")]);
-        }
+        return fauxAssistantMessage([fauxText("probed")]);
+    }
 
-        // Outside input reaches the model wrapped: match the instruction at its end, or a Group's mention.
-        const asked = (key: string) =>
-            text.endsWith(key) || text.includes(`@caller-computer ${key}`);
-        const call = role === "user" ? [...calls].find(([key]) => asked(key))?.[1] : undefined;
+    // Outside input reaches the model wrapped: match the instruction at its end, or a Group's mention.
+    const asked = (key: string) => text.endsWith(key) || text.includes(`@caller-computer ${key}`);
+    const call = role === "user" ? [...calls].find(([key]) => asked(key))?.[1] : undefined;
 
-        return call === undefined
-            ? fauxAssistantMessage([fauxText("done")])
-            : fauxAssistantMessage([fauxToolCall(...call)], { stopReason: "toolUse" });
-    }),
-    join(root, "worker-context-data"),
-    undefined,
-    { mainBot: true },
-);
+    return call === undefined
+        ? fauxAssistantMessage([fauxText("done")])
+        : fauxAssistantMessage([fauxToolCall(...call)], { stopReason: "toolUse" });
+});
+const open = () => openApp(model, join(root, "worker-context-data"), undefined, { mainBot: true });
+let app = await open();
 const agents = join(home, ".agents", "agents");
 const hostHome = join(work, "target-host-home");
 const computerHome = join(home, "Nadi", "computer", "bots", "target-computer");
@@ -161,11 +172,13 @@ await bot(
     `noidFolder: ${hostHome}\ntools: [read, memory]\nnadi: {memoryInjection: false}`,
 );
 
-async function send(id: ConversationId, text: string) {
-    const { submissionId } = await app.commands.submit(id, owner(app), {
-        text,
-        requestId: crypto.randomUUID(),
-    });
+async function send(id: ConversationId, text: string, webhook = false) {
+    const { submissionId } = await app.commands.submit(
+        id,
+        owner(app),
+        { text, requestId: (webhook ? "hook-" : "") + crypto.randomUUID() },
+        webhook ? "webhook Fixture" : undefined,
+    );
 
     await (await app.harness.submission(submissionId, context))!.wait(context);
 
@@ -175,7 +188,19 @@ async function send(id: ConversationId, text: string) {
 const running = async (id: ConversationId) =>
     (await app.harness.snapshot(LiveDoc, id, context))?.run !== undefined;
 const lastProbe = (id: ConversationId) => probes.findLast((each) => each.id === id);
-const noAccess = (id: ConversationId) => ({ id, canRead: false, canWrite: false, target: false });
+
+function checkProbe(id: ConversationId, profile?: string, write = false) {
+    const read = profile !== undefined;
+
+    assert.deepEqual(lastProbe(id), {
+        id,
+        canRead: read,
+        canWrite: write,
+        target: read,
+        profile,
+        native: { read, inject: read, write },
+    });
+}
 
 async function worker(caller: ConversationId, agent: string): Promise<ConversationId> {
     await send(caller, `spawn ${agent}`);
@@ -404,36 +429,29 @@ test("Samskara admits a worker's live turn: borrowed reads only, self+write writ
     const child = await worker(callerHost, "probe");
 
     await until(async () => lastProbe(child) !== undefined, "the worker ran");
-    assert.deepEqual(lastProbe(child), { id: child, canRead: true, canWrite: false, target: true });
+    checkProbe(child, "target-host");
     // The owner writing to it directly still cannot write a borrowed profile's memory.
     await send(child, "probe memory");
-    assert.deepEqual(lastProbe(child), { id: child, canRead: true, canWrite: false, target: true });
+    checkProbe(child, "target-host");
     await rebind(child, { memory: "write", self: true });
     await send(child, "probe memory");
-    assert.deepEqual(lastProbe(child), { id: child, canRead: true, canWrite: true, target: true });
+    checkProbe(child, "target-host", true);
     await rebind(child, { memory: "none", self: undefined });
     await send(child, "probe memory");
-    assert.deepEqual(lastProbe(child), noAccess(child));
+    checkProbe(child);
 
     // Spawned by a webhook turn (a Host caller may not spawn there at all; a Computer one may): never reads,
     // not even after that turn ends.
-    const { submissionId } = await app.commands.submit(
-        callerComputer,
-        owner(app),
-        { text: "spawn probe-ext", requestId: "hook-worker-context" },
-        "webhook Fixture",
-    );
-
-    await (await app.harness.submission(submissionId, context))!.wait(context);
+    await send(callerComputer, "spawn probe-ext", true);
     const outside = (await app.harness.snapshot(SubagentsDoc, callerComputer, context))!.agents[
         "probe-ext"
     ]!.conversationId as ConversationId;
 
     await until(async () => lastProbe(outside) !== undefined, "the webhook's worker ran");
     assert.equal(workerOf(app, outside)?.child.spawnInputs?.length, 1);
-    assert.deepEqual(lastProbe(outside), noAccess(outside));
+    checkProbe(outside);
     await send(outside, "probe memory");
-    assert.deepEqual(lastProbe(outside), noAccess(outside));
+    checkProbe(outside);
 });
 
 test("a self worker is bound by its real spawn: it reads by default, and writes only when asked", async () => {
@@ -455,19 +473,123 @@ test("follow-up work keeps the provenance of the turn that sent it, after that t
 
     await until(async () => lastProbe(child) !== undefined, "the worker ran");
     assert.equal(lastProbe(child)?.canRead, true);
-    const { submissionId } = await app.commands.submit(
-        callerComputer,
-        owner(app),
-        { text: "send probe-follow", requestId: "hook-follow-up" },
-        "webhook Fixture",
-    );
-
-    await (await app.harness.submission(submissionId, context))!.wait(context);
+    await send(callerComputer, "send probe-follow", true);
     await until(async () => probes.filter(({ id }) => id === child).length === 2, "follow-up ran");
-    assert.deepEqual(lastProbe(child), noAccess(child));
+    checkProbe(child);
     // The owner's own next message to it is the owner's again.
     await send(child, "probe memory");
     assert.equal(lastProbe(child)?.canRead, true);
+});
+
+async function linked(lead: ConversationId, memory?: string, agent = "self", webhook = false) {
+    const title = `linked-${calls.size}`;
+
+    calls.set(title, [
+        "team",
+        {
+            action: "start",
+            mode: "session",
+            ...(memory === undefined ? {} : { agent, memory }),
+            title,
+            message: "probe memory",
+        },
+    ]);
+    await until(async () => !(await running(lead)), "lead finished prior reports");
+    await send(lead, title, webhook);
+    const row = Object.entries(app.sessionCatalogue()).find(([, meta]) => meta.title === title);
+
+    assert.equal(row?.[1].linkedFrom?.id, Number(lead), title);
+    const id = Number(row![0]) as ConversationId;
+
+    await until(
+        async () => (memory === undefined || lastProbe(id) !== undefined) && !(await running(id)),
+        title,
+    );
+
+    return id;
+}
+
+test("linked self reads its lead profile; only write on a direct owner turn changes lessons", async () => {
+    const reader = await linked(callerHost, "read");
+
+    checkProbe(reader, "caller-host");
+    assert.equal(samskaraInjectionAllowed(app, reader), true);
+    assert.match(await memoryResult(reader), /can read memory but not change it/);
+    const writer = await linked(callerHost, "write");
+
+    checkProbe(writer, "caller-host");
+    await send(writer, "probe memory");
+    checkProbe(writer, "caller-host", true);
+    calls.set("linked save", ["memory", { action: "add", text: "Linked workers run tests." }]);
+    assert.match(await memoryResult(writer, "linked save"), /^Saved \[/);
+    assert.match((await sections(reader)).memory ?? "", /Linked workers run tests/);
+});
+
+test("linked workers reject incognito leads, invited sessions and external spawns or follow-ups", async () => {
+    const { id } = await startProfileSession(app, owner(app), callerHost, "hidden-link", {
+        samskaraOff: true,
+    });
+
+    checkProbe(await linked(id, "read"));
+    const outside = await linked(callerComputer, "write", "self", true);
+
+    checkProbe(outside);
+    await send(outside, "probe memory");
+    checkProbe(outside);
+    const child = await linked(callerComputer, "write");
+
+    checkProbe(child, "caller-computer");
+    const to = await app.linkedSessions.addressOf(callerComputer, child);
+
+    calls.set("relay linked", ["team", { action: "send", to, message: "probe memory" }]);
+    await until(async () => !(await running(callerComputer)), "initial report settled");
+    await send(callerComputer, "relay linked", true);
+    await until(async () => probes.filter((p) => p.id === child).length === 2, "external relay");
+    checkProbe(child);
+    await send(child, "probe memory");
+    checkProbe(child, "caller-computer", true);
+    app.config.addInvite("worker-invite", {
+        createdBy: owner(app).id,
+        expiresAt: app.now() + 60_000,
+        role: "guest",
+        session: String(child),
+    });
+    await send(child, "probe memory");
+    checkProbe(child);
+    assert.equal(samskaraOptedOut(app, child), true);
+});
+
+test("a named quick helper under a bare linked session reads unless the lead is incognito", async () => {
+    const { id: hidden } = await startProfileSession(app, owner(app), callerHost, "hidden-bare", {
+        samskaraOff: true,
+    });
+
+    for (const lead of [callerHost, hidden]) {
+        const bare = await linked(lead);
+
+        assert.equal(workerOf(app, bare), undefined);
+        const child = await worker(bare, "probe");
+
+        await until(async () => lastProbe(child) !== undefined, "bare session's helper ran");
+        checkProbe(child, lead === callerHost ? "target-host" : undefined);
+    }
+});
+
+test("a named quick helper cannot escape a linked worker's memory or spawn restrictions", async () => {
+    for (const [mode, external] of [
+        ["read", false],
+        ["none", false],
+        ["read", true],
+    ] as const) {
+        const parent = await linked(callerComputer, mode, "self", external);
+        const allowed = mode === "read" && !external;
+
+        checkProbe(parent, allowed ? "caller-computer" : undefined);
+        const child = await worker(parent, "probe");
+
+        await until(async () => lastProbe(child) !== undefined, "linked helper ran");
+        checkProbe(child, allowed ? "target-host" : undefined);
+    }
 });
 
 test("a Group's helper never gets private memory", async () => {
@@ -488,13 +610,35 @@ test("a Group's helper never gets private memory", async () => {
     ]!.conversationId as ConversationId;
 
     await until(async () => lastProbe(child) !== undefined, "the helper ran");
+    // Group rooms cannot start sessions directly. Exercise the stored edge against the real room.
+    const session = await linked(callerComputer, "write");
+
+    checkProbe(session, "caller-computer");
+    await app.harness.commit(async (tx) => {
+        (await tx.doc(SessionsDoc)).items[String(session)]!.linkedFrom = { id: Number(room) };
+    }, context);
+    await send(session, "probe memory");
+    checkProbe(session);
     assert.ok(workerOf(app, child) !== undefined, "a worker");
-    assert.deepEqual(lastProbe(child), noAccess(child));
+    checkProbe(child);
     assert.deepEqual(await workerNativeAccess(app, child, context), {
         read: false,
         inject: false,
         write: false,
     });
+});
+
+test("a linked named worker reads its own profile across restart but never writes", async () => {
+    const child = await linked(callerHost, "read", "target-host");
+
+    checkProbe(child, "target-host");
+    await app.close();
+    app = await open();
+    probes.length = 0;
+    await send(child, "probe memory");
+    checkProbe(child, "target-host");
+    await rebind(child, { memory: "write" });
+    assert.match(await memoryResult(child), /can read memory but not change it/);
 });
 
 test("a worker's input is followed to the run that sent it: held resends too; sent-form ids and outside runs are not", async () => {

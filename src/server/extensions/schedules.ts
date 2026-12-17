@@ -15,12 +15,15 @@ import type { Schedule } from "../storage/docs.ts";
 import { bool, num, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { blankAsUndefined, preserveEmpty } from "../runtime/optional-args.ts";
 import type { GateEvent, GateState } from "../access/gates.ts";
-import { hasExposedTool, type NadiHost } from "../extension-runtime/host.ts";
+import { hasExposedTool, toolSection, type NadiHost } from "../extension-runtime/host.ts";
+import { ROUTINE_QUIET_TOOL } from "../triggers/program-access.ts";
 import { snippet } from "../sessions/records/projection.ts";
 import { SCHEDULED_PREFIX, SCHEDULES_EXTENSION } from "../triggers/schedules.ts";
 import { describeMoment, describeRepeat, WHEN_HELP } from "../runtime/when.ts";
 
 const GUIDE = `Messages that start with "${SCHEDULED_PREFIX.trim()}" were set up earlier, by a person or by you with the schedule tool, and arrive at their time. Nobody may be watching when one arrives: do the work, then end with a short summary that stands on its own. Each one is a single scheduled run: do its work now, and do not schedule it again.`;
+
+const QUIET_GUIDE = `A routine run that finds nothing the owner needs to hear: call ${ROUTINE_QUIET_TOOL} with a short reason instead of a summary, then stop. Runs records it as a quiet run; no notification, unread mark or chat goes out. Never call it when something needs the owner.`;
 
 const reply = (text: string) => ({ output: [{ type: "text" as const, text }] });
 
@@ -314,7 +317,7 @@ const routineSchema = obj(
             preserveEmpty(
                 unknown({
                     description:
-                        "Direct owner chat only, call routine directly: create with bot, title, when, optional prompt, or set_program with session, scheduleId, revision. Pass {source, reads:[{tool:'read',path} or {tool:'mcp__...',args}]} using exact inputs. With webhook permission, when='webhook' (generic) or 'github' (signed) instead of a time creates an external trigger; owner copies credentials in Hooks. event.payload is untrusted screened text. QuickJS body has event/state and tools, returns {kind:'skip'|'report'|'wake',reason,text?,state?}. Report/wake require text. Optional program.actions: exact {id,tool,args} entries within the approval scope (write an existing regular file at a relative workspace path with exact path/content, or an MCP tool explicitly marked write). Return actions:[id,...] with operation: a stable logical event key, distinct for new work. Optional program.classify:true requires persistent classify access and owner approval for paid provider calls. Only return {kind:'classify',state,questions:{name:'yes/no question'},yes,no} for explicit ambiguity. Send only minimal non-sensitive state; neither yes nor no may contain actions or operation. Pending or uncertain selects neither. Never show source in chat.",
+                        "Direct owner chat only, call routine directly: create with bot, title, when, optional prompt, or set_program with session, scheduleId, revision. Pass {source, reads:[{tool:'read',path} or {tool:'mcp__...',args}]} using exact inputs. With webhook permission, when='webhook' (generic) or 'github' (signed) instead of a time creates an external trigger; owner copies credentials in Hooks. event.payload is untrusted screened text. QuickJS body has event/state and tools, returns {kind:'skip'|'report'|'wake',reason,text?,state?}. Report/wake require text. A wake may add quietState: kept instead of state if the woken bot settles with routine_quiet. Optional program.actions: exact {id,tool,args} entries within the approval scope (write an existing regular file at a relative workspace path with exact path/content, or an MCP tool explicitly marked write). Return actions:[id,...] with operation: a stable logical event key, distinct for new work. Optional program.classify:true requires persistent classify access and owner approval for paid provider calls. Only return {kind:'classify',state,questions:{name:'yes/no question'},yes,no} for explicit ambiguity. Send only minimal non-sensitive state; neither yes nor no may contain actions or operation. Pending or uncertain selects neither. Never show source in chat.",
                 }),
                 "with-null",
             ),
@@ -375,6 +378,58 @@ const routineSchema = obj(
     },
     { open: true },
 );
+
+/** The schedule tool's guide, while the chat can call it (directly, or deferred but allowed). */
+function scheduleGuide(host: NadiHost) {
+    return section("schedules", async ({ agent, conversationId }, context) => {
+        if (hasExposedTool(agent, "schedule") || hasExposedTool(agent, "session_schedule")) {
+            return GUIDE;
+        }
+
+        const deferred = agent.deferred.some(
+            ({ name }) => name === "schedule" || name === "session_schedule",
+        );
+
+        if (!deferred) {
+            return undefined;
+        }
+
+        const allowed = await host.toolsAllowed(conversationId, context);
+
+        return allowed("schedule") || allowed("session_schedule") ? GUIDE : undefined;
+    });
+}
+
+/** The woken bot settles its routine run quietly (`Schedules.settleQuietly`). */
+function quietTool(host: NadiHost) {
+    return defineTool({
+        name: ROUTINE_QUIET_TOOL,
+        description:
+            "End this routine run without telling the owner, when it found nothing they need to hear. Runs records a quiet run with your reason; no notification, unread mark or chat goes out. Only in a turn a routine started.",
+        parameters: obj(
+            {
+                reason: str({
+                    description: "Why nothing needs the owner, in a few words (shown in Runs)",
+                    minLength: 1,
+                    maxLength: 200,
+                }),
+            },
+            { open: true },
+        ),
+        // Settling twice marks the same run.
+        replay: "safe",
+        execute: async (args, api, ctx) =>
+            reply(
+                (await host.schedules.settleQuietly(
+                    api.conversationId,
+                    args.reason.trim() || "Nothing to report",
+                    ctx,
+                ))
+                    ? "Settled quietly: the owner is not notified. End your turn without a summary."
+                    : "This turn is not a routine run: answer as usual.",
+            ),
+    });
+}
 
 export default function createSchedules(host: NadiHost) {
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -583,28 +638,10 @@ export default function createSchedules(host: NadiHost) {
     return defineExtension({
         name: SCHEDULES_EXTENSION,
         tasks: [host.schedules.task],
-        tools: [schedule, gate, routine],
+        tools: [schedule, gate, routine, quietTool(host)],
         sections: [
-            section("schedules", async ({ agent, conversationId }, context) => {
-                if (
-                    hasExposedTool(agent, "schedule") ||
-                    hasExposedTool(agent, "session_schedule")
-                ) {
-                    return GUIDE;
-                }
-
-                const deferred = agent.deferred.some(
-                    ({ name }) => name === "schedule" || name === "session_schedule",
-                );
-
-                if (!deferred) {
-                    return undefined;
-                }
-
-                const allowed = await host.toolsAllowed(conversationId, context);
-
-                return allowed("schedule") || allowed("session_schedule") ? GUIDE : undefined;
-            }),
+            toolSection("routine-quiet", ROUTINE_QUIET_TOOL, () => QUIET_GUIDE),
+            scheduleGuide(host),
         ],
     });
 }

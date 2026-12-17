@@ -11,7 +11,13 @@ import { defang } from "../sessions/runs/fence.ts";
 import { hashProgram, matchesRead } from "./program-access.ts";
 import { selectedActions } from "./program-actions.ts";
 import { programSource } from "./program-config.ts";
-import { programBody, programEvent, parseDecision } from "./routine-program.ts";
+import {
+    checkProgramSize,
+    MAX_PROGRAM_EVENT_BYTES,
+    programBody,
+    programEvent,
+    parseDecision,
+} from "./routine-program.ts";
 import { simulateClassifier } from "./program-classify.ts";
 
 export async function testInputs(app: NadiApp, item: Schedule | undefined) {
@@ -40,10 +46,14 @@ function fixture(reads: ProgramRead[], values: unknown, classify?: true) {
     if (
         !Array.isArray(inputs) ||
         inputs.length !== reads.length ||
-        !inputs.every((v) => typeof v === "string" && v.trim() && v.length <= 8192)
+        !inputs.every((v) => typeof v === "string" && v.trim())
     ) {
-        throw new HttpError(400, "Enter each simulated response (up to 8,192 characters).");
+        throw new HttpError(400, "Enter each simulated response.");
     }
+
+    inputs.forEach((v, i) =>
+        checkProgramSize(`simulated response ${i + 1}`, v, MAX_PROGRAM_EVENT_BYTES),
+    );
 
     const lookup = (name: string, args: unknown) => {
         const index = reads.findIndex((read) => matchesRead(read, name, args));
@@ -120,12 +130,8 @@ export async function simulate(
     const value = result.value ?? (only?.type === "text" && !only.console ? only.text : undefined);
     const raw = typeof value === "string" ? value : JSON.stringify(value);
 
-    if (
-        result.output.length + Number(result.value !== undefined) !== 1 ||
-        !raw ||
-        raw.length > 16384
-    ) {
-        throw new HttpError(400, "Invalid or oversized program decision.");
+    if (result.output.length + Number(result.value !== undefined) !== 1 || !raw) {
+        throw new HttpError(400, "Invalid program decision: return one JSON object.");
     }
 
     return preview(parseDecision(raw), grant, extra);

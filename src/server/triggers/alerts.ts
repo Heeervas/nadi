@@ -129,9 +129,11 @@ export class Alerts {
 
         const timer = setTimeout(() => {
             this.#doneTimers.delete(id);
-            void this.#pushDone(id, failure).catch((error: unknown) =>
-                this.#app.log(`push failed: ${describe(error)}`),
-            );
+            // A routine run its bot settled quietly has nothing to tell; a failure or the owner's follow-up still goes out.
+            void this.#app.schedules
+                .quietlySettled(id, failure)
+                .then((quiet) => (quiet ? undefined : this.#pushDone(id, failure)))
+                .catch((error: unknown) => this.#app.log(`push failed: ${describe(error)}`));
         }, DONE_DELAY_MS);
 
         timer.unref();

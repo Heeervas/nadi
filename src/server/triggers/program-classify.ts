@@ -11,7 +11,12 @@ import type {
 import { recordUsage } from "../sessions/lifecycle/titles.ts";
 import { ProgramGrantDoc, ScheduleDoc, type Schedule, type ScheduleRun } from "../storage/docs.ts";
 import { activeProgram, hashProgram } from "./program-access.ts";
-import type { OrdinaryDecision, ProgramDecision } from "./routine-program.ts";
+import {
+    checkProgramSize,
+    MAX_PROGRAM_STATE_BYTES,
+    type OrdinaryDecision,
+    type ProgramDecision,
+} from "./routine-program.ts";
 
 const open = obj({}, { open: true });
 const ambiguity = compile(
@@ -21,9 +26,11 @@ const ambiguity = compile(
 const criteria = { true: "Yes", false: "No" };
 
 export function parseAmbiguity(value: unknown, ordinary: (value: unknown) => OrdinaryDecision) {
-    if (!ambiguity.check(value) || Buffer.byteLength(JSON.stringify(value.state)) > 8192) {
+    if (!ambiguity.check(value)) {
         return;
     }
+
+    checkProgramSize("state", value.state, MAX_PROGRAM_STATE_BYTES);
 
     // Never let an inferred branch choose an effect, even when the grant also allows actions.
     if ([value.yes, value.no].some((branch) => "actions" in branch || "operation" in branch)) {

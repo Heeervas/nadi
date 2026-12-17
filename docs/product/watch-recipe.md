@@ -65,7 +65,9 @@ return {
 
 To hold a change back (for example at night), return `skip` with `state: { ...state, lastObserved: snap }`: `lastPosted` stays put, so the change is reported on the next run that does post.
 
+A `wake` can add `quietState: { ...state, lastObserved: snap }`. If the woken bot settles quietly (`routine_quiet`), that commits instead of `state`, so `lastPosted` stays put. Each later scan still finds the same change against `lastPosted` and wakes again; to wake only on news, skip while `snap` equals `state.lastObserved`.
+
 ## Limits
 
-- `state` holds at most 8192 bytes and keeps two snapshots, about 220 bytes per item with four short fields: roughly 35 items. The program's whole answer is also capped (4096 output tokens), so a long report lowers that. A larger answer fails the run and nothing is saved. Watch a narrower list or fewer fields.
+- `state` holds at most 512 KiB and keeps two snapshots, about 220 bytes per item with four short fields: roughly 2,300 items. The whole decision (report text plus state) must fit in 1 MiB. A larger answer fails the run, nothing is saved, and **Runs** names the field, its size and the limit.
 - Nadi's tested version of these rules is `src/server/triggers/watch-diff.ts`. A program cannot import it, so the sketch above repeats it.

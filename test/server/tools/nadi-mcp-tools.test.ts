@@ -479,31 +479,45 @@ for (const mode of [
     });
 }
 
-test("RP1a invalid and oversized decisions fail closed; clean skip, no file effects", async (t) => {
+test("RP1a large reports pass; invalid and oversized decisions fail closed by name; no file effects", async (t) => {
     const { f, anchor, dir } = await programSetup(t, "output");
+    const kinds = { invalid: "error", large: "report", huge: "error", toolong: "error" };
+    const reasons = {
+        huge: "Program text is 600000 bytes (limit 524288 bytes)",
+        toolong: "Program decision is over the 1048576-byte output limit",
+    };
 
-    for (const key of ["invalid", "large", "quiet"]) {
+    for (const [key, kind] of Object.entries({ ...kinds, quiet: "skip" })) {
         const stop = monitor(f.app);
         const run = await launch(f.app, anchor, key, { [key]: true });
         const result = await checkRun(f.app, anchor, run, dir);
 
-        const { receipts } = stop();
+        stop();
+        assert.equal(result.kind, kind);
 
-        if (key === "large") {
-            assert.match(
-                receipts.get("program")!,
-                /Could not save the full output: Observation is read-only/,
-            );
+        if (key === "large" && result.kind === "report") {
+            assert.equal(result.text.length, 80000);
+            assert.equal((result.state?.blob as string).length, 40000);
         }
 
-        assert.equal(result.kind, key === "quiet" ? "skip" : "error");
+        if (result.kind === "error" && key !== "invalid") {
+            assert.equal(result.reason, reasons[key as "huge"]);
+        }
+
         const env = f.app.envFor(run.id);
 
         assert.equal((await env.createTempDir("pi-codemode-", context)).ok, false);
         assert.equal((await env.writeFile(join(dir, "probe-write"), "x", context)).ok, false);
     }
 
-    assert.equal(f.remote.trace.filter((x) => x === "ga4-report").length, 3);
+    const big = await launch(f.app, anchor, "big-in", {}, { seen: 2, blob: "y".repeat(100000) });
+
+    assert.equal((await checkRun(f.app, anchor, big, dir)).kind, "report");
+    assert.equal(f.remote.trace.filter((x) => x === "ga4-report").length, 6);
+    await assert.rejects(
+        launch(f.app, anchor, "big-state", {}, { blob: "y".repeat(600000) }),
+        /Program state is 600011 bytes \(limit 524288 bytes\)/,
+    );
     assert.equal(f.modelCalls(), 0);
 });
 
@@ -513,13 +527,14 @@ const remote=await tools.mcp__studio_hub__ga4_report({query:"orders"});
 if (!remote.includes("upstream result")) throw new Error("fixture");
 const next={seen:(state.seen??0)+1};
 if(status==="invalid") return {kind:"act"};
-if(status==="overflow"){store("trial",true);return {kind:"report",reason:"big",text:"x".repeat(80000)};}
+if(status==="overflow"){store("trial",true);return {kind:"report",reason:"big",text:"x".repeat(600000)};}
+if(status==="big")return {kind:"report",reason:"big",text:"x".repeat(80000)};
 if (status==="normal") return {kind:"skip",reason:"normal",state:next};
-return {kind:status==="priority"?"wake":"report",reason:status,text:"filtered "+status+" "+event.kind,state:next};`;
+return {kind:status==="priority"?"wake":"report",reason:status,text:"filtered "+status+" "+event.kind,state:next,quietState:{...state,observed:true}};`;
 
 function routineModel(
     wakes: string[],
-    clock: { fail: boolean; quota: boolean; scoped: boolean; onWake?: () => void },
+    clock: { fail: boolean; quota: boolean; quiet?: boolean; scoped: boolean; onWake?: () => void },
     action: () => Parameters<typeof fauxToolCall>[1],
 ): NonNullable<Parameters<typeof scriptedModel>[0]> {
     return (request) => {
@@ -550,6 +565,12 @@ function routineModel(
                     ].map((call, i) => ({ ...call, id: "wake-" + i })),
                     { stopReason: "toolUse" },
                 );
+            }
+
+            if (clock.quiet) {
+                const quiet = fauxToolCall("routine_quiet", { reason: "Nothing new" });
+
+                return fauxAssistantMessage([quiet], { stopReason: "toolUse" });
             }
 
             if (clock.quota) {
@@ -731,6 +752,13 @@ test("RP1b chat binds program reads once, rejects scope expansion and legacy byp
     });
     await send(false);
     assert.equal((await current()).program?.revision, 2);
+    // Too long says by how much, in UTF-8 bytes: 70,000 characters fit, 140,000 bytes do not.
+    set({ ...edit, revision: 2, program: { ...program, source: "é".repeat(70_000) } });
+    await send();
+    assert.match(
+        JSON.stringify((await app.transcripts.allEntries(chat, true)).at(-2)),
+        /Program source is 140000 bytes \(limit 131072 bytes\)/,
+    );
     await assert.rejects(app.schedules.setGate(home, id, null), /program/i);
     const other = await bot(app, "Other Bot", "mcp: []");
 
@@ -953,6 +981,38 @@ test("RP1b a repeated manual key and restart consume one occurrence and one pass
     assert.equal(entries.filter((e) => e.kind === "note").length, 1);
 });
 
+test("RP1b a quietly settled wake keeps quietState, never the posted state, across reopen", async (t) => {
+    const { f, room, id, write, settled, current, wakes, clock, anchor } = await placedProgram(
+        t,
+        "quiet",
+    );
+    const run = () => f.app.commands.runSchedule(room, owner(f.app), id);
+
+    write("priority");
+    Object.assign(clock, { quiet: true });
+    // In the bot's own chat, which the owner reads, a wake has no routine_quiet: it posts.
+    await f.app.schedules.setRunIn(room, id, anchor);
+    await run();
+    assert.equal((await settled(1)).history![0]!.chat, Number(anchor));
+    assert.deepEqual((await current()).gateState, { seen: 1 });
+    await f.app.schedules.setRunIn(room, id, null);
+    await run();
+    const quiet = await settled(2);
+
+    assert.equal(wakes.length, 2);
+    assert.deepEqual(quiet.history![1]!.quiet, { reason: "Nothing new" });
+    assert.deepEqual(quiet.gateState, { seen: 1, observed: true }, "seen, not posted");
+    await f.reopen();
+    const [shown] = (await f.app.commands.scheduleRuns(room, owner(f.app)))[id]!;
+
+    assert.equal(shown!.status, "done");
+    assert.equal(shown!.chat, undefined);
+    assert.deepEqual((await f.app.schedules.list(room))[0]!.gateState, { seen: 1, observed: true });
+    Object.assign(clock, { quiet: false });
+    await run();
+    assert.deepEqual((await settled(3)).gateState, { seen: 2 }, "a loud wake posts its state");
+});
+
 test("RP1b wake failure, quota and cap leave filtering live and do not advance failed state", async (t) => {
     const { f, room, id, write, settled, wakes, clock } = await placedProgram(t, "quota");
     const run = () => f.app.commands.runSchedule(room, owner(f.app), id);
@@ -1111,7 +1171,7 @@ test("RP1c fixture-only preview leaves the store, cursor, approvals and files al
     const run = (answer: string) =>
         app.testProgram(room, id, { revision: 1, fixtures: [answer, "upstream result"] });
 
-    const outcomes = { normal: "skip", delays: "report", priority: "wake" };
+    const outcomes = { normal: "skip", delays: "report", priority: "wake", big: "report" };
 
     for (const [input, kind] of Object.entries(outcomes)) {
         const result = await run(input);
@@ -1121,7 +1181,7 @@ test("RP1c fixture-only preview leaves the store, cursor, approvals and files al
     }
 
     await assert.rejects(run("   "), /response/i);
-    await assert.rejects(run("overflow"), /oversized/i);
+    await assert.rejects(run("overflow"), /Program text is 600000 bytes \(limit 524288 bytes\)/);
     await assert.rejects(run("invalid"), /invalid/i);
     commits.detach();
     off();

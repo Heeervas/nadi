@@ -465,6 +465,7 @@ test("resolveBotActiveDelegations nests working/waiting delegations under caller
         { id: 50, profileId: "res", delegatedFrom: { id: 10 }, busy: true, updatedAt: 850 },
         { id: 51, profileId: "res", delegatedFrom: { id: 10 }, waiting: true, updatedAt: 840 },
         { id: 52, profileId: "res", delegatedFrom: { id: 10 }, updatedAt: 830 }, // finished
+        { id: 54, worksFor: { id: "res" }, linkedFrom: { id: 50 }, busy: true, updatedAt: 835 },
         { id: 53, profileId: "res", delegatedFrom: { id: 1 }, busy: true, updatedAt: 820 }, // from hidden Om anchor
     ];
 
@@ -482,6 +483,9 @@ test("resolveBotActiveDelegations nests working/waiting delegations under caller
     const resDels = resolveBotActiveDelegations(sessions, "res", new Set(), {});
 
     assert.equal(resDels.topLevel.length, 0);
+    const visible = resolveBotActiveDelegations(sessions, "res", new Set([50]), {});
+
+    assert.equal(visible.byParent.get(50)?.[0].id, 54);
     // Finished delegation lingers while open (activeId = 52) and stays in Bots list.
     const omLinger = resolveBotActiveDelegations(sessions, "om", new Set([10]), { activeId: 52 });
 

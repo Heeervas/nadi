@@ -73,7 +73,6 @@ export function ProgramTest({ row, preview }) {
                 <span class="label mono">${label}</span>
                 <textarea
                     rows="2"
-                    maxlength="8192"
                     disabled=${busy}
                     value=${values[i] ?? ""}
                     onInput=${(e) => set({ values: { ...values, [i]: e.currentTarget.value } })}

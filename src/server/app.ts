@@ -242,6 +242,8 @@ import {
     sessionPlacement,
     workerMemoryGate,
     type WorkerBindings,
+    type WorkerMemory,
+    workerOf,
     type WorkerPromptHost,
     workerWorkspaceSection,
 } from "./nadi/bots/coordination/worker-context.ts";
@@ -347,7 +349,7 @@ import {
     linkTypes,
     prepareDropInFolder,
 } from "./extension-runtime/reload.ts";
-import { getSessionLineage } from "./sessions/lifecycle/lineage.ts";
+import { getSessionLineage, isUnscopedOwner } from "./sessions/lifecycle/lineage.ts";
 import { Scratch } from "./sessions/lifecycle/scratch.ts";
 import { Titles } from "./sessions/lifecycle/titles.ts";
 import {
@@ -505,7 +507,8 @@ type SubagentsValue = {
 type SubagentsOf = { agents: Record<string, SubagentRecord>; reporting: Set<string> };
 
 /** One subagent as its parent's subagents bar shows it. */
-export type SubagentRow = ReturnType<typeof subagentView>;
+export type SubagentRow = ReturnType<typeof subagentView> & ReturnType<NadiApp["subagentIdentity"]>;
+type WorkerBot = { id: string; name: string };
 
 /** One subagent on the subagents board: the subagents bar's view, the session it works in, and the call it waits on. */
 export type SubagentEntry = ReturnType<typeof subagentView> & {
@@ -964,6 +967,7 @@ export class NadiApp {
     #sessions: Record<string, SessionMeta> = {};
     /** The committed worker bindings, mirrored from `BotPoliciesDoc` for synchronous reads (`worker-context.ts`). */
     #workerBindings: WorkerBindings = {};
+    #workerBots?: Map<string, WorkerBot>;
     #deleted: Record<string, RemovedSession> = {};
     #deletedIds = new Set<number>();
     #pendingProfileSessions = new Set<number>();
@@ -2899,6 +2903,7 @@ export class NadiApp {
         const before = this.#sessions;
 
         this.#sessions = { ...(catalogue?.items ?? {}) };
+        this.#workerBots = undefined;
 
         const changedLink = (entries: typeof before, other: typeof before) =>
             Object.entries(entries).some(
@@ -5400,15 +5405,16 @@ export class NadiApp {
 
         return Object.entries(of.agents)
             .filter(([, record]) => this.canOpen(user, record.conversationId))
-            .map(([name, record]) =>
-                subagentView(
+            .map(([name, record]) => ({
+                ...subagentView(
                     name,
                     record,
                     this.#busy.has(record.conversationId),
                     of.reporting.has(name),
                     this.subagentModel(record.conversationId),
                 ),
-            );
+                ...this.subagentIdentity(user, name, record),
+            }));
     }
 
     /** The conversation that spawned a subagent, when this person may open both; undefined otherwise. */
@@ -5585,6 +5591,9 @@ export class NadiApp {
         routineHeld?: true;
         linkedOrigin?: true;
         worksFor?: ReturnType<Bots["of"]>;
+        workerBot?: WorkerBot;
+        workerName?: string;
+        memory?: WorkerMemory;
         groupName?: string;
         delegatedFrom?: { id: number };
     } {
@@ -5595,6 +5604,7 @@ export class NadiApp {
             linkedFrom,
             chatArchived: _chatArchived,
             routine: _routine,
+            routineQuiet: _routineQuiet,
             ...shown
         } = meta;
         const profileId = profileSession && this.#sessions[String(profileSession.anchor)]?.bot?.id;
@@ -5627,18 +5637,77 @@ export class NadiApp {
         }
 
         // Linking does not share the origin. Approval cards can still say whose rules the session follows.
-        const origin = linkedFrom.id as unknown as ConversationId;
-        const linkage =
-            this.#sessions[String(origin)] !== undefined &&
-            (user === undefined || this.canSee(user, origin))
-                ? { linkedFrom }
-                : { linkedOrigin: true as const };
-        const worksFor =
-            meta.bot === undefined
-                ? this.bots.of(Number(id) as unknown as ConversationId)
-                : undefined;
+        const worksFor = meta.bot === undefined ? this.bots.of(convId) : undefined;
 
-        return { ...identity, ...linkage, ...(worksFor === undefined ? {} : { worksFor }) };
+        return {
+            ...identity,
+            ...this.#visibleLink(convId, linkedFrom, user),
+            ...(worksFor === undefined ? {} : { worksFor }),
+        };
+    }
+
+    #visibleLink(child: ConversationId, link: NonNullable<SessionMeta["linkedFrom"]>, user?: User) {
+        const { id, role } = link;
+
+        if (!this.#sessions[String(id)] || (user && !this.canSee(user, id as ConversationId))) {
+            return { linkedOrigin: true as const };
+        }
+
+        if (user && !isUnscopedOwner(this, user)) {
+            return { linkedFrom: { id, role } };
+        }
+
+        return {
+            linkedFrom: link,
+            workerName: link.name,
+            ...this.#workerIdentity(child, link.agent),
+        };
+    }
+
+    // Display only. The binding wins over the spawn label, never over approval ownership.
+    #workerIdentity(id: ConversationId, agent?: string) {
+        const child =
+            workerOf(this, id)?.child ?? this.workerBindings().namedChildren?.[String(id)];
+
+        if (!child && !agent) {
+            return {};
+        }
+
+        // One lookup index per committed catalogue, shared by list, live room and lineage.
+        if (!this.#workerBots) {
+            this.#workerBots = new Map();
+
+            for (const {
+                bot: { id, name },
+            } of this.bots.list({ archived: true })) {
+                const bot = { id, name };
+
+                this.#workerBots.set(id, bot);
+                this.#workerBots.set(`name:${name}`, bot);
+            }
+        }
+
+        const workerBot = this.#workerBots.get(child?.bot ?? `name:${agent}`);
+
+        return { workerBot, memory: child?.memory };
+    }
+
+    subagentIdentity(user: User, workerName: string, record: SubagentRecord) {
+        if (!isUnscopedOwner(this, user)) {
+            return {};
+        }
+
+        const { workerBot, memory } = this.#workerIdentity(record.conversationId, record.agent);
+        const agent = workerBot?.name ?? record.agent;
+
+        return {
+            agent,
+            workerName,
+            botId: workerBot?.id,
+            botName: agent,
+            memory,
+            role: record.role,
+        };
     }
 
     /**
@@ -5731,11 +5800,20 @@ export class NadiApp {
     }
 
     #noteModelRunEnded(id: ConversationId, at: number, failure: string | undefined): void {
-        this.#endedAt.set(id, at);
-        this.#movedUp(id, at, { bumpUpdated: false, recordEnded: true });
-
         if (failure === undefined) {
             this.#scriptFailed.delete(id);
+        }
+
+        const unread = () => {
+            this.#endedAt.set(id, at);
+            this.#movedUp(id, at, { bumpUpdated: false, recordEnded: true });
+        };
+
+        // A routine run settled quietly ends without an unread mark; whether it did is read once it is stored (SP-06).
+        if (this.#sessions[String(id)]?.routineQuiet !== undefined) {
+            this.schedules.quietEnded(id, failure, unread);
+        } else {
+            unread();
         }
     }
 

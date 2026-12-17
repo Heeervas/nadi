@@ -5,6 +5,7 @@ import {
     type App,
     cleanUp,
     context,
+    home,
     lastText,
     modelTexts,
     newSession,
@@ -19,7 +20,9 @@ import {
 } from "../../../helpers.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { createHandler } from "../../../../src/server/http.ts";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -267,6 +270,7 @@ test("worktree: true + accept releases checkout cleanly, sets linkedFrom.role, e
 
     assert.equal(meta?.linkedFrom?.id, Number(parent));
     assert.equal(meta?.linkedFrom?.role, "build");
+    assert.equal(meta?.linkedFrom?.agent, undefined);
     assert.ok(existsSync(meta!.worktree!.path));
     assert.equal(readFileSync(join(meta!.worktree!.path, "README.md"), "utf8"), "hello\n");
     assert.equal(existsSync(join(meta!.worktree!.path, "lead-draft.txt")), false);
@@ -553,6 +557,113 @@ test("M6: cancellation with in-flight work produces no post-stop wake", async (t
     await until(() => !slowApp.isBusy(slowWorker), "slow worker aborted");
     await new Promise((r) => setTimeout(r, 250));
     assert.equal((await modelTexts(slowApp, stopParent)).length, beforeCount);
+});
+
+async function sessionApi(app: App, t: import("node:test").TestContext) {
+    const listen = { host: "127.0.0.1", port: 0 };
+    const server = createServer(createHandler({ app, localOwner: false, listen, restart() {} }));
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => {
+        server.close();
+    });
+    const { port } = server.address() as { port: number };
+
+    return async (path: string, key: string) => {
+        const response = await fetch(`http://127.0.0.1:${port}/api/sessions${path}`, {
+            headers: { authorization: `Bearer ${key}`, "X-Pocket": "1", connection: "close" },
+        });
+
+        assert.equal(response.status, 200);
+
+        return response.json();
+    };
+}
+
+test("worker display is owner-only and survives restart, including links predating stored names", async (t) => {
+    const data = join(root, "worker-display");
+    const dir = join(home, ".agents", "agents");
+    const file = join(dir, "worker-stem.md");
+
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, `---\nname: Scout\nnoidFolder: ${work}\ntools: [read]\n---\nScout.\n`);
+    let app = await openApp(scriptedModel(), data);
+
+    t.after(() => app.close());
+    t.after(() => rmSync(file));
+    await app.setExtensionEnabled(owner(app), "agent-teams.ts", true);
+    await app.bots.syncAgentFiles();
+    const parent = await newSession(app);
+
+    await say(app, parent, "seed");
+
+    const start = async (call: number) => {
+        const result = await app.teamRouter.execute(
+            {
+                action: "start",
+                mode: "session",
+                agent: "worker-stem",
+                name: "  Check\n\u202e  one ",
+                role: "review",
+                memory: "none",
+                message: "Review",
+                replace: true,
+            },
+            makeToolApi(app, parent, call, `worker-${call}`),
+            context,
+        );
+        const id = result.details!.worker as ConversationId;
+
+        await until(() => !app.isBusy(id), "worker settled");
+
+        return id;
+    };
+
+    const worker = await start(4010);
+    const legacy = await start(4011);
+    const botId = app.workerBindings().namedChildren![String(worker)]!.bot;
+
+    await app.harness.commit(async (tx) => {
+        (await tx.doc(SessionsDoc)).items[String(legacy)]!.linkedFrom = { id: Number(parent) };
+    }, context);
+    await app.close();
+    app = await openApp(scriptedModel(), data);
+    const get = await sessionApi(app, t);
+    const guest = app.config.addUser("Guest", "guest", [parent, worker, legacy].map(String));
+    const rows = async (key: string) => (await get("", key)) as ReturnType<App["sessions"]>;
+
+    type Tree = Awaited<ReturnType<App["sessionLineage"]>>;
+    const tree = async (key: string) =>
+        ((await get(`/${parent}/lineage`, key)) as Tree).root.children;
+    const shared = (await rows(guest.token)).find((row) => row.id === Number(worker))!;
+
+    assert.deepEqual(shared.linkedFrom, { id: Number(parent), role: "review" });
+    assert.equal(shared.workerBot ?? shared.workerName ?? shared.memory, undefined);
+    const publicTree = await tree(guest.token);
+
+    assert.equal(publicTree.length, 2);
+    app.setAccess(owner(app), guest.user.id, { sessions: [String(worker)] });
+    const [hidden] = await rows(guest.token);
+
+    assert.equal(hidden?.linkedOrigin, true);
+    assert.equal(hidden?.linkedFrom, undefined);
+    assert.doesNotMatch(JSON.stringify(publicTree), /Scout|Check one|workerName|botId|memory/);
+    const list = await rows(app.config.ownerToken);
+    const nodes = await tree(app.config.ownerToken);
+
+    for (const id of [worker, legacy]) {
+        const row = list.find((r) => r.id === Number(id))!;
+        const node = nodes.find((n) => n.id === Number(id))!;
+
+        assert.deepEqual(row.workerBot, { id: botId, name: "Scout" });
+        assert.equal(row.memory, "none");
+        assert.equal(node.botId, botId);
+        assert.equal(node.botName, "Scout");
+        assert.equal(node.memory, "none");
+        assert.equal(row.workerName, id === worker ? "Check one" : undefined);
+        assert.equal(node.workerName, row.workerName);
+        assert.equal(row.linkedFrom?.agent, id === worker ? "Scout" : undefined);
+    }
 });
 
 test("M7: team grants both engines, an old subagent grant reads as team, and no team grants neither", async (t) => {

@@ -44,6 +44,8 @@ export type ProgramRequest = {
 export type OrdinaryDecision = {
     reason: string;
     state?: JsonObject;
+    /** A wake's state when the woken bot settles quietly: advance what was seen, not what was posted. */
+    quietState?: JsonObject;
     actions?: string[];
     operation?: string;
 } & ({ kind: "skip" } | { kind: "wake" | "report"; text: string });
@@ -52,11 +54,38 @@ export type Observation = ProgramDecision | Ambiguity;
 const failure = (reason: string): ProgramDecision => ({ kind: "error", reason });
 const bounded = (value: unknown, max: number) => Buffer.byteLength(JSON.stringify(value)) <= max;
 
+/** Program routine size limits, in UTF-8 bytes (JSON text for objects). The only copy: callers import these. */
+export const MAX_PROGRAM_STATE_BYTES = 524_288;
+export const MAX_PROGRAM_TEXT_BYTES = 524_288;
+export const MAX_PROGRAM_EVENT_BYTES = 262_144;
+export const MAX_PROGRAM_SOURCE_BYTES = 131_072;
+export const MAX_PROGRAM_DECISION_BYTES = 1_048_576;
+export const MAX_PROGRAM_GRANT_BYTES = 16_384;
+/** Pi Durable's codemode keeps min(tokens × 4, 1 MiB) characters before it truncates, so this is its ceiling. */
+export const PROGRAM_MAX_OUTPUT_TOKENS = 262_144;
+
+/** A program input or answer over its limit, named with its size so the owner can act on it. */
+export class ProgramLimitError extends HttpError {
+    constructor(field: string, bytes: number, limit: number) {
+        super(413, `Program ${field} is ${bytes} bytes (limit ${limit} bytes)`);
+    }
+}
+
+/** Throws a `ProgramLimitError` when `value` (a string, or JSON) is over `limit` bytes. */
+export function checkProgramSize(field: string, value: unknown, limit: number): void {
+    const bytes = Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value));
+
+    if (bytes > limit) {
+        throw new ProgramLimitError(field, bytes, limit);
+    }
+}
+
 const common = {
     actions: opt(arr(str())),
     operation: opt(str({ minLength: 1, maxLength: 128 })),
     reason: str({ minLength: 1, maxLength: 512 }),
     state: opt(obj({}, { open: true })),
+    quietState: opt(obj({}, { open: true })),
 };
 const schema = compile(
     union([
@@ -64,22 +93,30 @@ const schema = compile(
         obj({
             ...common,
             kind: union([lit("report"), lit("wake")]),
-            text: str({ minLength: 1, maxLength: 8192 }),
+            text: str({ minLength: 1 }),
         }),
     ]),
 );
 
 function decision(value: unknown): OrdinaryDecision {
-    if (!schema.check(value) || !value.reason.trim()) {
-        throw new Error();
+    const fields = (value ?? {}) as { text?: unknown; state?: unknown; quietState?: unknown };
+
+    if (typeof fields.text === "string") {
+        checkProgramSize("text", fields.text, MAX_PROGRAM_TEXT_BYTES);
     }
 
-    if (value.state && !bounded(value.state, 8192)) {
-        throw new Error();
+    for (const field of ["state", "quietState"] as const) {
+        if (fields[field] !== undefined) {
+            checkProgramSize(field, fields[field], MAX_PROGRAM_STATE_BYTES);
+        }
+    }
+
+    if (!schema.check(value) || !value.reason.trim()) {
+        throw new Error("Invalid program decision: expected {kind, reason, text?, state?}");
     }
 
     if (value.kind !== "skip" && !value.text.trim()) {
-        throw new Error();
+        throw new Error("Invalid program decision: report or wake needs text");
     }
 
     return value;
@@ -88,14 +125,18 @@ function decision(value: unknown): OrdinaryDecision {
 // Pi emits the execution header then one text block. Truncated output has a warning prefix,
 // never valid JSON. Do not recover a decision from a partial result or a caught tool refusal.
 function decode(result: NestedCallState["result"]): Observation {
-    const details = result?.details as
-        { calls?: { status: string }[]; fullOutputPath?: string } | undefined;
+    const details = result?.details as { calls?: { status: string }[] } | undefined;
+
+    if (cutAnswer(result)) {
+        return failure(
+            `Program decision is over the ${MAX_PROGRAM_DECISION_BYTES}-byte output limit`,
+        );
+    }
 
     if (
         result?.isError !== false ||
         result.diagnostics.length ||
         !details?.calls ||
-        details.fullOutputPath ||
         details.calls.some((call) => call.status !== "ok")
     ) {
         return failure("Program or tool call failed");
@@ -116,17 +157,31 @@ function decode(result: NestedCallState["result"]): Observation {
     return parseDecision(output.text);
 }
 
+/** Codemode kept only the head and tail of an answer over its limit, after a warning (pi-durable `codemode/output.js`). */
+function cutAnswer(result: NestedCallState["result"]): boolean {
+    const blocks = result?.structuredOutput;
+    const last = Array.isArray(blocks) ? (blocks.at(-1) as JsonObject | undefined) : undefined;
+    const saved = (result?.details as { fullOutputPath?: string } | undefined)?.fullOutputPath;
+
+    return (
+        saved !== undefined ||
+        (result?.isError === false &&
+            String(last?.text ?? "").startsWith("Warning: truncated output"))
+    );
+}
+
 export function parseDecision(raw: string): Observation {
     try {
+        checkProgramSize("decision", raw, MAX_PROGRAM_DECISION_BYTES);
         const value: unknown = JSON.parse(raw);
 
-        if (!bounded(value, 16384)) {
-            throw new Error();
-        }
-
         return parseAmbiguity(value, decision) ?? decision(value);
-    } catch {
-        return failure("Invalid or oversized program decision");
+    } catch (error) {
+        return failure(
+            error instanceof SyntaxError || !(error as Error).message
+                ? "Invalid program decision"
+                : (error as Error).message,
+        );
     }
 }
 
@@ -148,9 +203,7 @@ export function programEvent(
 
     const event = { kind: "webhook", name, at, payload };
 
-    if (!bounded(event, 16384)) {
-        throw new HttpError(413, "Webhook payload too large.");
-    }
+    checkProgramSize("event", event, MAX_PROGRAM_EVENT_BYTES);
 
     return event;
 }
@@ -163,7 +216,7 @@ export function programBody({
     const data = JSON.stringify(JSON.stringify({ event, state }));
 
     return (
-        '// @options: {"max_output_tokens":4096}\nconst {event,state}=JSON.parse(' +
+        `// @options: {"max_output_tokens":${PROGRAM_MAX_OUTPUT_TOKENS}}\nconst {event,state}=JSON.parse(` +
         data +
         ");\n" +
         source
@@ -308,14 +361,13 @@ function checkRequest(input: ProgramRequest) {
         throw new Error("Invalid program identity");
     }
 
-    if (
-        !input.source.trim() ||
-        Buffer.byteLength(input.source) > 32768 ||
-        !bounded(input.event, 16384) ||
-        !bounded(input.state, 8192)
-    ) {
-        throw new Error("Invalid or oversized program input");
+    if (!input.source.trim()) {
+        throw new Error("Program source is empty");
     }
+
+    checkProgramSize("source", input.source, MAX_PROGRAM_SOURCE_BYTES);
+    checkProgramSize("event", input.event, MAX_PROGRAM_EVENT_BYTES);
+    checkProgramSize("state", input.state, MAX_PROGRAM_STATE_BYTES);
 }
 
 /** Resolves to the original task on retry. The caller waits for its typed result separately. */
@@ -366,7 +418,7 @@ export async function startProgram(
             grant.revision !== input.revision ||
             grant.sourceHash !== hashProgram(input.source) ||
             grant.reads.length > 16 ||
-            !bounded(grant, 16384)
+            !bounded(grant, MAX_PROGRAM_GRANT_BYTES)
         ) {
             throw new Error("Unapproved program revision");
         }

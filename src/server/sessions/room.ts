@@ -739,15 +739,16 @@ export class Room {
     #activity(user: Client["user"]) {
         return {
             delegations: this.#app.bots.delegations.view(user, this.id),
-            subagents: Object.entries(this.subagents).map(([name, record]) =>
-                subagentView(
+            subagents: Object.entries(this.subagents).map(([name, record]) => ({
+                ...subagentView(
                     name,
                     record,
                     this.#app.isBusy(record.conversationId),
                     this.#reporting.has(name),
                     this.#app.subagentModel(record.conversationId),
                 ),
-            ),
+                ...this.#app.subagentIdentity(user, name, record),
+            })),
             subagentsHeld: this.#reporting.size > 0 ? (this.#held ?? null) : null,
             preloadedSkills: this.#preloadView(user),
         };

@@ -1178,7 +1178,9 @@ function runChatsOf(
             ([, meta]) =>
                 meta.routineRun?.home === Number(home) &&
                 meta.routineRun.schedule === schedule.id &&
-                meta.routineRun.admitted === true,
+                meta.routineRun.admitted === true &&
+                // A run settled quietly left an empty chat, archived (`Schedules.quietEnded`): nothing to open.
+                !(meta.routineQuiet !== undefined && chatIsArchived(meta)),
         )
         .sort(([aId, a], [bId, b]) => b.createdAt - a.createdAt || Number(bId) - Number(aId))
         .slice(0, LATEST_RUN_CHATS)

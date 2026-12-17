@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { nowDoing } from "../../bots/agent-now.js";
 import { agyViewer, openAgyRun } from "../../extensions/agy-links.js";
+import { Face, faceOf } from "../../faces/face.js";
 import { useOnScreen } from "../../shell/peeks.js";
 import {
     awayMarks,
@@ -12,7 +13,6 @@ import {
     elapsed,
     Held,
     hide,
-    MARKS,
     openSubagent,
     ordered,
     putAway,
@@ -94,7 +94,9 @@ function edgeTag(node) {
     const kind = delegatedKindOf(node);
 
     if (kind) {
-        return kind.role ? `${kind.label} · ${kind.role}` : kind.label;
+        const detail = kind.target ?? (kind.key === "session" ? kind.role : undefined);
+
+        return detail ? `${kind.label} · ${detail}` : kind.label;
     }
 
     return (
@@ -835,7 +837,15 @@ function lineageSessionLike(node) {
 function lineageRawTitle(node, opens) {
     const fallback = opens ? `Session #${node.id}` : node.unavailable ? "Unavailable chat" : "Task";
 
-    return node.agent?.name ?? node.live?.title ?? node.title ?? fallback;
+    return (
+        node.workerName ??
+        node.live?.workerName ??
+        node.live?.linkedFrom?.name ??
+        node.agent?.name ??
+        node.live?.title ??
+        node.title ??
+        fallback
+    );
 }
 
 function lineageStateBadge(state, steers) {
@@ -846,7 +856,18 @@ function lineageStateBadge(state, steers) {
     return state === "failed" ? "Failed" : null;
 }
 
-function buildLineageRowModel(node, { currentId, steers, serverHome, currentSpend }) {
+function lineageBot(node, bots) {
+    const id =
+        node.botId ??
+        node.agent?.botId ??
+        node.live?.workerBot?.id ??
+        node.live?.bot?.id ??
+        node.live?.profileId;
+
+    return bots.get(id) ?? node.live?.workerBot;
+}
+
+function buildLineageRowModel(node, { currentId, steers, serverHome, currentSpend, bots }) {
     const { agent, state } = node;
     const opens = opensChat(node) && node.unavailable !== true;
     const host = node.edge === "host";
@@ -861,6 +882,7 @@ function buildLineageRowModel(node, { currentId, steers, serverHome, currentSpen
 
     return {
         agent,
+        bot: lineageBot(node, bots),
         opens,
         host,
         hostRun,
@@ -886,12 +908,12 @@ function buildLineageRowModel(node, { currentId, steers, serverHome, currentSpen
 function LineageNodeMark({ model }) {
     const idleManualClass =
         model.state === "idle" && model.pres.titleClass ? ` ${model.pres.titleClass}` : "";
-    const glyph = model.agent && !model.agent.busy && model.status !== "waiting";
+    const { bot } = model;
 
     return html`<span class=${`sk-mark is-${model.state}${idleManualClass}`} aria-hidden="true">
         ${
-            glyph
-                ? html`<span class="lineage-agent-mark">${MARKS[model.status]}</span>`
+            bot
+                ? html`<${Face} ...${faceOf(bot)} size=${16} label=${bot.name} />`
                 : html`<${Icon} name=${model.leftIcon} size=${13} stroke=${1.8} />`
         }
     </span>`;
@@ -1099,6 +1121,7 @@ function Popover({
 }) {
     const scrollRef = useRef(null);
     const rowCtx = {
+        bots: new Map(store.state.sessions.filter((s) => s.bot).map(({ bot }) => [bot.id, bot])),
         currentId,
         steers: canSteer(),
         serverHome: store.state.server?.home,

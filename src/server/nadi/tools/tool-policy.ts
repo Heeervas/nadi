@@ -11,6 +11,8 @@ import {
     checkRead,
     automatedWake,
     programTools,
+    ROUTINE_QUIET_TOOL,
+    quietChat,
 } from "../../triggers/program-access.ts";
 import { inheritTrialBudget } from "../../extensions/nadi-evals/trial-worker.ts";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
@@ -525,6 +527,18 @@ function selectTools(state: AgentState, names: string[], enabled: boolean) {
         state.tools = [...except(selection), ...(enabled ? names : [])];
     } else {
         state.tools = { remove: [...except(selection?.remove ?? []), ...(enabled ? [] : names)] };
+    }
+}
+
+/** Make one tool of `extension` callable in a chat, whatever its bot selected (a routine's `routine_quiet`). */
+export function exposeTool(state: AgentState, extension: string, tool: string) {
+    addBotExtension(state, extension);
+    selectTools(state, [tool], true);
+
+    if (!Array.isArray(state.modelTools)) {
+        updateModelRemovals(state, [tool], []);
+    } else if (!state.modelTools.includes(tool)) {
+        state.modelTools.push(tool);
     }
 }
 
@@ -6779,11 +6793,15 @@ export class ToolPolicies {
                         this.#turnGrantAllows(workGrant, name))),
         };
 
+        const routine = quietChat(this.#app, id);
+
         return (name) =>
-            name === CHAT_SEARCH_TOOL ||
-            (!(inGroup && name.startsWith("eval_")) &&
-                name !== "eval_mcp" &&
-                decideCapability(context, name).availability !== "denied");
+            name === ROUTINE_QUIET_TOOL
+                ? routine
+                : name === CHAT_SEARCH_TOOL ||
+                  (!(inGroup && name.startsWith("eval_")) &&
+                      name !== "eval_mcp" &&
+                      decideCapability(context, name).availability !== "denied");
     }
 
     /** Keep the original excerpt reader only for calls the old bot policy would have allowed. */

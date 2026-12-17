@@ -57,6 +57,7 @@ import {
     groupDirectForks,
     isActiveSession,
     isDelegation,
+    displayBotOf,
     ownerBotOf,
     parentIdOf,
     sessionTitleStatusClass,
@@ -1132,7 +1133,7 @@ const GROUP_ROOM_LENSES = new Set(["groups", "attention", "working"]);
 function delegationRoute(session, sessionsById, botsById) {
     const source = sessionsById.get(session.delegatedFrom?.id ?? session.linkedFrom?.id);
     const from = source && (ownerBotOf(source, botsById)?.bot.name ?? displaySessionTitle(source));
-    const to = ownerBotOf(session, botsById)?.bot.name;
+    const to = displayBotOf(session, botsById)?.bot.name;
 
     return from || to ? `${from ?? "…"} → ${to ?? "…"}` : undefined;
 }
@@ -1190,7 +1191,7 @@ function AttentionShelf({ items, open, onToggle, botsById, conversationId, steer
                 ${items.map((session) => {
                     const mark = sessionMark(session, sessions);
                     const visual = sessionVisualState(mark, { steers });
-                    const ownerBot = ownerBotOf(session, botsById);
+                    const ownerBot = displayBotOf(session, botsById);
                     const title = displaySessionTitle(session);
                     const current = session.id === conversationId;
 
@@ -2598,7 +2599,7 @@ function AllSessions({ compact = false }) {
                                 const forkCount = branch.forks.length;
                                 const forksOpen =
                                     forkCount > 0 && (forkChoices.get(session.id) ?? branch.opens);
-                                const ownerBot = ownerBotOf(session, botsById);
+                                const ownerBot = displayBotOf(session, botsById);
 
                                 return html`<${SessionRow}
                                         key=${session.id}

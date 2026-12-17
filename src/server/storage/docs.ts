@@ -98,7 +98,7 @@ export type SessionMeta = {
         };
     };
     /** The session that started this one (`linked-sessions.ts`): a link only, which gives no access and owns nothing. */
-    linkedFrom?: { id: number; role?: WorkRole };
+    linkedFrom?: { id: number; role?: WorkRole; agent?: string; name?: string };
     /** The most Pi may spend here, in dollars, subagents included. */
     budget?: number;
     /** Optional token spend cap for this session, subagents included (`spend.ts`). */
@@ -114,6 +114,8 @@ export type SessionMeta = {
     movedFrom?: { session: number; bot?: string };
     /** A chat started for one run of a routine (`routine-run.ts`): hidden from Sessions, listed under the routine. */
     routineRun?: { home: number; schedule: string; key: string; admitted?: true };
+    /** The last routine run here its bot settled quietly (`routine_quiet`); its end decides (`Schedules.quietlySettled`). */
+    routineQuiet?: { requestId: string };
     /** Read ceiling of the first automated input only. Never look up a later revision for this turn. */
     programInput?: SubmissionId;
     programWake?: { id: string; grantHash: string; anchor: number; external?: true };
@@ -549,6 +551,8 @@ export type HelperOrigin = {
 };
 
 export type SubagentRecord = {
+    /** Resolved profile at spawn, distinct from the handle that keys this record. */
+    agent?: string;
     conversationId: ConversationId;
     /** Answers already reported to the parent: several messages can end in one answer, reported once. */
     reported: EntryId[];
@@ -1065,6 +1069,8 @@ export type ScheduleRun = {
     scriptOutcome?: "delivered" | "silent" | "failed";
     /** Failure reason for a failed script-only routine run. */
     error?: string;
+    /** The woken bot settled this run quietly (`routine_quiet`): a successful run with nothing to tell. */
+    quiet?: { reason: string };
 };
 
 /** Messages that go to Pi later, or on repeat. A fork starts without them: they belong to who set them up. */

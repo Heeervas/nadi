@@ -954,7 +954,7 @@ export interface NadiHost {
     /** Messages to Pi for later: the schedule tool sets up Pi's own. */
     readonly schedules: Pick<
         Schedules,
-        "add" | "cancel" | "list" | "outcomes" | "quotaHold" | "task"
+        "add" | "cancel" | "list" | "outcomes" | "quotaHold" | "task" | "settleQuietly"
     >;
     /** Owner-turn automation facade for `gate`, `routine`, and `webhook` tools. */
     readonly automation: AutomationFacade;

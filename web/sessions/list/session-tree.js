@@ -147,7 +147,7 @@ export function unfolded(rows, folded) {
     return out;
 }
 
-const MEMORY_LABELS = { read: "Read", none: "None", write: "Write" };
+const MEMORY_LABELS = { read: "Read", none: "Off", write: "Write" };
 
 const positiveNumber = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
 const nonEmptyString = (value) => typeof value === "string" && value.trim() !== "";
@@ -200,6 +200,18 @@ function normalizeEnv(raw) {
     return lower === "computer" ? "Computer" : null;
 }
 
+function workerKind(node, key, label, profile = {}) {
+    const role = node.role ?? profile.role;
+    const target = node.botName ?? profile.botName ?? profile.agent;
+
+    return {
+        key,
+        label,
+        ...(typeof role === "string" ? { role } : {}),
+        ...(target ? { target } : {}),
+    };
+}
+
 /** Unified delegated-work kind (`Quick` / `Session` / `Bot`), or null for plain/root/fork/host edges. */
 export function delegatedKindOf(node) {
     if (!node) {
@@ -207,15 +219,14 @@ export function delegatedKindOf(node) {
     }
 
     if (node.edge === "subagent") {
-        return { key: "quick", label: "Quick" };
+        return workerKind(node, "quick", "Quick", node.agent ?? node.subagent);
     }
 
     if (node.edge === "linked") {
-        const role = node.live?.linkedFrom?.role;
-
-        return typeof role === "string"
-            ? { key: "session", label: "Session", role }
-            : { key: "session", label: "Session" };
+        return workerKind(node, "session", "Session", {
+            ...node.live?.linkedFrom,
+            botName: node.live?.workerBot?.name,
+        });
     }
 
     if (node.edge === "delegation") {
@@ -400,7 +411,7 @@ export function delegatedDetailsOf(node, { home, isCurrent = false, currentSpend
     const kind = delegatedKindOf(node);
     const ctx = delegatedContextOf(node, home);
     const cost = delegatedCostOf(node, { isCurrent, currentSpend });
-    const profile = node?.botName ?? node?.live?.worksFor?.name;
+    const profile = kind?.target ?? node?.botName;
 
     pushDetail(rows, "role", "Role", kind?.role, true);
 

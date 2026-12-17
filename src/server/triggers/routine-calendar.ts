@@ -104,25 +104,26 @@ async function retained(
     const runs = (await app.schedules.outcomes(row.sessionId as ConversationId))[row.scheduleId];
 
     return history.map((run) => {
-        const status = runs?.find((item) => item.requestId === run.requestId)?.status;
+        const outcome = runs?.find((item) => item.requestId === run.requestId);
 
         return {
-            ...past(run, row, status),
+            ...past(run, row, outcome?.status, outcome?.quiet !== undefined),
             id: `${row.sessionId}:${row.scheduleId}:${run.requestId}`,
         };
     });
 }
 
-function past(run: ScheduleRun, row: CronRoutineRow, status?: string) {
+/** `quiet`: its outcome settled quietly and cleanly (`Schedules` outcomes), so no chat to open, like a silent one. */
+function past(run: ScheduleRun, row: CronRoutineRow, status?: string, quiet?: boolean) {
     const delivery = run.program?.delivery ?? run.scriptOutcome;
-    const noChat = delivery === "silent" || delivery === "failed";
+    const noChat = delivery === "silent" || delivery === "failed" || quiet;
 
     return {
         at: run.at,
         isPast: true,
         ranEarly: run.replaced !== undefined,
         outcome: delivery === "admitted" ? (status ?? delivery) : (delivery ?? status ?? "sent"),
-        runSessionId: run.chat ?? (noChat ? undefined : row.sessionId),
+        runSessionId: quiet ? undefined : (run.chat ?? (noChat ? undefined : row.sessionId)),
     };
 }
 

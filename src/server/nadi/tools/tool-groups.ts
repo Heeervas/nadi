@@ -91,6 +91,7 @@ const BUILT_IN_GROUPS: Readonly<Record<string, ToolGroup>> = {
 export const EXPLICIT_ONLY_TOOLS = {
     image: "Paid provider requests; grant explicitly to chosen bots.",
     chat_search: "Built into real conversations; reads only the caller's own history.",
+    routine_quiet: "Built into routine runs: the woken bot settles its own run quietly.",
     bot_brief: "Main bot management tool; not offered in bot permission rows.",
     bot_create: "Lets the main bot create bots; not offered in bot permission rows.",
     bot_update: "Lets the main bot update bots; not offered in bot permission rows.",

@@ -103,15 +103,13 @@ const KEEP_CALLS = 1000;
 const MAX_TITLE = 120;
 const INVISIBLE = new RegExp(`[${INVISIBLE_CLASS}]`, "gu");
 
+// One line, without invisible or direction characters, before it is stored and shown.
+function displayLine(value: string) {
+    return value.replace(/\s+/g, " ").replace(INVISIBLE, "").trim().slice(0, MAX_TITLE);
+}
+
 function startTitle({ title, message }: LinkedStartRequest): string {
-    // One line, without invisible or direction characters, before it is stored and shown.
-    return (
-        (title ?? message.split("\n")[0]!)
-            .replace(/\s+/g, " ")
-            .replace(INVISIBLE, "")
-            .trim()
-            .slice(0, MAX_TITLE) || "Linked session"
-    );
+    return displayLine(title ?? message.split("\n")[0]!) || "Linked session";
 }
 
 function tooLong(message: string, maxChars: number): void {
@@ -167,6 +165,8 @@ export type TeamLinkedCreateOptions = {
     token: string;
     now: number;
     role?: WorkRole;
+    agent?: string;
+    name?: string;
     worktree?: Worktree;
     placement?: TaskPlacement;
     named?: NamedToolSelection & { instructions?: string };
@@ -1199,6 +1199,9 @@ export class LinkedSessions implements LinkedSessionsApi {
                 ? { placement: opts.placement }
                 : inheritedPlacement(items, this.#app, source, settings.cwd);
 
+        // Display only: peers still route by address, never by this label.
+        const name = displayLine(opts.name ?? "").replace(/ +/g, " ");
+
         items[String(child.id)] = {
             cwd: settings.cwd,
             title,
@@ -1208,6 +1211,8 @@ export class LinkedSessions implements LinkedSessionsApi {
             linkedFrom: {
                 id: Number(source),
                 ...(opts.role === undefined ? {} : { role: opts.role }),
+                ...(opts.agent === undefined ? {} : { agent: opts.agent }),
+                ...(name ? { name } : {}),
             },
             ...(opts.worktree === undefined ? {} : { worktree: opts.worktree }),
             ...placement,

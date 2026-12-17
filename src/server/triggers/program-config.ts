@@ -32,12 +32,13 @@ import {
 } from "../storage/docs.ts";
 import type { ToolTurnRef } from "./automation-tools.ts";
 import { hashProgram, validPath } from "./program-access.ts";
+import { checkProgramSize, MAX_PROGRAM_SOURCE_BYTES } from "./routine-program.ts";
 
-const limit = 32768;
+const limit = MAX_PROGRAM_SOURCE_BYTES;
 const writeArgs = compile(obj({ path: str(), content: str() }));
 const config = compile(
     obj({
-        source: str({ minLength: 1, maxLength: limit }),
+        source: str({ minLength: 1 }),
         classify: opt(lit(true)),
         actions: opt(
             arr(
@@ -214,12 +215,12 @@ async function actionScope(
 }
 
 async function scope(app: NadiApp, anchor: ConversationId, raw: unknown, ctx: Context) {
-    if (
-        !config.check(raw) ||
-        !raw.source.trim() ||
-        Buffer.byteLength(raw.source) > limit ||
-        raw.reads.length > 16
-    ) {
+    const { source } = Object(raw) as { source?: unknown };
+
+    // Too long says by how much, not that the program is invalid.
+    checkProgramSize("source", typeof source === "string" ? source : "", limit);
+
+    if (!config.check(raw) || !raw.source.trim() || raw.reads.length > 16) {
         throw invalid();
     }
 

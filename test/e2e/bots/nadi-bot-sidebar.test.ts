@@ -519,6 +519,24 @@ test(
         await wait(
             `[...document.querySelectorAll('.sidebar [aria-label="Work recent and running sessions"] .sidebar-chat-row')].some((row) => row.getAttribute("draggable") === "true" && row.querySelector('button[aria-label="Open to the side"]'))`,
         );
+        await page.evaluate(`
+            const {store} = await import("/sessions/stream/store.js");
+            const anchor = store.state.sessions.find(s => s.bot?.name === "Work");
+            const worker = {busy:true, updatedAt:Date.now(), worksFor:anchor.bot};
+            const sessions = store.state.sessions.map(row => row.id === ${chats.delegated}
+                ? {...row, delegatedFrom: {id:${fixture.mainBotSession}}} : row);
+            store.set(s => ({sessions: [...sessions,
+                {...worker, id:998001, title:"Nested worker", linkedFrom:{id:${chats.latest}}},
+                {...worker, id:998002, title:"Private branch", linkedFrom:{id:${chats.delegated}}},
+            ], sessionsRevision:s.sessionsRevision+1}));
+        `);
+        const list = `document.querySelector('.sidebar [aria-label="Work recent and running sessions"]')`;
+
+        await wait(`${list}.textContent.includes("Nested worker")`);
+        assert.equal(
+            await page.evaluate(`return ${list}.textContent.includes("Private branch")`),
+            "false",
+        );
     },
 );
 

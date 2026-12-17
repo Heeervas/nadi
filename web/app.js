@@ -42,6 +42,7 @@ import {
     switchActivePaneTab,
     usePaneLayout,
 } from "./sessions/panes/panes.js";
+import { displayBotOf, profileAnchorOf } from "./sessions/list/session-kind.js";
 import { Face, faceOf } from "./faces/face.js";
 import {
     botDoing,
@@ -156,16 +157,6 @@ function ChangesButton() {
     </button>`;
 }
 
-function topbarBot(session, sessions) {
-    if (session?.bot !== undefined) {
-        return session;
-    }
-
-    return session?.profileId === undefined
-        ? undefined
-        : sessions.find(({ bot }) => bot?.id === session.profileId);
-}
-
 function SamskaraOffBadge({ off }) {
     return off
         ? html`<span class="title-worktree" title="Automatic Samskara context is off for this chat">
@@ -221,6 +212,7 @@ function TopbarWhere({ conversation, folder, branch, view, botLine }) {
 
 function TopbarIdentity({
     botSession,
+    worker,
     openSession,
     view,
     server,
@@ -235,6 +227,12 @@ function TopbarIdentity({
     const cwd = view.agent?.cwd ?? conversation?.cwd;
 
     return html`${
+        worker &&
+        html`<span class="topbar-face">
+            <${Face} ...${faceOf(worker)} size=${44} label=${worker.name} />
+        </span>`
+    }${
+        !worker &&
         botSession &&
         html`<button
             class="topbar-face"
@@ -282,6 +280,13 @@ function TopbarIdentity({
     </div>`;
 }
 
+function topbarIdentity(session, sessions) {
+    const botSession = profileAnchorOf(session, sessions);
+    const worker = session?.workerBot && displayBotOf(session, sessions).bot;
+
+    return { botSession, worker, botName: (worker ?? botSession?.bot)?.name?.trim() };
+}
+
 function Topbar() {
     const carousel = useMobileCarousel();
     const { view, server, conversationId, sessions, missing } = store.state;
@@ -302,8 +307,7 @@ function Topbar() {
         (session) =>
             session.waiting && !session.archived && session.id !== store.state.conversationId,
     ).length;
-    const botSession = topbarBot(openSession, sessions);
-    const botName = botSession?.bot?.name?.trim();
+    const { botSession, worker, botName } = topbarIdentity(openSession, sessions);
     const title = botName || rawTitle || fallbackTitle;
     const sessionSub =
         botName &&
@@ -334,6 +338,7 @@ function Topbar() {
                 ? html`<${MobileTopbarCarousel} onMenu=${() => openSheet({ type: "menu" })} />`
                 : html`<${TopbarIdentity}
                       botSession=${botSession}
+                      worker=${worker}
                       openSession=${openSession}
                       view=${view}
                       server=${server}

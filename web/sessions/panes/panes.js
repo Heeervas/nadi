@@ -9,6 +9,7 @@ import { PeeksButton } from "../../shell/peeks.js";
 import { APPLE, html, Icon, useMatches } from "../../shell/ui.js";
 import { openSubagents } from "../../subagents/subagents.js";
 import { Composer } from "../composer/composer.js";
+import { displayBotOf, profileAnchorOf } from "../list/session-kind.js";
 import { LinkedSessions } from "../list/linked-sessions.js";
 import { toSessions } from "../list/session-state.js";
 import { lazyView } from "../../shell/lazy.js";
@@ -537,16 +538,6 @@ export function usePaneLayout(state) {
     return { active, eligible, rootNode, leaves };
 }
 
-function paneBotSession(session, sessions) {
-    if (session?.bot !== undefined) {
-        return session;
-    }
-
-    return session?.profileId === undefined
-        ? undefined
-        : sessions.find(({ bot }) => bot?.id === session.profileId);
-}
-
 function PaneActiveActions({ botSession }) {
     const { view, sessions, conversationId } = store.state;
     const openSession = sessions.find((session) => session.id === conversationId);
@@ -624,7 +615,7 @@ function PaneMenuButton({ id, active }) {
 
 function PaneTabItem({ leafId, tabId, selected, paneActive, multiTab, sessions }) {
     const chat = summary(tabId, sessions);
-    const botSession = paneBotSession(chat, sessions);
+    const botSession = displayBotOf(chat, sessions);
     const title = tabTitle(tabId, chat);
     const isCurrent = paneActive && selected;
     const status = isCurrent ? null : tabStatus(chat, store.state, tabId);
@@ -707,7 +698,7 @@ function PaneStrip({ leaf, active, sessions }) {
 
 function PaneHeader({ leaf, active, sessions, onTabDragOver, onTabDrop }) {
     const activeChat = summary(leaf.active, sessions);
-    const botSession = paneBotSession(activeChat, sessions);
+    const botSession = profileAnchorOf(activeChat, sessions);
     const title = tabTitle(leaf.active, activeChat);
     const multiTab = leaf.tabs.length > 1;
     const isSession = isSessionTarget(leaf.active);
@@ -1196,7 +1187,7 @@ function PaneTabs({ leaves, active, sessions }) {
             html`<div class="pane-head-actions">
                 ${
                     isSessionTarget(active) &&
-                    html`<${PaneActiveActions} botSession=${paneBotSession(current?.chat, sessions)} />
+                    html`<${PaneActiveActions} botSession=${profileAnchorOf(current?.chat, sessions)} />
                         <${PaneMenuButton} id=${active} active=${true} />`
                 }
                 <${ClosePane} leafId=${current.leafId} id=${active} title=${current.label} />

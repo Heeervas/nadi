@@ -125,9 +125,10 @@ function ProgramRun({ run, row }) {
     const { decision, reason, delivery } = run.program;
     const target = run.chat ?? (delivery === "delivered" ? row.sessionId : undefined);
     const label = { skip: "Skipped", report: "Report", wake: "Wake", error: "Error" }[decision];
+    const answered = run.quiet && run.status === "done" ? "Quiet" : "Answered";
     const status =
         delivery === "admitted"
-            ? { done: "Answered", running: "Running", failed: "Turn failed", stopped: "Stopped" }[
+            ? { done: answered, running: "Running", failed: "Turn failed", stopped: "Stopped" }[
                   run.status
               ]
             : { delivered: "Delivered", failed: "Not delivered", silent: "Silent" }[delivery];
@@ -140,6 +141,7 @@ function ProgramRun({ run, row }) {
         <span class="routine-run-copy">
             <strong class="routine-run-title">${label} · ${status}</strong>
             <span class="small">${reason}</span>
+            ${run.quiet && html`<span class="small">${run.quiet.reason}</span>`}
             ${run.classifier && html`<${ClassifierUsage} receipt=${run.classifier} />`}
             ${run.actions?.map((a) => html`<span class="small">${a.id} · ${actionStatus[a.status]}</span>`)}
             ${run.recovery && html`<${Recovery} row=${row} run=${run} />`}
@@ -160,6 +162,23 @@ function runMeta(run) {
         .join(" · ");
 }
 
+/** A quiet run (the bot had nothing to tell) has no chat to open, not even the routine's own. */
+const quietRun = (run) => run.quiet !== undefined && run.status === "done";
+
+function runTarget(run, row) {
+    return run.scriptOutcome !== undefined || quietRun(run)
+        ? run.chat
+        : (run.chat ?? row.sessionId);
+}
+
+function runTitle({ run, chat }, row) {
+    if (run.status === "running") {
+        return "Running now…";
+    }
+
+    return quietRun(run) ? `Quiet · ${run.quiet.reason}` : (chat?.title ?? row.title ?? "Run");
+}
+
 function RunRow({ item, row }) {
     if (item.run?.program) {
         return html`<${ProgramRun} row=${row} run=${item.run} />`;
@@ -177,19 +196,16 @@ function RunRow({ item, row }) {
 
     const { run } = item;
     const script = run.scriptOutcome !== undefined;
-    const chat = script ? run.chat : (run.chat ?? row.sessionId);
     const outcome = { delivered: "Delivered", silent: "Nothing to do", failed: "Script failed" }[
         run.scriptOutcome
     ];
-    const title =
-        run.status === "running" ? "Running now…" : (item.chat?.title ?? row.title ?? "Run");
 
-    return html`<${RunLink} target=${chat}>
+    return html`<${RunLink} target=${runTarget(run, row)}>
         <span class=${`sk-mark ${run.status === "running" ? "is-working" : "is-idle"}`}>
             <${Icon} name=${script ? "bolt" : "repeat"} size=${14} />
         </span>
         <span class="routine-run-copy">
-            <span class="routine-run-title">${outcome ?? title}</span>
+            <span class="routine-run-title">${outcome ?? runTitle(item, row)}</span>
             <span class="routine-run-meta muted mono">${runMeta(run)}</span>
         </span>
     <//>`;

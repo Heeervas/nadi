@@ -47,6 +47,9 @@ export type LineageNode = {
     naming?: NamingState;
     botId?: string;
     botName?: string;
+    workerName?: string;
+    memory?: SubagentRow["memory"];
+    role?: SubagentRow["role"];
     edge: LineageEdge;
     state: LineageNodeState;
     waitingLabel?: string;
@@ -156,7 +159,7 @@ const emptyCounts = (): LineageCounts => ({
     failed: 0,
 });
 
-function isUnscopedOwner(app: NadiApp, user: User): boolean {
+export function isUnscopedOwner(app: NadiApp, user: User): boolean {
     const current = app.config.userById(user.id);
 
     return (
@@ -225,8 +228,14 @@ function botIdentityOf(
     botById: ReadonlyMap<string, Bot>,
     fallbackBot?: Bot,
 ): { botId?: string; botName?: string } {
-    if (session.bot !== undefined) {
-        return { botId: session.bot.id, botName: session.bot.name };
+    const identity = session.workerBot ?? session.bot;
+
+    if (identity !== undefined) {
+        return { botId: identity.id, botName: identity.name };
+    }
+
+    if (session.linkedFrom?.agent) {
+        return { botName: session.linkedFrom.agent };
     }
 
     const profileId = session.profileId ?? session.forkedFrom?.ownerBot?.botId;
@@ -1090,6 +1099,9 @@ class TreeBuilder {
             ...(session.title === undefined ? {} : { title: session.title }),
             ...(session.naming === undefined ? {} : { naming: session.naming }),
             ...botIdentityOf(session, this.#scope.botById, fallbackBot),
+            workerName: session.workerName,
+            memory: session.memory,
+            role: session.linkedFrom?.role,
             state: liveStateOf(session),
             ...(session.approval?.tool === undefined
                 ? {}
@@ -1122,6 +1134,11 @@ class TreeBuilder {
                     id: Number(conversationId),
                     nodeKey,
                     title: ref.row.name,
+                    workerName: subagent.workerName,
+                    botId: subagent.botId,
+                    botName: subagent.botName,
+                    memory: subagent.memory,
+                    role: subagent.role,
                     edge,
                     state: subagentState(ref.row),
                     ...(ref.row.busy ? { stopPath: `c/${Number(conversationId)}/abort` } : {}),

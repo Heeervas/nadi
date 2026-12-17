@@ -85,6 +85,7 @@ const PEER_ONLY =
 
 type AgentResolution = {
     self: boolean;
+    selfName?: string;
     profile?: ReturnType<NadiApp["bots"]["agentFiles"]>[number];
     selfInstructions?: string;
 };
@@ -316,6 +317,7 @@ export class TeamRouter implements TeamToolApi {
 
             return {
                 self: true,
+                selfName: originBot!.name,
                 selfInstructions: bound
                     ? this.#app.bots.boundAgentFile(originBot!)?.instructions
                     : undefined,
@@ -611,6 +613,8 @@ export class TeamRouter implements TeamToolApi {
                     speed: prep.speed,
                 },
                 title: prep.title,
+                agent: resolvedAgent.profile?.name ?? resolvedAgent.selfName,
+                name: args.name,
                 token,
                 now: app.now(),
                 role: opts.role,

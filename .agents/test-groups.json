@@ -1480,6 +1480,17 @@
                 "test/server/triggers/triggers.test.ts"
             ]
         },
+        "routine-quiet": {
+            "paths": [
+                "src/server/app.ts",
+                "src/server/access/gates.ts",
+                "src/server/triggers/{alerts,program-access,routine-calendar,routines,schedules}.ts",
+                "src/server/extensions/schedules.ts",
+                "src/server/nadi/tools/tool-policy.ts",
+                "web/triggers/routine-page/activity.js"
+            ],
+            "tests": ["test/server/triggers/routine-quiet.test.ts"]
+        },
         "routine-model": {
             "paths": [
                 "src/server/triggers/{routine-model,routine-run,routines,schedules}.ts",

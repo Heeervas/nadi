@@ -121,7 +121,7 @@ const expected = (tier?: string) => ({ provider, model: modelId, thinking: "high
 async function programFixture(app: App, anchor: ConversationId, trigger?: "webhook") {
     const source = trigger
         ? "const kind = event.payload.includes('priority') ? 'wake' : 'report'; return {kind, reason: 'fixture', text: 'summary'};"
-        : "return {kind:'wake', reason: event.manual ? 'manual' : 'scheduled', text:'check'};";
+        : "return {kind:'wake', reason: event.manual ? 'manual' : 'scheduled', text:'check', state:{a:1}, quietState:{b:1}};";
     const hash = (value: string) => createHash("sha256").update(value).digest("hex");
     const grant: ProgramGrant = {
         bot: app.sessionMeta(anchor)!.bot!.id,
@@ -315,10 +315,14 @@ test("timed program uses the selected route on manual and due wakes but not Test
         const manualDefaults = await interactiveDefaults(app, bot.id, "fast");
 
         assert.equal((await save("normal")).status, 200);
-        const trial = await http.send(path + "/test", "POST", { revision: 1, fixtures: [] });
+        const pad = "x".repeat(80_000);
+        const trial = await http.send(path + "/test", "POST", { revision: 1, fixtures: [], pad });
 
         assert.equal(trial.status, 200);
-        assert.equal(trial.data.kind, "wake");
+        assert.deepEqual(
+            [trial.data.kind, trial.data.state, trial.data.quietState],
+            ["wake", undefined, undefined],
+        );
         assert.equal(requests.length, 0);
         assert.equal(faux.state.callCount, before);
         assert.equal((await http.send(path + "/run", "POST", {})).status, 200);

@@ -311,6 +311,30 @@ async function begin(app: NadiApp, id: ConversationId, ctx: Context) {
     }, ctx);
 }
 
+/** The woken bot's quiet settlement: it changes no file or service, so a read-only wake may call it (`schedules.ts`). */
+export const ROUTINE_QUIET_TOOL = "routine_quiet";
+
+/**
+ * Where `routine_quiet` may settle a run (admission, tool policy, settlement): routine `routine`'s own chat at `home`, or
+ * a chat started for one of its runs. Never a chat a routine only posts into, which the owner reads too.
+ */
+export function quietChat(
+    app: NadiApp,
+    chat: ConversationId,
+    home?: ConversationId,
+    routine?: string,
+) {
+    const meta = app.sessionMeta(chat);
+    const owner = meta?.routineRun?.home ?? Number(chat);
+
+    return (
+        meta?.routine !== undefined &&
+        meta.routine === (routine ?? meta.routine) &&
+        owner === Number(home ?? owner) &&
+        app.sessionMeta(owner as unknown as ConversationId)?.routine === meta.routine
+    );
+}
+
 export async function programTools(
     app: NadiApp,
     id: ConversationId,
@@ -333,7 +357,8 @@ export async function programTools(
         }
     }
 
-    return (name: string) => names.has(name) && granted(name);
+    return (name: string) =>
+        name === ROUTINE_QUIET_TOOL ? quietChat(app, id) : names.has(name) && granted(name);
 }
 
 /** The durable root, never the script's arguments, identifies its one admitted VM. */
@@ -445,7 +470,7 @@ export async function checkRead(
 ) {
     const grant = await activeProgram(app, id, ctx);
 
-    if (name !== "codemode") {
+    if (name !== "codemode" && name !== ROUTINE_QUIET_TOOL) {
         const matched = grant.reads.find((read) => matchesRead(read, name, args));
 
         if (!matched || !(await available(app, matched, ctx))) {

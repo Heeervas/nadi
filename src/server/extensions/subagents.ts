@@ -1724,7 +1724,13 @@ async function spawnChild(tx: Tx, host: NadiHost, source: ConversationId, plan: 
 
     await inheritEvalEnv(tx, host, source, child.id);
 
-    return { conversationId: child.id, reported: [] };
+    return childRecord(child.id, plan);
+}
+
+function childRecord(conversationId: ConversationId, plan: ChildPlan): SubagentRecord {
+    const agent = (plan.profile ?? plan.self)?.name;
+
+    return { conversationId, reported: [], ...(agent ? { agent } : {}) };
 }
 
 type StatusRegistry = {

@@ -88,6 +88,10 @@ export type GateLogEntry = {
 export type GatePending = {
     requestId: string;
     proposedState?: GateState;
+    /** A program's state for a quiet settlement: what it saw, never what the owner was told. */
+    quietState?: GateState;
+    /** The woken bot settled quietly (`routine_quiet`): only `quietState` may become current. */
+    quietSettled?: true;
     at: number;
     /** The chat the wake went to, when not the one that holds the schedule. */
     chat?: number;
@@ -1121,8 +1125,11 @@ export async function reconcileGatePending(
             : undefined;
 
     if (answer?.stopReason === "stop") {
-        if (pending.proposedState !== undefined) {
-            item.gateState = pending.proposedState;
+        // A quiet run told the owner nothing, so the state of what was posted stays put (SP-05).
+        const promoted = pending.quietSettled === true ? pending.quietState : pending.proposedState;
+
+        if (promoted !== undefined) {
+            item.gateState = promoted;
         }
 
         return "succeeded";
@@ -1166,6 +1173,7 @@ export async function preservePendingOnGateChange(
 
     if (item.gatePending !== undefined) {
         delete item.gatePending.proposedState;
+        delete item.gatePending.quietState;
         await reconcileGatePending(tx, conversationId, item, now);
     }
 }

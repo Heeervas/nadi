@@ -1759,6 +1759,8 @@ function unifiedTreeFixture(rootId: number, activeWtId: number, releasedWtId: nu
                 {
                     id: 997_001,
                     nodeKey: "subagent:997001",
+                    botId: "scout",
+                    botName: "Scout",
                     title: "scout-1",
                     edge: "subagent",
                     state: "working",
@@ -1778,6 +1780,10 @@ function unifiedTreeFixture(rootId: number, activeWtId: number, releasedWtId: nu
                     id: activeWtId,
                     nodeKey: `session:${activeWtId}`,
                     title: "Build tree UX",
+                    botId: "scout",
+                    botName: "Scout",
+                    workerName: "Patch one",
+                    memory: "none",
                     edge: "linked",
                     state: "idle",
                     children: [],
@@ -1844,6 +1850,7 @@ async function setupUnifiedTree(rootId: number, activeWtId: number, releasedWtId
         };
         const { store } = await import("/sessions/stream/store.js");
         const extra = [
+            { id: 997005, bot: {id:"scout", name:"Scout", kind:"host"}, updatedAt: Date.now() },
             {
                 id: ${activeWtId},
                 title: "Build tree UX",
@@ -1852,7 +1859,7 @@ async function setupUnifiedTree(rootId: number, activeWtId: number, releasedWtId
                 placement: { env: "host", folder: "/work/nadi" },
                 linkedFrom: { id: ${rootId}, role: "builder" },
                 worktree: { branch: "feat/unified-tree", source: "/work/nadi" },
-                samskaraOff: true,
+                workerBot: {id:"scout", name:"Scout"},
                 spent: 0.42,
             },
             {
@@ -1956,6 +1963,13 @@ async function verifyUnifiedInteractions(activeWtId: number) {
     `);
 
     assert.equal(mobileOverflow, false, "no horizontal overflow at 390px");
+    const details = await inPage<string>(
+        `return JSON.stringify(document.querySelector('[data-node-key="session:${activeWtId}"] [data-part="lineage-drawer"]').textContent)`,
+    );
+
+    assert.match(details, /Role\s*builder/);
+    assert.match(details, /Memory\s*Off/);
+    assert.match(details, /Profile\s*Scout/);
 }
 
 test(
@@ -1970,6 +1984,8 @@ test(
 
         const summary = await inPage<{
             edges: string[];
+            faces: number;
+            title: string;
             ctxActive: string;
             costActive: string;
             readOnly: string | null;
@@ -1982,6 +1998,8 @@ test(
             const relRow = document.querySelector('[data-node-key="session:${releasedWtId}"]');
             return JSON.stringify({
                 edges,
+                faces: document.querySelectorAll('.lineage-node .nadi-face[aria-label="Scout"]').length,
+                title: activeRow.querySelector('.lineage-node-title').textContent.trim(),
                 ctxActive: activeRow.querySelector('[data-part="lineage-node-context"]')?.textContent.replace(/\\s+/g, " ").trim() ?? "",
                 costActive: activeRow.querySelector('[data-part="lineage-node-cost"]')?.textContent.trim() ?? "",
                 readOnly: relRow.querySelector('[data-part="lineage-node-readonly"]')?.textContent.trim() ?? null,
@@ -1991,8 +2009,10 @@ test(
             });
         `);
 
-        assert.ok(summary.edges.includes("Quick"));
-        assert.ok(summary.edges.includes("Session · builder"));
+        assert.ok(summary.edges.includes("Quick · Scout"));
+        assert.ok(summary.edges.includes("Session · Scout"));
+        assert.equal(summary.faces, 2);
+        assert.equal(summary.title, "Patch one");
         assert.ok(summary.edges.includes("Bot · Reviewer"));
         assert.match(summary.ctxActive, /Host.*⎇ feat\/unified-tree/);
         assert.equal(summary.costActive, "$0.42");

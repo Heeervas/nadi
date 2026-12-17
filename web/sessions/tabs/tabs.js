@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef } from "preact/hooks";
 import { Face, faceOf } from "../../faces/face.js";
 import { BOTTOM_SHEETS, html, Icon, useMatches } from "../../shell/ui.js";
-import { displaySessionTitle, ownerBotOf } from "../list/session-kind.js";
+import { displaySessionTitle, displayBotOf } from "../list/session-kind.js";
 import { atWork, isSessionUnread, linkedAtWork, needOf } from "../list/session-state.js";
 import { SidebarGroupFaces } from "../list/sidebar-unified.js";
 import { isGroupUnread } from "../list/seen.js";
@@ -115,7 +115,11 @@ export function tabTitle(id, chat, botName) {
         return chat?.title ?? page.id;
     }
 
-    return displaySessionTitle(chat, botName);
+    const title = displaySessionTitle(chat, botName);
+
+    return chat?.workerBot && !botName && title !== chat.workerBot.name
+        ? `${chat.workerBot.name} · ${title}`
+        : title;
 }
 
 export function GroupTabFaces({ group }) {
@@ -176,13 +180,13 @@ function slideLabel(name, active, status) {
     return active ? `${name}: conversation menu` : name;
 }
 
-function SlideFace({ id, botSession, active }) {
+function SlideFace({ id, botSession, active, editable = false }) {
     const bot = botSession?.bot;
     const face = html`<span class="chat-tab-face" aria-hidden="true">
         <${Face} id=${id} ...${faceOf(bot)} size=${active ? 24 : 20} />
     </span>`;
 
-    if (!active || !botSession) {
+    if (!editable) {
         return face;
     }
 
@@ -239,7 +243,7 @@ function SlideSub({ active, chat, botName }) {
 
 function slideIdentity(id, chat, active, state) {
     const group = isGroupTarget(id);
-    const botSession = group ? null : ownerBotOf(chat, bots);
+    const botSession = group ? null : displayBotOf(chat, bots);
     const botName = botSession?.bot?.name ?? "";
     const name = tabTitle(id, chat, botName);
     const status = active ? null : tabStatus(chat, state, id);
@@ -255,14 +259,14 @@ function CarouselSlide({ id, chat, active, state, onMenu }) {
         active,
         state,
     );
-    const editFace = active && Boolean(botSession);
+    const editFace = active && Boolean(botSession) && !chat?.workerBot;
 
     return html`<div
         class=${`chat-slide ${active ? "current" : ""}`}
         data-id=${id}
         aria-current=${active ? "page" : undefined}
     >
-        ${editFace && html`<${SlideFace} id=${id} botSession=${botSession} active=${true} />`}
+        ${editFace && html`<${SlideFace} id=${id} botSession=${botSession} active=${true} editable />`}
         <button
             type="button"
             class=${`chat-slide-main ${active ? "title-open" : ""}`}
@@ -330,7 +334,7 @@ export function ChatTabs() {
             const chat = visible.get(id);
             const active = id === current;
             const status = active ? null : tabStatus(chat, state, id);
-            const name = tabTitle(id, chat, ownerBotOf(chat, bots)?.bot?.name);
+            const name = tabTitle(id, chat, displayBotOf(chat, bots)?.bot?.name);
 
             return html`<button
                 type="button"

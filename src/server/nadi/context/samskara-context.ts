@@ -641,6 +641,8 @@ function isPrivateOwnerBotSession(app: NadiApp, id: ConversationId): string | un
         owner === undefined ||
         owner.sessions !== undefined ||
         app.rootOf(id) !== id ||
+        // Bots.of follows linkedFrom, but a linked worker needs its own grant, not direct admission.
+        workerOf(app, id) !== undefined ||
         app.parentOf(id) !== undefined ||
         app.hasConversationEnv(id) ||
         app.sessionTools.actsFor(id) !== owner.id ||
@@ -665,23 +667,81 @@ function isPrivateOwnerBotSession(app: NadiApp, id: ConversationId): string | un
     return owner.id;
 }
 
-/**
- * The owner a worker's memory reads for (`worker-context.ts`): a subagent bound with memory `read` or `write` whose
- * root chat is a private, not incognito, owner bot chat. Group rooms, shared and guest roots never qualify; Group
- * hand-off work is refused in the commit (`readWorkerGrant`).
- */
-function workerOwner(app: NadiApp, id: ConversationId): string | undefined {
-    const root = app.rootOf(id);
-    const child = workerOf(app, id)?.child;
-    const meta = app.sessionMeta(root);
+/** Quick helpers have no catalogue row: their session is rootOf(id). Linked sessions each have their own. */
+function workerChain(app: NadiApp, id: ConversationId) {
+    let root = app.rootOf(id);
+    const workers = root === id ? [] : [id];
+    const leadChain: ConversationId[] = [];
 
-    if (root === id || child === undefined || child.memory === "none") {
+    // Like rootOf, bound the walk. Session links always point to an older conversation.
+    for (let depth = 0; depth < 32; depth++) {
+        const meta = app.sessionMeta(root);
+
+        if (meta === undefined || meta.samskaraOff === true || meta.groupRoom !== undefined) {
+            return undefined;
+        }
+
+        const parent = meta.linkedFrom?.id;
+
+        if (parent === undefined) {
+            leadChain.push(root);
+
+            return workers.length === 0 ? undefined : { leadChain, workers };
+        }
+
+        if (parent >= Number(root)) {
+            return undefined;
+        }
+
+        // A bare linked session is the lead. Keep walking above it only to check privacy.
+        if (leadChain.length > 0 || workerOf(app, root) === undefined) {
+            leadChain.push(root);
+        } else {
+            workers.push(root);
+        }
+
+        root = parent as ConversationId;
+    }
+
+    return undefined;
+}
+
+/** Each worker must be bound and private in its own right, not just working for a private lead. */
+function privateWorkerChain(app: NadiApp, id: ConversationId) {
+    const chain = workerChain(app, id);
+    const owner = ownerOf(app);
+
+    if (
+        chain === undefined ||
+        owner === undefined ||
+        chain.leadChain.some(
+            (lead) =>
+                isPrivateOwnerBotSession(app, lead) !== owner.id ||
+                !app.isOwnerPrivateSession(owner, lead),
+        )
+    ) {
         return undefined;
     }
 
-    return meta?.samskaraOff === true || meta?.groupRoom !== undefined
-        ? undefined
-        : isPrivateOwnerBotSession(app, root);
+    for (const worker of chain.workers) {
+        const child = workerOf(app, worker)?.child;
+
+        if (
+            child === undefined ||
+            child.memory === "none" ||
+            app.hasConversationEnv(worker) ||
+            app.sessionTools.actsFor(worker) !== owner.id ||
+            !app.isOwnerPrivateSession(owner, worker)
+        ) {
+            return undefined;
+        }
+    }
+
+    return { workers: chain.workers, ownerId: owner.id };
+}
+
+function workerOwner(app: NadiApp, id: ConversationId): string | undefined {
+    return privateWorkerChain(app, id)?.ownerId;
 }
 
 /**
@@ -711,6 +771,23 @@ function turnOwner(app: NadiApp, id: ConversationId): string | undefined {
  * live run's, if any.
  */
 async function readWorkerGrant(tx: Tx, app: NadiApp, id: ConversationId, ownerId: string) {
+    const chain = privateWorkerChain(app, id);
+
+    if (chain?.ownerId !== ownerId) {
+        return undefined;
+    }
+
+    // Even a separately bound helper stays subject to its linked parents' spawn and input provenance.
+    for (const parent of chain.workers.slice(1)) {
+        if (!(await readWorkerHop(tx, app, parent, ownerId))) {
+            return undefined;
+        }
+    }
+
+    return readWorkerHop(tx, app, id, ownerId);
+}
+
+async function readWorkerHop(tx: Tx, app: NadiApp, id: ConversationId, ownerId: string) {
     const profile = await workerTurnProfile(app, tx, id);
     const live = await tx.doc(LiveDoc, id);
 
@@ -729,7 +806,8 @@ async function readWorkerGrant(tx: Tx, app: NadiApp, id: ConversationId, ownerId
             ? undefined
             : await classifyRunInputs(app, tx, id, live, ownerId, undefined);
 
-    return { profile, running: live.run !== undefined, turnKind };
+    // Between runs the binding permits native reads; a live run must have eligible inputs.
+    return live.run !== undefined && turnKind === undefined ? undefined : { profile, turnKind };
 }
 
 /** What a worker may do with native lessons now (`workerMemoryGate`); `null` for a conversation that is no worker. */
@@ -742,19 +820,13 @@ export async function workerNativeAccess(
         return null;
     }
 
-    // A worker that is its own root (its parent gone) has no owner chain: no lessons.
     const ownerId = workerOwner(app, id);
 
-    const decided = (grant: Awaited<ReturnType<typeof readWorkerGrant>>) => {
-        // In a run, only input it may act on; between runs, what its binding allows.
-        const read = grant !== undefined && (!grant.running || grant.turnKind !== undefined);
-
-        return {
-            read,
-            inject: read && profileSamskaraEnabled(grant!.profile.bot),
-            write: read && grant!.profile.writes && grant!.turnKind === "writable",
-        };
-    };
+    const decided = (grant: Awaited<ReturnType<typeof readWorkerGrant>>) => ({
+        read: grant !== undefined,
+        inject: grant !== undefined && profileSamskaraEnabled(grant.profile.bot),
+        write: grant?.profile.writes === true && grant.turnKind === "writable",
+    });
 
     // Decided inside the commit: its documents are not readable once it settles.
     return ownerId === undefined

@@ -15,6 +15,7 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
+    AgentDoc,
     AssistantEntry,
     type ConversationHandle,
     type ConversationId,
@@ -78,9 +79,20 @@ import {
 } from "./routine-delivery.ts";
 import { snippet } from "../sessions/records/projection.ts";
 import { legacyOnly, programSource } from "./program-config.ts";
-import { bindProgramWake, validateProgramChat } from "./program-access.ts";
+import {
+    bindProgramWake,
+    quietChat,
+    ROUTINE_QUIET_TOOL,
+    validateProgramChat,
+} from "./program-access.ts";
+import { exposeTool } from "../nadi/tools/tool-policy.ts";
 import { resolveProgramClassifier } from "./program-classify.ts";
-import { startProgram, programEvent, type ProgramDecision } from "./routine-program.ts";
+import {
+    startProgram,
+    programEvent,
+    ProgramLimitError,
+    type ProgramDecision,
+} from "./routine-program.ts";
 import { ownerOf } from "../nadi/bots/owner.ts";
 import {
     admitPassiveRunChat,
@@ -2170,6 +2182,11 @@ export class Schedules {
             throw new HttpError(409, `It cannot go out: ${stopped.why}.`);
         }
 
+        // A routine's woken bot may settle its run quietly; a reminder to a person always answers.
+        if (quietChat(app, chat, home, item.id)) {
+            exposeTool(await tx.doc(AgentDoc, chat), SCHEDULES_EXTENSION, ROUTINE_QUIET_TOOL);
+        }
+
         return (await app.commands.storedModelForAdmission(chat, tx))?.provider;
     }
 
@@ -3388,7 +3405,11 @@ export class Schedules {
                       },
                   )
                 : result;
-        } catch {
+        } catch (thrown) {
+            if (thrown instanceof ProgramLimitError) {
+                return { kind: "error", reason: thrown.message };
+            }
+
             return run.classifier?.status === "uncertain"
                 ? { kind: "error", reason: "Classification uncertain; no branch selected" }
                 : error;
@@ -3498,6 +3519,7 @@ export class Schedules {
                 requestId,
                 chat: Number(chat),
                 ...(result.state ? { proposedState: result.state } : {}),
+                ...(result.quietState ? { quietState: result.quietState } : {}),
             };
             item.runs++;
             remember(item, {
@@ -3943,27 +3965,33 @@ export class Schedules {
             return undefined;
         }
 
+        // Quiet only once it stopped cleanly: `routine_quiet`, then a cut or failed answer, is a run to look at (SP-06).
+        const { quiet, chat, ...loud } = run;
+        const kept = { ...loud, ...(chat === undefined ? {} : { chat }) };
+
         if (submission.status === "queued" || submission.status === "placed") {
-            return { ...run, status: "running" };
+            return { ...kept, status: "running" };
         }
 
         if (submission.status === "unanswered") {
             return FAILED_RUN.has(submission.reason)
                 ? {
-                      ...run,
+                      ...kept,
                       status: "failed",
                       error: whyUnanswered(submission.reason, submission.detail),
                   }
-                : { ...run, status: "stopped" };
+                : { ...kept, status: "stopped" };
         }
 
         const answer = await turnAnswer(tx, submission);
 
         if (run.program && answer?.stopReason !== "stop") {
-            return { ...run, status: "failed" };
+            return { ...kept, status: "failed" };
         }
 
-        return answerOutcome(run, answer);
+        return quiet !== undefined && answer?.stopReason === "stop"
+            ? { ...answerOutcome(loud, answer), quiet }
+            : answerOutcome(kept, answer);
     }
 
     /**
@@ -3992,6 +4020,111 @@ export class Schedules {
         ) {
             this.#reconcileSettledGate(record.conversationId, record.requestId);
         }
+    }
+
+    /**
+     * The bot a routine woke settles its run quietly (`routine_quiet`), in the run's own turn: Runs shows a successful
+     * quiet run, and its end sends no push, unread mark or chat link (SP-06). False when no routine run is going here.
+     */
+    async settleQuietly(chat: ConversationId, reason: string, ctx: Context): Promise<boolean> {
+        return this.#app.harness.commit(async (tx) => {
+            for (const home of this.#homesOf(chat)) {
+                for (const item of Object.values((await tx.doc(ScheduleDoc, home)).items)) {
+                    const run = await this.#placedRun(tx, home, item, chat);
+
+                    if (run === undefined) {
+                        continue;
+                    }
+
+                    run.quiet = { reason };
+
+                    if (item.gatePending?.requestId === run.requestId) {
+                        item.gatePending.quietSettled = true;
+                    }
+
+                    const meta = (await tx.doc(SessionsDoc)).items[String(chat)];
+
+                    if (meta !== undefined) {
+                        meta.routineQuiet = { requestId: run.requestId };
+                    }
+
+                    return true;
+                }
+            }
+
+            return false;
+        }, ctx);
+    }
+
+    /** This routine's run whose turn is going in `chat` now, if any: read in the settling commit (SP-14). */
+    async #placedRun(tx: Tx, home: ConversationId, item: Schedule, chat: ConversationId) {
+        if (!quietChat(this.#app, chat, home, item.id)) {
+            return undefined;
+        }
+
+        for (const run of item.history ?? []) {
+            if (
+                Number(run.chat ?? home) === Number(chat) &&
+                (await tx.submissionByRequest(chat, run.requestId))?.status === "placed"
+            ) {
+                return run;
+            }
+        }
+
+        return undefined;
+    }
+
+    /**
+     * The one rule for a quiet end (SP-06): `chat`'s last turn is a routine run its bot settled with `routine_quiet`, it
+     * stopped cleanly and nothing came after it. An owner's follow-up queued behind it, or a cut or failed answer, is loud.
+     */
+    async quietlySettled(chat: ConversationId, failure?: string): Promise<boolean> {
+        return (
+            failure === undefined &&
+            this.#app.sessionMeta(chat)?.routineQuiet !== undefined &&
+            this.#app.harness.commit((tx) => this.#quietIn(tx, chat), context)
+        );
+    }
+
+    async #quietIn(tx: Tx, chat: ConversationId) {
+        const { requestId } = (await tx.doc(SessionsDoc)).items[String(chat)]?.routineQuiet ?? {};
+        const quiet = requestId && (await tx.submissionByRequest(chat, requestId));
+
+        return (
+            !!quiet &&
+            quiet.type === "input" &&
+            quiet.status === "done" &&
+            (await turnAnswer(tx, quiet))?.stopReason === "stop" &&
+            (await tx.latestEntryId(chat)) === quiet.answer
+        );
+    }
+
+    /**
+     * A turn ended where a run settled quietly (`app.ts`): a quiet end archives its fresh run chat, so no list shows an
+     * empty run; any other end is `loud` (its unread mark) and the stale mark goes.
+     */
+    quietEnded(chat: ConversationId, failure: string | undefined, loud: () => void): void {
+        setImmediate(() => {
+            void this.#app.harness
+                .commit(async (tx) => {
+                    const meta = (await tx.doc(SessionsDoc)).items[String(chat)];
+                    const quiet =
+                        meta === undefined ||
+                        (failure === undefined && (await this.#quietIn(tx, chat)));
+
+                    if (!quiet) {
+                        delete meta.routineQuiet;
+                    } else if (meta?.routineRun?.admitted === true) {
+                        archiveRoutineHome(meta);
+                    }
+
+                    return !quiet;
+                }, context)
+                .then((isLoud) => isLoud && loud())
+                .catch((error: unknown) =>
+                    this.#app.log?.(`quiet run not settled: ${describe(error)}`),
+                );
+        });
     }
 
     #reconcileSettledGate(conversationId: ConversationId, requestId: string): void {

@@ -605,6 +605,34 @@ export function forkBranchState(children, markOf) {
     return working ? "working" : null;
 }
 
+/** Only real anchors and their profile chats have bot controls. */
+export function profileAnchorOf(session, sessions) {
+    if (session?.bot !== undefined) {
+        return session;
+    }
+
+    return session?.profileId === undefined
+        ? undefined
+        : sessions.find(({ bot }) => bot?.id === session.profileId);
+}
+
+/** For display only. Execution never changes whose approvals or bot controls apply. */
+export function displayBotOf(session, anchors) {
+    const worker = session?.workerBot;
+
+    if (!worker) {
+        return Array.isArray(anchors)
+            ? profileAnchorOf(session, anchors)
+            : ownerBotOf(session, anchors);
+    }
+
+    const anchor = Array.isArray(anchors)
+        ? anchors.find(({ bot }) => bot?.id === worker.id)
+        : anchors.get(worker.id);
+
+    return anchor ?? { bot: worker };
+}
+
 /** Resolve the bot anchor session that owns or started `session`, if any. */
 export function ownerBotOf(session, botsById) {
     if (!session || !botsById) {

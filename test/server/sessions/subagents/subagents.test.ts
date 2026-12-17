@@ -890,8 +890,17 @@ test("team quick start supports UI-bot self-delegation via unnamed derivation an
         false,
     );
 
-    const childId = (await app.harness.snapshot(SubagentsDoc, uiBot, context))!.agents["ops-self"]!
-        .conversationId;
+    const self = (await app.harness.snapshot(SubagentsDoc, uiBot, context))!.agents["ops-self"]!;
+
+    assert.equal(self.agent, "Ops Helper");
+    const tree = await app.sessionLineage(uiBot, owner(app));
+    const quick = tree.root.children.find((node) => node.id === Number(self.conversationId))!;
+
+    assert.equal(quick.workerName, "ops-self");
+    assert.equal(quick.botName, self.agent);
+    assert.equal(quick.botId, app.sessionMeta(uiBot)?.bot?.id);
+    assert.equal(quick.memory, "read");
+    const childId = self.conversationId;
     const childDoc = await app.harness.snapshot(AgentDoc, childId, context);
 
     assert.equal(childDoc?.cwd, activeFolder, "self-delegation keeps active cwd");
@@ -1002,9 +1011,37 @@ test("team quick start resolves unambiguous Markdown file stems alongside displa
         );
 
         assert.equal(stemRes?.isError, false);
-        const stemChild = (await app.harness.snapshot(SubagentsDoc, caller, context))!.agents[
+        const record = (await app.harness.snapshot(SubagentsDoc, caller, context))!.agents[
             "stem-coord"
-        ]!.conversationId;
+        ]!;
+        const stemChild = record.conversationId;
+
+        assert.equal(record.agent, "Dev Coordinator");
+        const room = await app.room(caller);
+        const guest = app.config.addUser("Reader", "guest", [String(caller)]).user;
+
+        const view = (user: typeof guest) => {
+            const tab = fakeTab(caller, user);
+
+            room.push(tab.client, true);
+
+            return (tab.field("subagents") as Record<string, unknown>[])[0]!;
+        };
+
+        const mine = view(owner(app));
+        const shared = view(guest);
+
+        app.config.removeUser(guest.id);
+        assert.equal(mine.botId, app.workerBindings().namedChildren![String(stemChild)]!.bot);
+        assert.equal(mine.botName, "Dev Coordinator");
+        assert.equal(mine.agent, mine.botName);
+        assert.equal(mine.memory, "read");
+        assert.equal(shared.name, "stem-coord");
+        assert.equal(shared.agent ?? shared.botId ?? shared.botName ?? shared.memory, undefined);
+        const board = app.subagents().find((row) => row.conversationId === stemChild)!;
+
+        assert.equal(board.name, "stem-coord");
+        assert.doesNotMatch(JSON.stringify(board), /Dev Coordinator|botId|memory/);
 
         assert.match(
             (await app.harness.snapshot(AgentDoc, stemChild, context))?.instructions ?? "",

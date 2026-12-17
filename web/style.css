@@ -29971,12 +29971,6 @@ pre.gallery-code {
     margin-top: 2px;
 }
 
-.lineage-agent-mark {
-    width: 13px;
-    font: 700 12px/13px var(--mono);
-    text-align: center;
-}
-
 .lineage-node-main {
     display: flex;
     flex-direction: column;
@@ -30070,7 +30064,16 @@ pre.gallery-code {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    flex: none;
+    min-width: 0;
+    max-width: min(42vw, 240px);
+}
+
+.lineage-node-right .lineage-node-edge {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 17px;
 }
 
 /* The same pill on a nested row of the session list: short, never pushing the title out. */

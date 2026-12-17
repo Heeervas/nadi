@@ -13,6 +13,7 @@ import {
     NestedCallDoc,
     type ToolTaskInput,
     type ConversationId,
+    type JsonObject,
 } from "@earendil-works/pi-durable";
 import { CodemodeStoreDoc } from "@earendil-works/pi-durable/codemode";
 import {
@@ -30,7 +31,9 @@ const remote = await tools.mcp__studio_hub__ga4_report({query: native});
 if (!remote.includes("upstream result") || load("sentinel") != null) throw new Error("bad input");
 store("sentinel", "private");
 if (event.invalid) return {kind: "action"};
-if (event.large) return {kind:"report",reason:"large",text:"x".repeat(80000)};
+if (event.large) return {kind:"report",reason:"large",text:"x".repeat(80000),state:{blob:"y".repeat(40000)}};
+if (event.huge) return {kind:"report",reason:"huge",text:"x".repeat(600000)};
+if (event.toolong) return {kind:"report",reason:"long",text:"x".repeat(1100000)};
 if (event.quiet) return {kind:"skip", reason:"ok"};
 return {kind: event.kind, reason: native, text: "delays", state: {seen:state.seen+1}};`;
 
@@ -132,7 +135,13 @@ export async function grant(app: App, anchor: ConversationId) {
     }, context);
 }
 
-export function launch(app: App, anchor: ConversationId, occurrence: string, extra = {}) {
+export function launch(
+    app: App,
+    anchor: ConversationId,
+    occurrence: string,
+    extra = {},
+    state: JsonObject = { seen: 2 },
+) {
     return startProgram(
         app,
         anchor,
@@ -142,7 +151,7 @@ export function launch(app: App, anchor: ConversationId, occurrence: string, ext
             occurrence,
             source,
             event: { kind: "report", path: "input.txt", ...extra },
-            state: { seen: 2 },
+            state,
         },
         context,
     );
