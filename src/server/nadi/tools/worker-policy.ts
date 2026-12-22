@@ -20,12 +20,16 @@
  * - Workers bound before this (no `composition` on their record) keep the earlier rule: everything intersected, no MCP.
  */
 import type { Context } from "@earendil-works/chord/context";
-import type { AgentState } from "@earendil-works/pi-durable";
+import {
+    AgentDoc,
+    type AgentState,
+    type ConversationId,
+    type Tx,
+} from "@earendil-works/pi-durable";
 import type { NadiApp } from "../../app.ts";
 import type { BotProfile } from "../bots/bots.ts";
 import { mcpToolName } from "../mcp/tools.ts";
-import { CAPABILITY_REQUEST_TOOL } from "./capability-request.ts";
-import type { ToolSelection } from "./policy-types.ts";
+import { CAPABILITY_REQUEST_TOOL, type ToolSelection } from "./policy-types.ts";
 
 /** The team tool: a linked session worker's way to message its team. */
 export const TEAM_TOOL = "team";
@@ -117,12 +121,49 @@ export function profileExclusions(
 }
 
 /** The worker's MCP tools: inherited from the caller, and borrowed read-only from the target. */
+export async function isAutoVisionAllowed(
+    app: NadiApp,
+    id: ConversationId,
+    ctx: Context,
+    eligible: boolean,
+    vision: { tool: string; extension: string },
+    tx?: Tx,
+): Promise<boolean> {
+    if (!eligible) {
+        return false;
+    }
+
+    const state = await readAgentState(app, id, ctx, tx);
+
+    return (
+        state !== undefined &&
+        permits(state.tools, "read") &&
+        permits(state.tools, vision.tool) &&
+        app
+            .registeredTools()
+            .some(
+                ({ extension, tool }) =>
+                    extension.name === vision.extension && tool.name === vision.tool,
+            )
+    );
+}
+
+export function readAgentState(
+    app: NadiApp,
+    id: ConversationId,
+    ctx: Context,
+    tx?: Tx,
+): Promise<AgentState | undefined> {
+    return tx !== undefined ? tx.doc(AgentDoc, id) : app.harness.snapshot(AgentDoc, id, ctx);
+}
+
 export async function workerMcp(
     app: NadiApp,
     caller: (name: string) => boolean,
     target: string[] | undefined,
     delegated: boolean,
     ctx: Context,
+    tx?: Tx,
 ): Promise<WorkerMcp> {
     const denies = (target ?? []).filter((entry) => entry.startsWith("!"));
     const inherited = (name: string) => caller(name) && !app.mcp.excluded(denies, name);
@@ -130,7 +171,10 @@ export async function workerMcp(
 
     if (delegated && target !== undefined) {
         for (const name of app.mcp.selection(target).granted) {
-            if (!inherited(name) && (await app.mcp.programRead(name, ctx)) !== undefined) {
+            if (
+                !inherited(name) &&
+                (await app.mcp.programRead(name, ctx, false, tx)) !== undefined
+            ) {
                 borrowed.add(name);
             }
         }

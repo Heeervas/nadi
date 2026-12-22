@@ -18,13 +18,13 @@ Read when choosing how to split work across bots or subagents for non-trivial ta
 
 ## 2. Topology selector
 
-| Pattern                                         | Best when                                                                                                | Fails when                                                             |
-| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| **Solo direct**                                 | Coupled work or coherent small-to-medium scope                                                           | Broad read surface overflows context or self-review carries high risk  |
-| **Parallel fan-out / fan-in**                   | Read-only discovery/research across sub-topics, or disjoint write slices with one synthesizer at the end | Shared files, fuzzy seams, or multiple writers editing the same folder |
-| **Phased pipeline**                             | Strict sequential stages (discover -> audit -> synthesize -> verify)                                     | Unverified errors propagate between stages                             |
-| **Diverge -> Converge**                         | High-uncertainty design, UX, or research synthesis (blind Round 1, then combine preserving tensions)     | Routine well-specified work (wastes tokens)                            |
-| **Builder + Independent Reviewer (1:1 or N:1)** | High-risk changes touching data, permissions, security, or recovery                                      | Running 3+ debate loops instead of fixing or scoping down              |
+| Pattern                                         | Best when                                                                                                                                                                         | Fails when                                                                      |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| **Solo direct**                                 | Coupled work or coherent small-to-medium scope                                                                                                                                    | Broad read surface overflows context or self-review carries high risk           |
+| **Parallel fan-out / fan-in**                   | Read-only discovery/research across sub-topics, or disjoint write slices with one synthesizer at the end                                                                          | Shared files, fuzzy seams, or multiple writers editing the same folder          |
+| **Phased pipeline**                             | Strict sequential stages (discover -> audit -> synthesize -> verify)                                                                                                              | Unverified errors propagate between stages                                      |
+| **Diverge -> Converge**                         | High-uncertainty design, UX, or research synthesis (blind Round 1, then combine preserving tensions)                                                                              | Routine well-specified work (wastes tokens)                                     |
+| **Builder + Independent Reviewer (1:1 or N:1)** | Changes admitted by [code-review-and-change-brief](../../code-review-and-change-brief/SKILL.md#set-the-review-gate); follow [verification-and-review](verification-and-review.md) | Running extra review loops instead of triaging, fixing once, and delta-checking |
 
 ## 3. Anti-groupthink and flow rules
 

@@ -8,7 +8,8 @@ import {
     InboxDoc,
     LiveDoc,
 } from "@earendil-works/pi-durable";
-import { isUnscopedOwnerUser, type NadiApp } from "../../app.ts";
+import type { NadiApp } from "../../app.ts";
+import { isUnscopedOwnerUser } from "../../runtime/access-uploads.ts";
 import type { User } from "../../runtime/config.ts";
 import { HttpError } from "../../runtime/errors.ts";
 import { type SessionMeta, SessionsDoc, SubagentsDoc } from "../../storage/docs.ts";

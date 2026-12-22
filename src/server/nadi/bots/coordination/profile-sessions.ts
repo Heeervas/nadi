@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import {
     AgentDoc,
+    type AgentState,
     configure,
     type Conversation,
     type ConversationId,
@@ -145,10 +146,13 @@ function activeAnchor(meta: SessionMeta | undefined, origin?: StartOrigin) {
     return { bot, anchorCwd: meta.cwd };
 }
 
+/** What a fresh chat takes from its anchor: instructions, and Om's own model pick. */
+type AnchorAgent = Partial<Pick<AgentState, "instructions" | "model" | "thinkingLevel">>;
+
 async function definition(
     app: NadiApp,
     meta: SessionMeta | undefined,
-    readInstructions: () => Promise<string | undefined>,
+    readAnchor: () => Promise<AnchorAgent | undefined>,
     origin?: StartOrigin,
     pendingSource?: ConversationId,
 ) {
@@ -160,10 +164,17 @@ async function definition(
 
     // Om's tool policy is owned by Nadi even when its instructions come from a file.
     if (bot.file === undefined || bot.main === true) {
-        return { bot, anchorCwd, instructions: await readInstructions() };
+        const anchor = await readAnchor();
+        // Om's model lives in its main chat: its new chats start on that pick, not the global default.
+        const profileModel =
+            bot.main === true && anchor?.model !== undefined
+                ? { model: anchor.model, thinkingLevel: anchor.thinkingLevel }
+                : undefined;
+
+        return { bot, anchorCwd, instructions: anchor?.instructions, profileModel };
     }
 
-    const file = app.bots.agentFiles().find(({ path }) => path === bot.file);
+    const file = app.bots.boundAgentFile(bot);
 
     if (file === undefined) {
         throw new HttpError(409, "The agent file is missing or could not be read.");
@@ -179,6 +190,15 @@ async function definition(
         tools: file.toolSelection,
         profileModel: agentFileModel(file),
     };
+}
+
+/** The agent file called `name`, in lower case. A live bot's own file is read without a look at every other one. */
+export function namedAgentFile(bots: NadiApp["bots"], name: string) {
+    const isNamed = (each: { name: string }) => each.name.toLowerCase() === name;
+    const named = bots.list().find(({ bot }) => bot.main !== true && isNamed(bot));
+    const file = named && bots.boundAgentFile(named.bot);
+
+    return file !== undefined && isNamed(file) ? file : bots.agentFiles().find(isNamed);
 }
 
 /** The same placement (including a Computer override or a volume fallback) a run will reserve. */
@@ -204,7 +224,7 @@ function interactiveSpeed(
 /** Read only: both possible Computer placements use global model resolution, so do not allocate one. */
 export async function previewProfileSession(app: NadiApp, user: User, source: ConversationId) {
     app.requireSee(currentOwner(app, user), source);
-    const spec = await definition(app, app.sessionMeta(source), async () => undefined);
+    const spec = await definition(app, app.sessionMeta(source), () => app.agentState(source));
     const cwd = app.workspace.prepareFolder(profileStartCwd(app, spec.bot, spec.anchorCwd));
     const fallback = () => app.commands.defaultModel(app.claims(cwd) ? undefined : cwd);
     const choice =
@@ -325,8 +345,8 @@ export async function startProfileSession(
         return existing;
     }
 
-    const readInstructions = async () => (await app.agentState(source))?.instructions;
-    const spec = await definition(app, app.sessionMeta(source), readInstructions, origin, source);
+    const readAnchor = () => app.agentState(source);
+    const spec = await definition(app, app.sessionMeta(source), readAnchor, origin, source);
     const { cwd, placement } = await startPlace(app, spec, folder);
     let delegationPick: DelegationPick | undefined;
 
@@ -629,11 +649,7 @@ async function prepareFirstSend(
     meta: SessionMeta | undefined,
     send: FirstSend,
 ) {
-    const spec = await definition(
-        app,
-        meta,
-        async () => (await tx.doc(AgentDoc, send.source)).instructions,
-    );
+    const spec = await definition(app, meta, () => tx.doc(AgentDoc, send.source));
     const cwd = app.workspace.prepareFolder(
         await freshProfileCwd(app, spec.bot, spec.anchorCwd, spec.computerFolder),
     );

@@ -1,5 +1,12 @@
 // Paired trial summaries for Nadi's trial receipts and unknown usage.
-import { executionErrors, type Outcome, type Run, type Trial } from "./run-record.ts";
+import {
+    queueFields,
+    type RunView,
+    executionErrors,
+    type Outcome,
+    type Run,
+    type Trial,
+} from "./run-record.ts";
 import { configurationHash } from "./config.ts";
 import { caseConfiguration, dimensionValue } from "./template.ts";
 import { limitRow } from "../../runtime/limits.ts";
@@ -290,13 +297,14 @@ export function dimensionEffects(run: Run) {
     });
 }
 
-export function runSummary(run: Run) {
+export function runSummary(run: RunView) {
     const { id, name, state, createdAt, templateId, templateRevision, rating, cost } = run;
 
     return {
         id,
         name,
         state,
+        ...queueFields(run),
         createdAt,
         templateId,
         templateRevision,
@@ -391,7 +399,7 @@ function toolDescriptionReport(run: Run, trials: Trial[]): string[] {
 }
 
 export function evalReport(
-    run: Run,
+    run: RunView,
     summary: ReturnType<typeof evalSummary>,
     trials: Trial[],
     answerChars: number = limitRow("evalReportAnswerChars").default,
@@ -419,7 +427,7 @@ export function evalReport(
     return (
         [
             `# Eval ${run.name} · ${run.id}`,
-            `${run.state}; ${run.spec.subject}`,
+            `${run.state}${run.queuePosition ? ` #${run.queuePosition}` : ""}; ${run.spec.subject}`,
             `Executor ${run.executorVersion} · template ${run.templateRevision} · manifest ${run.manifestHash}`,
             smoke
                 ? "Single-arm smoke run; no comparison."

@@ -4,8 +4,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import { after, before, test } from "node:test";
-import { createBrotliDecompress } from "node:zlib";
+import { brotliDecompressSync, createBrotliDecompress, gunzipSync } from "node:zlib";
 import { createHandler } from "../../../src/server/http.ts";
+import { json, send } from "../../../src/server/http/io.ts";
 
 let app: App;
 let server: Server;
@@ -27,11 +28,11 @@ after(async () => {
     cleanUp();
 });
 
-const get = (path: string, headers: Record<string, string>) =>
+const get = (path: string, headers: Record<string, string>, at = port) =>
     new Promise<{ status: number; headers: Record<string, unknown>; body: Buffer }>((resolve) => {
         request(
             {
-                port,
+                port: at,
                 path,
                 headers: { authorization: `Bearer ${app.config.ownerToken}`, ...headers },
             },
@@ -177,4 +178,32 @@ test("only an exact current public asset version is immutable, even on a 304", a
             assert.equal(unchanged.headers["cache-control"], expected, path + suffix);
         }
     }
+});
+
+test("a large answer goes out compressed off the main thread, and an error sent first wins", async (t) => {
+    const value = { rows: Array.from({ length: 4_000 }, (_, n) => `row ${n} ü`) };
+    const large = createServer((req, res) => {
+        json(res, 200, value);
+        assert.equal(res.headersSent, false, "nothing is written while it is compressed");
+
+        if (req.url === "/fails") {
+            send(res, 500, "failed");
+        }
+    });
+
+    await new Promise<void>((resolve) => large.listen(0, "127.0.0.1", resolve));
+    t.after(() => large.close());
+    const at = (large.address() as { port: number }).port;
+
+    for (const encoding of ["br", "gzip"]) {
+        const { headers, body } = await get("/", { "accept-encoding": encoding }, at);
+        const text = encoding === "br" ? brotliDecompressSync(body) : gunzipSync(body);
+
+        assert.equal(headers["content-encoding"], encoding);
+        assert.deepEqual(JSON.parse(text.toString("utf8")), value);
+    }
+
+    const failed = await get("/fails", { "accept-encoding": "br" }, at);
+
+    assert.deepEqual([failed.status, failed.body.toString()], [500, "failed"]);
 });

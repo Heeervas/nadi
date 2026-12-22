@@ -6,6 +6,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Avatar, personColor } from "../../bots/avatar.js";
 import {
     actions,
+    actionsFor,
+    api,
     attempt,
     canSteer,
     canToggleTurns,
@@ -21,12 +23,14 @@ import {
     markChatRead,
     notify,
     openSheet,
+    panelsBeside,
     peopleDocked,
     revealEntry,
     store,
     storeJSON,
     storedJSON,
     typing,
+    uiOf,
 } from "../stream/store.js";
 import {
     composing,
@@ -153,10 +157,10 @@ export function showHistory(conv, entries, at) {
     });
 }
 
-/** Close the sheet and scroll the transcript to a message, briefly highlighted. The docked People panel stays. */
+/** Close covering panels and scroll the transcript to a message, briefly highlighted. Docked panels stay. */
 export function jumpToEntry(entryId, origin) {
     if (!origin) {
-        closeSheet();
+        store.set((s) => ({ sheet: null, shelfOpen: s.shelfOpen && panelsBeside() }));
     }
 
     const { view } = store.state;
@@ -178,7 +182,6 @@ export function jumpToEntry(entryId, origin) {
 
     // An answer of only tool calls is a mark in a group of Pi's calls: the group opens (transcript.js).
     const root = origin?.root ?? document;
-
     const detail = { entryId, chat: origin?.chat ?? store.state.conversationId };
 
     root.dispatchEvent(new CustomEvent("nadi:reveal", { detail, bubbles: true }));
@@ -269,12 +272,12 @@ class ChatLine extends Component {
     shouldComponentUpdate(next) {
         const now = this.props;
 
-        return !["message", "grouped", "open", "pinned", "users", "me", "steer"].every(
+        return !["roomId", "message", "grouped", "open", "pinned", "users", "me", "steer"].every(
             (key) => now[key] === next[key],
         );
     }
 
-    render({ message, grouped, open, pinned, users, me, steer, onSelect }) {
+    render({ roomId, message, grouped, open, pinned, users, me, steer, onSelect }) {
         if (message.kind === "event") {
             return html`<div class="chat-event">
                 <span style=${`color:${personColor(message.userId)}`}>${message.userId === me?.id ? "You" : senderName(message, users)}</span> ${message.text} · ${clock(message.at)}
@@ -324,7 +327,7 @@ class ChatLine extends Component {
                     }
                     <button
                         class="link small"
-                        onClick=${() => attempt(() => actions.pin({ chatId: message.id }))}
+                        onClick=${() => attempt(() => actionsFor(roomId).pin({ chatId: message.id }))}
                     >
                         ${pinned ? "Unpin" : "Pin"}
                     </button>
@@ -381,6 +384,16 @@ function useChatSend({ text, draftKey, chatQuote, update, box }) {
     };
 
     return { send, sending };
+}
+
+function groupedWith(previous, message) {
+    return (
+        message.kind !== "event" &&
+        previous?.kind !== "event" &&
+        previous?.userId === message.userId &&
+        message.at - previous.at < 5 * 60_000 &&
+        !message.quote
+    );
 }
 
 /** The chat. `focus` puts the caret in its box on desktops: not when a reload brings back the People panel. */
@@ -528,18 +541,11 @@ function ChatTab({ highlight, focus }) {
     <div class="chat-log" ref=${log}>
         ${chat.length === 0 && html`<div class="muted">No messages yet.</div>`}
         ${chat.map((message, index) => {
-            const previous = chat[index - 1];
-            const grouped =
-                message.kind !== "event" &&
-                previous?.kind !== "event" &&
-                previous?.userId === message.userId &&
-                message.at - previous.at < 5 * 60_000 &&
-                !message.quote;
-
             return html`<${ChatLine}
                 key=${message.id}
+                roomId=${conversationId}
                 message=${message}
-                grouped=${grouped}
+                grouped=${groupedWith(chat[index - 1], message)}
                 open=${selected === message.id}
                 pinned=${pinned.has(message.id)}
                 users=${users}
@@ -626,18 +632,82 @@ function ChatTab({ highlight, focus }) {
     </div>`;
 }
 
-function PinsTab({ onShowChat }) {
-    const { view, users } = store.state;
+// Plain text only: no Radar module, action handlers, HTML or widget runtime in People.
+function sharedBlock(block) {
+    switch (block.type) {
+        case "header":
+            return [block.title, block.subtitle, block.badge, block.meta]
+                .filter(Boolean)
+                .join(" · ");
+        case "draft":
+            return html`<details><summary>${block.title}</summary>${block.text}</details>`;
+        case "checklist":
+            return block.items.map(
+                ({ done, label }) => html`<div>${done ? "☑" : "☐"} ${label}</div>`,
+            );
+        case "kpi-row":
+        case "key-value":
+            return (block.items ?? block.rows).map(
+                ({ label, value, delta }) => html`<div>${label}: ${value} ${delta}</div>`,
+            );
+    }
+}
+
+function SharedCards({ roomId }) {
+    const [cards, setCards] = useState(null);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        const { signal } = controller;
+
+        api(`c/${roomId}/shared-cards`, undefined, { signal }).then(
+            (result) => !signal.aborted && setCards(result.cards),
+            () => !signal.aborted && setCards(false),
+        );
+
+        return () => controller.abort();
+    }, [roomId]);
+
+    if (cards === null) {
+        return html`<${Loader} label="Loading shared cards" />`;
+    }
+
+    if (!cards) {
+        return html`<p class="error" role="alert">Could not load shared cards.</p>`;
+    }
+
+    const updated = (when) => (/^\d+[mhd]$/.test(when) ? `${when} ago` : when);
+
+    return (
+        cards.length > 0 &&
+        html`<strong>Shared cards</strong>
+        ${cards.map(
+            (card) => html`<article class="pin" key=${card.id} data-part="shared-card">
+            <div class="pin-main pin-text">
+                <div class="pin-meta muted">${card.category} · updated ${updated(timeAgo(card.contentUpdatedAt))}</div>
+                <strong>${card.title}</strong>
+                ${card.summary && html`<div>${card.summary}</div>`}
+                ${card.blocks.map((block) => html`<div>${sharedBlock(block)}</div>`)}
+            </div>
+        </article>`,
+        )}`
+    );
+}
+
+export function PinsTab({ roomId, onShowChat }) {
+    const { view } = uiOf(roomId);
+    const { users } = store.state;
     const pins = [...(view.pins ?? [])].reverse();
     const by = (id) => users.find((user) => user.id === id)?.name ?? "someone";
 
-    if (pins.length === 0) {
-        return html`<p class="muted">
-            Nothing pinned yet. Pin a reply of Pi's or a chat message to keep it at hand for everyone here.
-        </p>`;
-    }
-
     return html`<div class="pin-list">
+        ${roomId != null && html`<${SharedCards} key=${roomId} roomId=${roomId} />`}
+        ${
+            pins.length === 0 &&
+            html`<p class="muted">
+            Nothing pinned yet. Pin a reply of Pi's or a chat message to keep it at hand for everyone here.
+        </p>`
+        }
         ${pins.map(
             (pin) => html`<div class="pin" key=${pin.id}>
                 <button
@@ -661,7 +731,7 @@ function PinsTab({ onShowChat }) {
                     class="icon-button small"
                     title="Unpin"
                     aria-label="Unpin"
-                    onClick=${() => attempt(() => actions.pin(pin.entryId !== undefined ? { entryId: pin.entryId } : { chatId: pin.chatId }))}
+                    onClick=${() => attempt(() => actionsFor(roomId).pin(pin.entryId !== undefined ? { entryId: pin.entryId } : { chatId: pin.chatId }))}
                 >
                     <${Icon} name="close" size=${12} />
                 </button>
@@ -686,14 +756,13 @@ const keepNotes = (id, kept) => storeJSON(notesKey(id), kept);
  * The session's notes. An edit not saved yet is kept with the conversation until it is saved or cancelled: switching
  * tabs, closing the panel, or a reload brings it back (pi-pocket 30a8ad8c).
  */
-function NotesTab() {
-    const { notes, users, conversationId } = store.state;
+export function NotesTab({ roomId: conversationId }) {
+    const { notes } = uiOf(conversationId);
+    const { users } = store.state;
     const [kept, setKept] = useState(() => keptNotes(conversationId));
     const [saving, setSaving] = useState(false);
 
-    useEffect(() => setKept(keptNotes(conversationId)), [conversationId]);
-
-    if (notes === null) {
+    if (notes == null) {
         return html`<${Loader} label="Loading notes" />`;
     }
 
@@ -717,7 +786,7 @@ function NotesTab() {
         const text = draft;
 
         setSaving(true);
-        const saved = await attempt(() => actions.saveNotes(text, rev));
+        const saved = await attempt(() => actionsFor(id).saveNotes(text, rev));
 
         setSaving(false);
 
@@ -889,13 +958,14 @@ function PeopleTabs({ ask, focus }) {
         ${
             tab === "pins" &&
             html`<${PinsTab}
+                roomId=${store.state.conversationId}
                 onShowChat=${(chatId) => {
                     setHighlight(chatId);
                     setTab("chat");
                 }}
             />`
         }
-        ${tab === "notes" && html`<${NotesTab} />`}
+        ${tab === "notes" && html`<${NotesTab} key=${store.state.conversationId} roomId=${store.state.conversationId} />`}
     </div>`;
 }
 

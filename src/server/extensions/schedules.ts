@@ -18,6 +18,7 @@ import type { GateEvent, GateState } from "../access/gates.ts";
 import { hasExposedTool, toolSection, type NadiHost } from "../extension-runtime/host.ts";
 import { ROUTINE_QUIET_TOOL } from "../triggers/program-access.ts";
 import { snippet } from "../sessions/records/projection.ts";
+import { STILL_QUEUED } from "../triggers/schedule-skip.ts";
 import { SCHEDULED_PREFIX, SCHEDULES_EXTENSION } from "../triggers/schedules.ts";
 import { describeMoment, describeRepeat, WHEN_HELP } from "../runtime/when.ts";
 
@@ -48,7 +49,7 @@ function scheduleTime(item: Schedule): string {
 }
 
 const scheduleLine = (item: Schedule) =>
-    `${item.id}: ${scheduleTime(item)}${(item.skipped ?? 0) > 0 ? `, skipped ${String(item.skipped)}× (last ${describeMoment(item.skippedAt ?? item.next, item.zone)}): its last message still waits in the queue` : ""} · ${item.text}`;
+    `${item.id}: ${scheduleTime(item)}${(item.skipped ?? 0) > 0 ? `, skipped ${String(item.skipped)}× (last ${describeMoment(item.skippedAt ?? item.next, item.zone)}): ${item.skipReason ?? STILL_QUEUED}` : ""} · ${item.text}`;
 
 async function listSchedules(host: NadiHost, conversationId: ConversationId) {
     const items = await host.schedules.list(conversationId);

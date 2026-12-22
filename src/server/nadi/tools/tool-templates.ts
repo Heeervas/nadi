@@ -34,7 +34,7 @@ import {
 } from "./policy-types.ts";
 
 export const TEMPLATES_FILE = join(".agents", "nadi", "tool-templates.yaml");
-const LEGACY_TEMPLATES_FILE = join(".agents", "noid", "tool-templates.yaml");
+export const LEGACY_TEMPLATES_FILE = join(".agents", "noid", "tool-templates.yaml");
 
 export const STARTER_TEMPLATES_YAML = `# Tool templates: named base tool policies (~/.agents/nadi/tool-templates.yaml).
 # Saving a template changes only the bots you pick in the confirmation, once.

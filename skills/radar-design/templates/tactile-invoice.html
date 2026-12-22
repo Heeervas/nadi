@@ -1,0 +1,676 @@
+<!--
+    radar-design template: tactile-invoice
+    Receipt: line items and taxes as tabs, total, payment details, mark as paid.
+    A complete Radar HTML widget: publish it as the card's HTML artifact, with your values in the card's `data`.
+    Offline (inline CSS and JS only); colour only from the --nadi-* variables, with fallbacks.
+-->
+<style>
+    .rw {
+        --w-bg: var(--nadi-bg, #141414);
+        --w-panel: var(--nadi-panel, #1b1b1a);
+        --w-fg: var(--nadi-fg, #ecebe6);
+        --w-mu: var(--nadi-muted, #9b9a95);
+        --w-ac: var(--nadi-accent, #ecebe6);
+        --w-hr: var(--nadi-hair, rgba(140, 140, 135, 0.22));
+        --w-ok: var(--nadi-ok, #4a9a55);
+        --w-warn: var(--nadi-warn, #b07d16);
+        --w-err: var(--nadi-err, #cf4f45);
+        --w-hr2: color-mix(in srgb, var(--w-fg) 22%, transparent);
+        --w-tint: color-mix(in srgb, var(--w-fg) 6%, transparent);
+        --w-tint2: color-mix(in srgb, var(--w-fg) 12%, transparent);
+        --w-sans:
+            ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+            sans-serif;
+        --w-serif:
+            "Iowan Old Style", "Palatino Linotype", Palatino, Charter, "Source Serif 4",
+            "Noto Serif", Georgia, serif;
+        --w-mono:
+            ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono",
+            monospace;
+        --w-p: 0%;
+        display: block;
+        box-sizing: border-box;
+        max-width: 560px;
+        margin: 0 auto;
+        color: var(--w-fg);
+        font: 400 14px/1.45 var(--w-sans);
+        font-variant-numeric: tabular-nums;
+        text-align: left;
+        -webkit-text-size-adjust: 100%;
+    }
+    .rw *,
+    .rw *::before,
+    .rw *::after {
+        box-sizing: border-box;
+    }
+    .rw h3,
+    .rw p,
+    .rw ul,
+    .rw ol,
+    .rw li,
+    .rw dl,
+    .rw dt,
+    .rw dd,
+    .rw figure,
+    .rw figcaption,
+    .rw pre,
+    .rw blockquote {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        font: inherit;
+    }
+    .rw button {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: none;
+        color: inherit;
+        font: inherit;
+        text-align: inherit;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+    }
+    .rw input[type="checkbox"] {
+        margin: 0;
+        flex: none;
+        cursor: pointer;
+    }
+    .rw button:focus-visible,
+    .rw input:focus-visible {
+        outline: 2px solid var(--w-ac);
+        outline-offset: 2px;
+    }
+    .rw [hidden] {
+        display: none !important;
+    }
+    .rw svg {
+        display: block;
+        overflow: visible;
+    }
+    .rw .loc {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 4px 10px;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+        .rw button {
+            transition:
+                background-color 120ms,
+                color 120ms,
+                border-color 120ms,
+                transform 120ms;
+        }
+    }
+    .rw-tactile {
+        position: relative;
+        display: grid;
+        gap: 12px;
+        padding: 16px 16px 14px;
+        border: 1px solid var(--w-hr2);
+        border-radius: 14px;
+        background: var(--w-panel);
+        box-shadow:
+            0 1px 0 var(--w-tint2) inset,
+            0 10px 22px -16px rgba(0, 0, 0, 0.55);
+    }
+    .rw-tactile .hd {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 10px;
+    }
+    .rw-tactile .hd > :first-child {
+        min-width: 0;
+    }
+    .rw-tactile .kick,
+    .rw-tactile .lbl {
+        font: 600 10px/1.3 var(--w-mono);
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: var(--w-mu);
+    }
+    .rw-tactile .ttl {
+        font-size: 15.5px;
+        font-weight: 650;
+        line-height: 1.28;
+    }
+    .rw-tactile .sub {
+        font-size: 12.5px;
+        color: var(--w-mu);
+    }
+    .rw-tactile .tag {
+        flex: none;
+        padding: 3px 8px;
+        border: 1.5px solid currentColor;
+        border-radius: 4px;
+        font: 700 10.5px/1.2 var(--w-mono);
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--w-mu);
+        transform: rotate(-3deg);
+        white-space: nowrap;
+    }
+    .rw-tactile .ok {
+        color: var(--w-ok);
+    }
+    .rw-tactile .warn {
+        color: var(--w-warn);
+    }
+    .rw-tactile .seg {
+        display: inline-flex;
+        flex: none;
+        justify-self: start;
+        padding: 3px;
+        border: 1px solid var(--w-hr2);
+        border-radius: 999px;
+        background: var(--w-bg);
+        box-shadow: 0 2px 4px -2px rgba(0, 0, 0, 0.5) inset;
+    }
+    .rw-tactile .seg button {
+        min-height: 28px;
+        padding: 3px 12px;
+        border-radius: 999px;
+        color: var(--w-mu);
+        font-size: 12px;
+        font-weight: 600;
+    }
+    .rw-tactile .seg [aria-selected="true"] {
+        background: var(--w-panel);
+        color: var(--w-fg);
+        box-shadow:
+            0 0 0 1px var(--w-hr2),
+            0 2px 4px -1px rgba(0, 0, 0, 0.45);
+    }
+    .rw-tactile .panel {
+        display: grid;
+        gap: 10px;
+    }
+    .rw-tactile .rows {
+        display: grid;
+    }
+    .rw-tactile .row {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+        padding: 4px 0;
+        font-size: 13px;
+    }
+    .rw-tactile .row .k {
+        color: var(--w-mu);
+    }
+    .rw-tactile .row .k small {
+        display: block;
+        font-size: 11px;
+    }
+    .rw-tactile .row::after {
+        content: "";
+        order: 1;
+        flex: 1;
+        min-width: 12px;
+        border-bottom: 1px dotted var(--w-hr2);
+        transform: translateY(-3px);
+    }
+    .rw-tactile .row .v {
+        order: 2;
+        font: 600 13px/1.3 var(--w-mono);
+        text-align: right;
+        white-space: nowrap;
+    }
+    .rw-tactile .total {
+        margin-top: 4px;
+        padding-top: 8px;
+        border-top: 3px double var(--w-hr2);
+    }
+    .rw-tactile .total .k {
+        font: 700 11px/1.3 var(--w-mono);
+        letter-spacing: 0.12em;
+        color: var(--w-fg);
+    }
+    .rw-tactile .total .v {
+        font-size: 20px;
+    }
+    .rw-tactile .acts,
+    .rw-tactile .done {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+    }
+    .rw-tactile .done {
+        justify-content: space-between;
+        font-size: 13px;
+    }
+    .rw-tactile .btn {
+        min-height: 36px;
+        padding: 6px 14px;
+        border: 1px solid var(--w-hr2);
+        border-bottom-width: 3px;
+        border-radius: 9px;
+        background: var(--w-panel);
+        font-size: 13px;
+        font-weight: 620;
+    }
+    .rw-tactile .btn:active {
+        transform: translateY(2px);
+        border-bottom-width: 1px;
+        margin-bottom: 2px;
+    }
+    .rw-tactile .btn.pri {
+        border-color: var(--w-ac);
+        background: var(--w-ac);
+        color: var(--w-bg);
+        border-bottom-color: color-mix(in srgb, var(--w-ac) 60%, var(--w-bg));
+    }
+    .rw-tactile .btn.txt {
+        min-height: 28px;
+        padding: 3px 8px;
+        border-color: transparent;
+        background: none;
+        color: var(--w-mu);
+    }
+    .rw-tactile .more {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+        min-height: 32px;
+        padding: 5px 10px;
+        border: 1px dashed var(--w-hr2);
+        border-radius: 8px;
+        color: var(--w-mu);
+        font-size: 12.5px;
+        font-weight: 560;
+    }
+    .rw-tactile .more::after {
+        content: "＋";
+        font-size: 12px;
+    }
+    .rw-tactile .more[aria-expanded="true"]::after {
+        content: "－";
+    }
+    .rw-tactile .more:hover {
+        color: var(--w-fg);
+    }
+    .rw-tactile .region {
+        display: grid;
+        gap: 8px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: var(--w-bg);
+        box-shadow: 0 3px 6px -3px rgba(0, 0, 0, 0.5) inset;
+        font-size: 12.5px;
+    }
+    .rw-tactile .mono {
+        font-family: var(--w-mono);
+        font-size: 13px;
+        letter-spacing: 0.06em;
+    }
+    .rw-tactile.c-invoice {
+        gap: 9px;
+        border-radius: 6px 6px 0 0;
+        border-bottom: 0;
+        padding-bottom: 22px;
+        -webkit-mask: conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg)
+            50% / 14px 100%;
+        mask: conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) 50% / 14px
+            100%;
+    }
+    .rw-tactile.c-invoice .ttl,
+    .rw-tactile.c-invoice .row .k {
+        font-family: var(--w-mono);
+    }
+</style>
+<section class="rw rw-tactile c-invoice" data-widget></section>
+<script>
+    /*
+     * DATA: the card's `data` (window.NADI_WIDGET_DATA), or this sample when there is none.
+     *   number      small line over the client
+     *   client
+     *   pendingTag, paidTag   the stamp before and after the action
+     *   sections[]  one tab each: { id, label, rows[] }
+     *     rows[]    { label, detail?, amount }
+     *   total       { label, amount }
+     *   payment?    a folded section: { label, codeLabel, code, note? }  code is copyable (an IBAN)
+     *   action?     { label, propose, done }  propose: text offered to the chat; done: line shown after
+     */
+    const SAMPLE = {
+        number: "Recibo · F2026-041 · vence 18 ene",
+        client: "BRISA STUDIO",
+        pendingTag: "Pendiente",
+        paidTag: "Cobrada",
+        sections: [
+            {
+                id: "lines",
+                label: "Líneas",
+                rows: [
+                    { label: "Auditoría GA4", detail: "12 h × 65 €", amount: "780,00 €" },
+                    { label: "Plan de medición", detail: "1 × 450 €", amount: "450,00 €" },
+                    { label: "Implementación GTM", detail: "8 h × 65 €", amount: "520,00 €" },
+                ],
+            },
+            {
+                id: "taxes",
+                label: "Impuestos",
+                rows: [
+                    { label: "Base imponible", amount: "1.750,00 €" },
+                    { label: "IVA", detail: "21 %", amount: "+367,50 €" },
+                    { label: "IRPF", detail: "15 %", amount: "−262,50 €" },
+                ],
+            },
+        ],
+        total: { label: "A cobrar", amount: "1.855,00 €" },
+        payment: {
+            label: "Datos de pago",
+            codeLabel: "IBAN",
+            code: "ES00 0000 0000 0000 0000 0000",
+            note: "Concepto: F2026-041 · transferencia a 30 días.",
+        },
+        action: {
+            label: "Marcar cobrada",
+            propose: "Marca la factura F2026-041 como cobrada.",
+            done: "Cobro anotado en el chat.",
+        },
+    };
+    let DATA = window.NADI_WIDGET_DATA ?? SAMPLE;
+
+    /* Fixed words of the controls. */
+    const LABELS = {
+        copy: "Copiar",
+        copied: "Copiado",
+        copyFailed: "No se pudo copiar",
+        undo: "Deshacer",
+    };
+
+    /* ─── Markup: every value is escaped; change the layout here ─── */
+
+    const esc = (value) =>
+        String(value ?? "").replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
+
+    const tabs = (group, options) =>
+        `<div class="seg" role="tablist" data-tabs="${group}">` +
+        options
+            .map(
+                (option, index) =>
+                    `<button type="button" role="tab" data-tab="${esc(option.id)}" aria-selected="${index === 0}">${option.dot ? `<i class="dot ${option.dot}"></i>` : ""}${esc(option.label)}</button>`,
+            )
+            .join("") +
+        `</div>`;
+
+    const panel = (group, id, isFirst, html) =>
+        `<div class="panel" role="tabpanel" data-panel="${group}:${esc(id)}"${isFirst ? "" : " hidden"}>${html}</div>`;
+
+    const more = (id, labelHtml) =>
+        `<button type="button" class="more" data-toggle="${esc(id)}" aria-expanded="false"><span>${labelHtml}</span></button>`;
+
+    const region = (id, html) =>
+        `<div class="region" data-region="${esc(id)}" hidden>${html}</div>`;
+
+    /** Label and value pairs; each side is HTML the caller has already escaped. */
+    const rows = (pairs) =>
+        `<dl class="rows">` +
+        pairs
+            .map(
+                ([key, value, cls]) =>
+                    `<div class="row ${cls ?? ""}"><dt class="k">${key}</dt><dd class="v">${value}</dd></div>`,
+            )
+            .join("") +
+        `</dl>`;
+
+    const moneyRows = (list) =>
+        rows(
+            (list ?? []).map((line) => [
+                esc(line.label) + (line.detail ? ` <small>${esc(line.detail)}</small>` : ""),
+                esc(line.amount),
+            ]),
+        );
+
+    function paymentView(payment) {
+        if (!payment) {
+            return "";
+        }
+
+        return (
+            more("payment", esc(payment.label)) +
+            region(
+                "payment",
+                `<div class="loc"><span class="lbl">${esc(payment.codeLabel)}</span><b class="mono" data-copy-src="code">${esc(payment.code)}</b>` +
+                    `<button type="button" class="btn txt" data-copy="code">${esc(LABELS.copy)}</button></div>` +
+                    (payment.note ? `<p class="sub">${esc(payment.note)}</p>` : ""),
+            )
+        );
+    }
+
+    function actionView(action) {
+        if (!action) {
+            return "";
+        }
+
+        return (
+            `<div class="acts" data-when="pending"><button type="button" class="btn pri" data-outcome="paid" data-propose="${esc(action.propose)}">${esc(action.label)}</button></div>` +
+            `<div class="done" data-when="paid" hidden><span>${esc(action.done)}</span><button type="button" class="btn txt" data-outcome="pending">${esc(LABELS.undo)}</button></div>`
+        );
+    }
+
+    function view(data) {
+        const sections = data.sections ?? [];
+        const stamp =
+            `<span class="tag warn" data-when="pending">${esc(data.pendingTag)}</span>` +
+            `<span class="tag ok" data-when="paid" hidden>${esc(data.paidTag)}</span>`;
+
+        return (
+            `<div class="hd"><div><p class="kick">${esc(data.number)}</p><h3 class="ttl">${esc(data.client)}</h3></div><div>${stamp}</div></div>` +
+            (sections.length > 1 ? tabs("section", sections) : "") +
+            sections
+                .map((section, index) =>
+                    panel("section", section.id, index === 0, moneyRows(section.rows)),
+                )
+                .join("") +
+            rows([[esc(data.total?.label), esc(data.total?.amount), "total"]]) +
+            paymentView(data.payment) +
+            actionView(data.action)
+        );
+    }
+
+    /*
+     * Behaviour, the same in every radar-design template. It reads data-* attributes under the card:
+     *   data-tabs="g" > data-tab="id"     shows data-panel="g:id"
+     *   data-toggle="id"                  opens and closes data-region="id"
+     *   data-copy="id"                    copies the text of data-copy-src="id"
+     *   data-check="id" (checkbox)        counts into data-progress="count" and the --w-p width
+     *   data-outcome="x" [data-propose]   shows data-when="x", and proposes the text for the chat
+     * What the owner picked (tab, open sections, ticks, outcome) is saved with nadiWidget.saveState and survives new data.
+     */
+    (function () {
+        const root = document.querySelector("[data-widget]");
+        const api = window.nadiWidget || null;
+        const saved = (api && api.getState()) || {};
+        const state = {
+            tabs: Object.assign({}, saved.tabs),
+            open: Object.assign({}, saved.open),
+            checks: Object.assign({}, saved.checks),
+            outcome: saved.outcome || "pending",
+        };
+        const all = (selector) => Array.from(root.querySelectorAll(selector));
+
+        function save() {
+            if (api) {
+                api.saveState(state);
+            }
+        }
+
+        function selectTab(group, id) {
+            const panels = all("[data-panel]").filter((panel) =>
+                panel.dataset.panel.startsWith(`${group}:`),
+            );
+
+            if (!panels.some((panel) => panel.dataset.panel === `${group}:${id}`)) {
+                return;
+            }
+
+            panels.forEach((panel) => {
+                panel.hidden = panel.dataset.panel !== `${group}:${id}`;
+            });
+            all("[data-tab]")
+                .filter((tab) => tab.closest("[data-tabs]").dataset.tabs === group)
+                .forEach((tab) => {
+                    tab.setAttribute("aria-selected", String(tab.dataset.tab === id));
+                });
+            state.tabs[group] = id;
+        }
+
+        function setOpen(id, isOpen) {
+            all("[data-toggle]")
+                .filter((button) => button.dataset.toggle === id)
+                .forEach((button) => {
+                    button.setAttribute("aria-expanded", String(isOpen));
+                });
+            all("[data-region]")
+                .filter((region) => region.dataset.region === id)
+                .forEach((region) => {
+                    region.hidden = !isOpen;
+                });
+            state.open[id] = isOpen;
+        }
+
+        function showProgress() {
+            const boxes = all("[data-check]");
+
+            if (boxes.length === 0) {
+                return;
+            }
+
+            const done = boxes.filter((box) => box.checked).length;
+
+            root.style.setProperty("--w-p", `${Math.round((done / boxes.length) * 100)}%`);
+            all('[data-progress="count"]').forEach((node) => {
+                node.textContent = `${done}/${boxes.length}`;
+            });
+        }
+
+        function setOutcome(value) {
+            const known = all("[data-when]").some((node) => node.dataset.when === value);
+
+            state.outcome = known ? value : "pending";
+            all("[data-when]").forEach((node) => {
+                node.hidden = node.dataset.when !== state.outcome;
+            });
+        }
+
+        function copyWithSelection(text) {
+            const area = document.createElement("textarea");
+            let copied = false;
+
+            area.value = text;
+            area.setAttribute("readonly", "");
+            area.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+            root.appendChild(area);
+            area.select();
+
+            try {
+                copied = document.execCommand("copy");
+            } catch (error) {
+                copied = false;
+            }
+
+            area.remove();
+
+            return copied;
+        }
+
+        function copyText(text) {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                return navigator.clipboard.writeText(text).then(
+                    () => true,
+                    () => copyWithSelection(text),
+                );
+            }
+
+            return Promise.resolve(copyWithSelection(text));
+        }
+
+        function copyFrom(button) {
+            const source = all("[data-copy-src]").find(
+                (node) => node.dataset.copySrc === button.dataset.copy,
+            );
+            const label = button.textContent;
+
+            if (!source || button.dataset.busy) {
+                return;
+            }
+
+            button.dataset.busy = "1";
+            copyText(source.textContent).then((copied) => {
+                button.textContent = copied ? LABELS.copied : LABELS.copyFailed;
+                setTimeout(() => {
+                    button.textContent = label;
+                    delete button.dataset.busy;
+                }, 1400);
+            });
+        }
+
+        /** Draws the card from the data, then puts back what the owner had picked. */
+        function draw() {
+            root.innerHTML = view(DATA);
+            Object.keys(state.tabs).forEach((group) => selectTab(group, state.tabs[group]));
+            Object.keys(state.open).forEach((id) => setOpen(id, state.open[id] === true));
+            all("[data-check]").forEach((box) => {
+                if (typeof state.checks[box.dataset.check] === "boolean") {
+                    box.checked = state.checks[box.dataset.check];
+                }
+            });
+            setOutcome(state.outcome);
+            showProgress();
+        }
+
+        root.addEventListener("click", (event) => {
+            const target = event.target.closest(
+                "[data-tab], [data-toggle], [data-copy], [data-outcome]",
+            );
+
+            if (!target || !root.contains(target)) {
+                return;
+            }
+
+            if (target.dataset.tab) {
+                selectTab(target.closest("[data-tabs]").dataset.tabs, target.dataset.tab);
+            } else if (target.dataset.toggle) {
+                setOpen(target.dataset.toggle, target.getAttribute("aria-expanded") !== "true");
+            } else if (target.dataset.copy) {
+                copyFrom(target);
+
+                return;
+            } else {
+                if (target.dataset.propose && api) {
+                    api.proposeAction(target.dataset.propose);
+                }
+
+                setOutcome(target.dataset.outcome);
+            }
+
+            save();
+        });
+
+        root.addEventListener("change", (event) => {
+            const box = event.target;
+
+            if (!box.dataset || !box.dataset.check) {
+                return;
+            }
+
+            state.checks[box.dataset.check] = box.checked;
+            showProgress();
+            save();
+        });
+
+        addEventListener("nadi-widget-data", (event) => {
+            DATA = event.detail ?? SAMPLE;
+            draw();
+        });
+
+        draw();
+    })();
+</script>

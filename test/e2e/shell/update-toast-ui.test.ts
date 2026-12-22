@@ -314,7 +314,7 @@ test(
             `document.querySelector('${advisory} pre').textContent`,
         );
 
-        assert.match(promptText, /Do not edit[^]*bot_delegate/);
+        assert.match(promptText, /Reply in your owner's language[^]*Proactivity v2/);
         await page.click({ selector: `${advisory} .server-update-buttons button:last-child` });
         await until(
             async () =>
@@ -333,7 +333,7 @@ test(
         );
         assert.match(
             await page.evaluate(`localStorage.getItem("${dismissedKey}")`),
-            /orchestration-unification-0\.16/,
+            /setup-review-0\.17/,
         );
         await page.press("Escape");
         await assertSettingsClosed();

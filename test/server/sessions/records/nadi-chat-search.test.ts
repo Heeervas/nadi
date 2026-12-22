@@ -324,7 +324,13 @@ test("only absent mode selects legacy, even after reset and optional argument no
         assert.doesNotMatch(await call(id, { query, mode }, true), /stored-only/);
     }
 
-    await call(id, { mode: "read", query }, true);
+    const rejected = await call(id, { mode: "read", query }, true);
+    const allowed = /Expected fields: ([\w, ]+)/.exec(rejected)?.[1];
+    const { tools } = await (await app.conversation(id)).agent(context);
+    const search = tools.find(({ name }) => name === "chat_search")!;
+
+    assert.ok(allowed);
+    assert.ok(search.description.includes(`"read":${JSON.stringify(allowed.split(", "))}`));
     await call(id, { mode: "search" }, true);
     await call(id, { query, cursor: 1 }, true);
     assert.deepEqual((await page(id, { mode: "search", query, kind: "user" })).hits, []);

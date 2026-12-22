@@ -6,6 +6,7 @@ import { parseArgs } from "node:util";
 import { Minimatch } from "minimatch";
 import { checkNodeVersion, checkTmpdir } from "../tmpdir-check.ts";
 import { isPrivateCheckout } from "./private-checkout.ts";
+import { coverageSummary } from "./test-classify.ts";
 
 type Policy = {
     baseline: string[];
@@ -190,10 +191,16 @@ function runTests(files: string[], full: boolean) {
     // Full runs must use the coordinator's machine-wide lock, never the scoped runner.
     const args = full ? [] : ["scripts/validation/run-tiered.mjs", "--", ...files];
     // Node's compile cache: each test file's process compiles the whole server again, about twice as fast with it.
-    const env = {
+    const env: NodeJS.ProcessEnv = {
         ...process.env,
         NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE ?? "/tmp/nadi-node-compile-cache",
     };
+
+    if (full) {
+        console.log(coverageSummary(files, "full"));
+        env.NADI_FULL_COVERAGE_REPORTED = "1";
+    }
+
     const result = spawnSync(runner, args, { stdio: "inherit", env });
 
     if (result.error) {

@@ -23,6 +23,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     dbus-x11 \
     hsetroot \
     xdotool \
+    x11-utils \
+    at-spi2-core \
+    python3-pyatspi \
+    libatk-adaptor \
     scrot \
     xterm \
     chromium \
@@ -89,12 +93,12 @@ RUN set -eux; \
   tar -xzf "$archive" -C /usr/local/bin --strip-components=2 "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh"; \
   rm -f "$archive"; \
   gh --version
-# SHA-256 pins from https://nodejs.org/dist/v26.13.1/SHASUMS256.txt
-ARG NODE_VERSION=26.13.1
+# SHA-256 pins from https://nodejs.org/dist/v26.15.1/SHASUMS256.txt
+ARG NODE_VERSION=26.15.1
 RUN set -eux; \
   case "$TARGETARCH" in \
-    amd64) node_arch=x64; node_sha256=5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864 ;; \
-    arm64) node_arch=arm64; node_sha256=89e1853138db51e8b82d3e98ba9c0d3f2956a28e5e55ea1b7e12d25aae92d5dd ;; \
+    amd64) node_arch=x64; node_sha256=382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae ;; \
+    arm64) node_arch=arm64; node_sha256=47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420 ;; \
     *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
   esac; \
   archive="$(mktemp)"; \
@@ -109,6 +113,7 @@ WORKDIR /opt/nadi/camofox-source
 COPY camofox-source/extensions/camofox/dependencies.ts extensions/camofox/
 COPY camofox-source/extensions/camofox/installer/ extensions/camofox/installer/
 COPY camofox-source/extensions/camofox/computer/bake.ts extensions/camofox/computer/
+COPY src/npm-cli.ts /opt/nadi/npm-cli.ts
 RUN node extensions/camofox/computer/bake.ts && chmod -R go-w /opt/nadi/camofox
 
 FROM base AS camofox-source
@@ -165,6 +170,7 @@ COPY --chown=0:0 nadi-skills/ /opt/nadi-skills/
 # Images built before the context kept folder modes had 0700 folders here; a changed recipe rebuilds them.
 RUN chmod -R a+rX /opt/nadi/app-home /opt/nadi-app-skills /opt/nadi-skills
 COPY --chmod=755 cdp-bridge.py /opt/nadi/cdp-bridge.py
+COPY --chmod=755 desktop-tree.py /opt/nadi/desktop-tree.py
 COPY --chmod=755 nadi-browser /usr/local/bin/nadi-browser
 COPY fluxbox/ /etc/nadi/fluxbox/
 COPY --chmod=644 profile.d/homebrew.sh /etc/profile.d/homebrew.sh
@@ -173,7 +179,7 @@ COPY --chmod=644 profile.d/homebrew.sh /etc/profile.d/homebrew.sh
 RUN mkdir -p /etc/chromium/policies/managed
 COPY --chmod=644 browser-policy.json /etc/chromium/policies/managed/nadi-browser.json
 # Strip CR so the shebang works even from a CRLF checkout (rakazo does the same).
-RUN sed -i 's/\r$//' /opt/nadi/start.sh /opt/nadi/cdp-bridge.py /usr/local/bin/nadi-browser /etc/profile.d/homebrew.sh
+RUN sed -i 's/\r$//' /opt/nadi/start.sh /opt/nadi/cdp-bridge.py /opt/nadi/desktop-tree.py /usr/local/bin/nadi-browser /etc/profile.d/homebrew.sh
 # Chats made before the rename keep /home/noid as their working folder.
 RUN ln -s /home/nadi /home/noid
 LABEL nadi.computer.camofox="1"

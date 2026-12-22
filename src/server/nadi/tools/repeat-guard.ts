@@ -94,7 +94,9 @@ function stable(value: unknown): string {
 }
 
 /** The call with the digits in its text arguments blanked: numbered calls are one shape, pages of a read are not. */
-const shapeOf = (name: string, args: unknown) => `${name}:${stable(blankDigits(args))}`;
+const keyOf = (name: string, args: unknown) => `${name}:${stable(normalizeArgs(name, args))}`;
+const shapeOf = (name: string, args: unknown) =>
+    `${name}:${stable(blankDigits(normalizeArgs(name, args)))}`;
 
 function blankDigits(value: unknown): unknown {
     if (typeof value === "string") {
@@ -112,6 +114,54 @@ function blankDigits(value: unknown): unknown {
     }
 
     return value;
+}
+
+const OBS_TOOLS = new Set(["browser", "desktop"]);
+const OBS_TRAILING =
+    /(^|\n)Observation: [bd]\d+(?=$|\n(?:Console errors and dialogs during this call:[\s\S]*\n)?Page: )/;
+const OBS_BARRIER =
+    /(Stale observation: previous state change \()Observation: [bd]\d+(\) requires a fresh (?:snapshot or screenshot|screenshot) or explicit )obsId: [bd]\d+/g;
+const OBS_INSPECT = /^(Inspect )Observation: [bd]\d+( or take a fresh )/gm;
+
+/** Strip server-generated observation IDs so rotating obsId values do not defeat repeat detection. */
+function normalizeArgs(tool: string, args: unknown): unknown {
+    if (!OBS_TOOLS.has(tool) || args === null || typeof args !== "object" || Array.isArray(args)) {
+        return args ?? {};
+    }
+
+    const record = args as Record<string, unknown>;
+
+    if (!Object.hasOwn(record, "obsId")) {
+        return record;
+    }
+
+    const copy = { ...record };
+
+    delete copy.obsId;
+
+    return copy;
+}
+
+function normalizeObsText(text: string): string {
+    return text
+        .replace(OBS_TRAILING, "$1Observation: <obs>")
+        .replace(OBS_BARRIER, "$1Observation: <obs>$2obsId: <obs>")
+        .replace(OBS_INSPECT, "$1Observation: <obs>$2");
+}
+
+function normalizeOutput(tool: string, output: unknown): unknown {
+    if (!OBS_TOOLS.has(tool) || !Array.isArray(output)) {
+        return output ?? null;
+    }
+
+    return output.map((block) =>
+        block !== null &&
+        typeof block === "object" &&
+        (block as { type?: unknown }).type === "text" &&
+        typeof (block as { text?: unknown }).text === "string"
+            ? { ...block, text: normalizeObsText((block as { text: string }).text) }
+            : block,
+    );
 }
 
 /**
@@ -361,8 +411,8 @@ export function createRepeatGuard(app: NadiApp) {
                         return { block: refusal };
                     }
 
-                    const key = `${call.name}:${stable(call.arguments ?? {})}`;
-                    const shape = shapeOf(call.name, call.arguments ?? {});
+                    const key = keyOf(call.name, call.arguments);
+                    const shape = shapeOf(call.name, call.arguments);
 
                     // Another call of the same shape from the same answer: one step, already counted.
                     if (
@@ -420,7 +470,7 @@ export function createRepeatGuard(app: NadiApp) {
                     }
 
                     const streak = await streakOf(id, context);
-                    const written = JSON.stringify(result.output ?? null);
+                    const written = JSON.stringify(normalizeOutput(call.name, result.output));
                     const failed = result.isError === true;
                     const seen = fingerprint(written, failed);
 

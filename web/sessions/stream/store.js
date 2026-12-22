@@ -1,8 +1,43 @@
 // App state, the server connection, and API calls. Components read `store.state` and re-render on `store.subscribe`.
 import { onRoute, popRoute, pushRoute, routePath, routeUnder } from "../../shell/back.js";
+import {
+    cachedList,
+    classifyAncestry,
+    collectMemoryIds,
+    collectParentMap,
+    confirmedView,
+    createEvictionTracker,
+    createIdleDebounce,
+    createStoreSelectorHook,
+    emptyView,
+    evictedActiveAndRoomsPatch,
+    fitsDeviceRecord,
+    getGroupIndex as indexGroups,
+    getSessionIndex as indexSessions,
+    haveOfView,
+    keptSize as measureKeptSize,
+    newestOf as trimToNewest,
+    planSessionEviction,
+    readBrowserPreference,
+    reconcileSessions,
+    sentByRun,
+    shallowEqual,
+    stillMoving,
+    tidyDeviceCache,
+    uid,
+    viewForDisk,
+    viewFromDisk,
+    viewGoesOn,
+} from "./store-reactivity.js";
+import { panelChange, shelfChange, sheetChange } from "../settings/shelf-state.js";
 import { parentIdOf } from "../list/session-kind.js";
-import { sessionForest, unfolded } from "../list/session-tree.js";
-import { liveMessage } from "./live.js";
+import {
+    nextFoldState,
+    orderFromForest,
+    pruneWorkspaceCollapsed,
+    quietWorkspaceOrder,
+} from "../list/session-visibility.js";
+import { startActivityHeartbeat } from "./activity-heartbeat.js";
 import { cutWhole } from "../transcript/cut.js";
 import { fingerprint } from "../../text-hash.js";
 import * as disk from "../list/session-cache.js";
@@ -18,21 +53,11 @@ import {
     targetGroupId,
 } from "../target.js";
 import { SidebarSync } from "../list/sidebar-sync.js";
+import { drafts, uiState } from "./ui-state-sync.js";
+import { mergeView } from "./view-merge.js";
+import * as wake from "./wake.js";
 
-/** A random id. crypto.randomUUID only exists on https and localhost pages; plain-http network addresses lack it. */
-export function uid() {
-    if (typeof crypto.randomUUID === "function") {
-        return crypto.randomUUID();
-    }
-
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
+export { readBrowserPreference, uid };
 
 /** How many transcript rows a session shows when opened; "Show earlier messages" adds this many more. */
 export const TRANSCRIPT_ROWS = 60;
@@ -40,57 +65,12 @@ export const TRANSCRIPT_ROWS = 60;
 const TAB_KEY = "pocket.tab";
 const UNREAD_KEY = "nadi.unread";
 
-/** Opt-in compatibility read for renamed preferences only. A present canonical value, even a clear, wins. */
-export function readBrowserPreference(storage, key, legacyPrefix = "pocket.") {
-    return storage.getItem(key) ?? storage.getItem(legacyPrefix + key.slice("nadi.".length));
-}
-
-/** Instant paint before the first authenticated sidebar snapshot. */
-function cachedList(key) {
-    try {
-        const ids = JSON.parse(readBrowserPreference(localStorage, key) ?? "[]");
-
-        return Array.isArray(ids) ? ids : [];
-    } catch {
-        return [];
-    }
-}
-
 const TAB = sessionStorage.getItem(TAB_KEY) ?? uid();
 
 sessionStorage.setItem(TAB_KEY, TAB);
 
-const emptyView = () => ({
-    conversation: null,
-    entries: new Map(),
-    order: [],
-    live: { busy: false },
-    inbox: [],
-    agent: null,
-    stats: { cost: 0 },
-    approvals: [],
-    artifacts: [],
-    subagents: [],
-    authors: {},
-    reactions: {},
-    pins: [],
-    turns: { on: false, asks: [] },
-    decisions: {},
-    schedules: [],
-    scratches: null,
-    goal: null,
-    watch: null,
-    branch: null,
-    subagentsHeld: null,
-    delegations: [],
-    held: [],
-    /** The run of the server whose entries these are, and the one that may be kept and named (`have`), or null. */
-    run: null,
-    build: null,
-});
-
-/** Where this browser keeps the sessions whose linked sessions are folded away (`toggleFoldedLinked`). */
-const FOLDED_LINKED_KEY = "nadi.foldedLinked";
+/** Where this browser keeps the sessions whose linked sessions are expanded (`toggleLinkedFold`). */
+const EXPANDED_LINKED_KEY = "nadi.expandedLinked";
 
 export const store = {
     state: {
@@ -117,8 +97,10 @@ export const store = {
         unread: cachedList(UNREAD_KEY),
         collapsedBots: cachedList("nadi.collapsedBots"),
         ...readRoute(),
-        /** Sessions whose linked sessions are folded away in the list: this browser's choice (`toggleFoldedLinked`). */
-        foldedLinked: readFoldedLinked(),
+        /** Sessions whose linked sessions are explicitly expanded in quiet views (`toggleLinkedFold`). */
+        expandedLinked: readExpandedLinked(),
+        /** Ephemeral manual collapse overrides (`{ [id]: actionableSig | "" }`). */
+        collapsedLinked: {},
         view: emptyView(),
         ...peopleFor(routeConversation()),
         history: null,
@@ -138,6 +120,8 @@ export const store = {
         chatQuote: null,
         /** Text to put into the message box to Pi: `{ text, n }`, picked up by the composer. */
         composerInsert: null,
+        /** A conversation whose own draft `prefillComposer` added to: `{ id, n }`, for its box if shown. */
+        composerPrefill: null,
         /** Pi's prompt templates for a conversation's folder: `{ conversationId, at, list }`. */
         templates: null,
         templatesRev: 0,
@@ -199,6 +183,8 @@ export const store = {
         peopleAsk: { tab: null, highlight: null, n: 0 },
         /** The Appearance panel (`look-panel.js`): `{ kind: "bot", id }` or `{ kind: "me" }`, or null when closed. */
         lookPanel: null,
+        shelfOpen: false,
+        shelfTab: null,
         /** First-run setup state (`web/onboarding/state.js`), owner-only. */
         onboarding: {
             supported: false,
@@ -211,6 +197,8 @@ export const store = {
             omSessionId: null,
             omModel: null,
         },
+        /** Bumped only on explicit empty-patch redraws (`store.set({})`) for external module caches. */
+        redrawRev: 0,
     },
     listeners: new Set(),
     /**
@@ -219,8 +207,21 @@ export const store = {
      */
     set(patch) {
         const change = typeof patch === "function" ? patch(this.state) : patch;
+        const next = { ...this.state, ...change };
 
-        this.state = { ...this.state, ...change };
+        if (!change || Object.keys(change).length === 0) {
+            next.redrawRev = (this.state.redrawRev ?? 0) + 1;
+        }
+
+        if (change && ("sessions" in change || "unread" in change || "peekSeen" in change)) {
+            const pruned = pruneWorkspaceCollapsed(next, workspaceAttention);
+
+            if (pruned) {
+                next.collapsedLinked = pruned;
+            }
+        }
+
+        this.state = next;
 
         for (const listener of this.listeners) {
             listener(this.state);
@@ -231,7 +232,27 @@ export const store = {
 
         return () => this.listeners.delete(listener);
     },
+    /** Subscribe to a derived slice of `store.state`; fires only when `eq(prev, next)` is false. */
+    select(selector, listener, eq = Object.is) {
+        let current = selector(this.state);
+
+        return this.subscribe((state) => {
+            const next = selector(state);
+
+            if (!eq(current, next)) {
+                const prev = current;
+
+                current = next;
+                listener(next, prev, state);
+            }
+        });
+    },
 };
+
+export { planSessionEviction, reconcileSessions, shallowEqual, stillMoving };
+export const useStoreSelector = createStoreSelectorHook(store);
+export const getSessionIndex = (sessions = store.state.sessions) => indexSessions(sessions);
+export const getGroupIndex = (groups = store.state.groups) => indexGroups(groups);
 
 // ─── Marked-unread sessions ──────────────────────────────────────
 
@@ -306,68 +327,35 @@ export function sessionBot(id = store.state.conversationId, state = store.state)
     return state.sessions.find((session) => session.id === id)?.bot;
 }
 
-/**
- * Sessions in "workspace" order, as Alt+1…9 and the rail number them: pinned ones first (in the order they were
- * pinned), then the rest, newest first, each followed by the linked sessions under it, as the list shows them
- * (`session-tree.js`). Archived sessions are left out.
- */
+let workspaceAttention = () => false;
+
+/** Register canonical hot/attention predicate from `session-state.js` without an import cycle. */
+export function registerWorkspaceAttention(fn) {
+    workspaceAttention = fn;
+}
+
+/** Workspace shortcut order (Alt+1…9): shares quiet delegation visibility, default-folding, and recency (M2, N3). */
 export function workspaceOrder(state = store.state) {
-    // Linked sessions folded away are out of the order too: the numbers and Alt+arrows follow what shows.
-    return orderOf(state, foldsNow(state));
+    return quietWorkspaceOrder(state, workspaceAttention, holdsOpen(state));
 }
 
-/**
- * Every session that is not archived, in workspace order, folded ones too: for finding a session (the launcher), where a
- * fold must not hide one that waits.
- */
+/** Every non-archived session in workspace order, unfiltered and unfolded (Ctrl+K launcher). */
 export function sessionOrder(state = store.state) {
-    return orderOf(state, new Set());
-}
-
-/** Sessions in workspace order, with the linked sessions under `folds` left out. */
-function orderOf(state, folds) {
-    // A Group's rooms are reached from the Groups lens: they never take a workspace number.
-    const active = state.sessions.filter(
-        (session) => !session.archived && session.groupRoom === undefined,
+    return orderFromForest(
+        state.sessions.filter((s) => !s.archived && s.groupRoom === undefined),
+        state,
+        new Set(),
     );
-    const { roots, rows } = sessionForest(active, { pinned: state.pinned });
-    const family = (root) => unfolded(rows.get(root.id), folds).map((row) => row.session);
-    const pinned = state.pinned.map((id) => roots.find((root) => root.id === id)).filter(Boolean);
-
-    return [
-        ...pinned.flatMap(family),
-        ...roots.filter((root) => !pinned.includes(root)).flatMap(family),
-    ];
 }
 
-function readFoldedLinked() {
+function readExpandedLinked() {
     try {
-        const kept = JSON.parse(
-            readBrowserPreference(localStorage, FOLDED_LINKED_KEY, "noid.") ?? "[]",
-        );
+        const kept = JSON.parse(localStorage.getItem(EXPANDED_LINKED_KEY) ?? "[]");
 
         return Array.isArray(kept) ? kept.filter((id) => Number.isSafeInteger(id)) : [];
     } catch {
         return [];
     }
-}
-
-/**
- * The folds that apply now: a session whose linked sessions are folded, but not one above the open session, which
- * always shows.
- */
-export function foldsNow(state = store.state) {
-    const folds = new Set(state.foldedLinked);
-
-    if (folds.size === 0) {
-        return folds;
-    }
-
-    for (const id of holdsOpen(state)) {
-        folds.delete(id);
-    }
-
-    return folds;
 }
 
 /** The last `holdsOpen` answer, for the sessions and open session it was for: the list asks on every draw. */
@@ -395,32 +383,28 @@ export function holdsOpen(state = store.state) {
     return above;
 }
 
-/** Fold a session's linked sessions away in the list, or show them again; kept for this browser, its other tabs too. */
-export function toggleFoldedLinked(id) {
-    const known = new Set(store.state.sessions.map((session) => session.id));
-    // Sessions that are gone are let go of as the choice is saved; noid: only once the list is in, so a fold made
-    // before it arrives keeps the others.
-    const next = store.state.foldedLinked.filter(
-        (each) => each !== id && (!store.state.sessionsLoaded || known.has(each)),
+/** Toggle linked-tree fold for `id`, persisting explicit quiet-view expansions across tabs. */
+export function toggleLinkedFold(id, options = {}) {
+    const { expandedLinked, collapsedLinked, persistExpanded } = nextFoldState(
+        store.state,
+        id,
+        options,
     );
 
-    if (!store.state.foldedLinked.includes(id)) {
-        next.push(id);
+    if (persistExpanded) {
+        try {
+            localStorage.setItem(EXPANDED_LINKED_KEY, JSON.stringify(expandedLinked));
+        } catch {
+            // Storage refused (a private window): the choice holds until the page reloads.
+        }
     }
 
-    try {
-        localStorage.setItem(FOLDED_LINKED_KEY, JSON.stringify(next));
-    } catch {
-        // Storage refused (a private window): the fold holds until the page reloads.
-    }
-
-    store.set({ foldedLinked: next });
+    store.set({ expandedLinked, collapsedLinked });
 }
 
-// Another tab of this browser folded or unfolded: this one follows.
 addEventListener("storage", (event) => {
-    if (event.key === FOLDED_LINKED_KEY || event.key === "noid.foldedLinked") {
-        store.set({ foldedLinked: readFoldedLinked() });
+    if (event.key === EXPANDED_LINKED_KEY) {
+        store.set({ expandedLinked: readExpandedLinked() });
     }
 });
 
@@ -742,7 +726,9 @@ function endSignIn() {
         // What this browser kept of this person's sessions goes with their sign-in, and nothing saves it again: not a save
         // of this tab still to come, nor one of the other tabs, which hear of it through the storage event.
         deviceCacheStopped = true;
+        storeJSON(DEVICE_OWNER_KEY, null);
         sidebar.identify(null);
+        uiState.reset(true);
 
         try {
             localStorage.setItem(SIGNED_OUT_KEY, String(Date.now()));
@@ -874,60 +860,40 @@ function trimKept() {
     }
 }
 
-/** What a kept view takes, as JSON: its entries, its order's ids, and the rest of the view (authors grows with it). */
-function keptSize(view) {
-    const { entries, order, ...rest } = view;
-    let size = order.length * 8 + JSON.stringify(rest).length;
-
-    for (const entry of entries.values()) {
-        let each = entrySizes.get(entry);
-
-        if (each === undefined) {
-            each = JSON.stringify(entry).length;
-            entrySizes.set(entry, each);
-        }
-
-        size += each;
-    }
-
-    return size;
-}
-
-/** Entries a view keeps when it is left: at most this many of the newest, which is still more than it opens with. */
 const KEPT_PER_SESSION = 1500;
+const keptSize = (view) => measureKeptSize(view, entrySizes);
+const newestOf = (view) => trimToNewest(view, KEPT_PER_SESSION);
+const evictions = createEvictionTracker();
+const evictionToken = (id) => evictions.token(id);
+const bumpEviction = (id) => evictions.bump(id);
 
-/** The view with only its newest entries (`KEPT_PER_SESSION`), or as it is when it has no more. */
-function newestOf(view) {
-    if (view.entries.size <= KEPT_PER_SESSION) {
-        return view;
-    }
-
-    const entries = new Map();
-
-    for (const id of view.order.slice(-KEPT_PER_SESSION)) {
-        const entry = view.entries.get(id);
-
-        if (entry !== undefined) {
-            entries.set(id, entry);
-        }
-    }
-
-    return { ...view, entries };
-}
+const clearTrimming = () => (clearTimeout(trimming), (trimming = undefined));
 
 /**
- * Forget every view this tab kept, here and on the device, and keep the one it shows from being kept or named (`build`
- * null, as for a view mixed from two runs): this person's access changed (a role, the sessions shared with them),
- * another person signed in, the server started again, or a session left the list. Until the server answers again, a
- * kept view could show what they may no longer see.
+ * Forget the views in this tab's memory: another run of the server may give their ids to other entries. The device's
+ * copies stay, to show once the server confirms what they hold (`unverified`), as does the view shown.
  */
-function forgetKept() {
+function forgetMemory() {
+    evictions.bumpAll();
+    clearTrimming();
+    savingShown.cancel();
     keptViews.clear();
+    unverified = preread = null;
     arrivingScroll = undefined;
     unsaved.clear();
     lastSaved = null;
     // A read ahead from the device that is under way keeps nothing it read before this.
     warmedFor = null;
+}
+
+/**
+ * Forget every view this tab kept, here and on the device, and keep the one it shows from being kept or named (`build`
+ * null, as for a view mixed from two runs): this person's access changed (a role, the sessions shared with them),
+ * another person signed in, the server keeps sessions off devices, or a session left the list. Until the server answers
+ * again, a kept view could show what they may no longer see.
+ */
+function forgetKept() {
+    forgetMemory();
     void disk.clear().catch(() => {});
 
     const { view, rooms } = store.state;
@@ -939,6 +905,76 @@ function forgetKept() {
     );
 
     store.set({ view: { ...view, build: null }, rooms: forgotten });
+}
+
+/**
+ * Show nothing of the chats on screen until the server sends them again: what they hold was another person's, or this
+ * one's under other rights. The rooms stay followed (`watched`), each empty; one gone stays so (`sendWatch`).
+ */
+function clearShown() {
+    synced = null;
+    store.set(({ conversationId, rooms }) => ({
+        view: emptyView(),
+        history: null,
+        transcriptFrom: null,
+        ...peopleFor(conversationId),
+        rooms: Object.fromEntries(
+            Object.entries(rooms).map(([id, { missing }]) => [id, { ...NO_ROOM, missing }]),
+        ),
+    }));
+}
+
+function evictRoomsAndActive(evictIds) {
+    const { activeRemoved, patch } = evictedActiveAndRoomsPatch(store.state, evictIds);
+
+    if (activeRemoved) {
+        savingShown.cancel();
+        lastSaved = null;
+        arrivingScroll = undefined;
+    }
+
+    if (patch.view !== undefined || patch.rooms !== undefined) {
+        store.set(patch);
+    }
+}
+
+function evictKept(evictIds, listedIds, parentMap) {
+    unverified = evictIds.has(unverified?.id) ? null : unverified;
+
+    for (const id of evictIds) {
+        bumpEviction(id);
+        keptViews.delete(id);
+        unsaved.delete(id);
+        subagentOf.delete(id);
+    }
+
+    evictRoomsAndActive(evictIds);
+
+    if (typeof indexedDB !== "undefined") {
+        void disk
+            .drop(
+                (info) =>
+                    evictIds.has(info.id) ||
+                    classifyAncestry(info.id, listedIds, evictIds, parentMap) !== "listed",
+            )
+            .catch(() => {});
+    }
+}
+
+function reconcileKeptOnSessions(before, incoming) {
+    if (before === incoming || before.length === 0) {
+        return;
+    }
+
+    const parentMap = collectParentMap(subagentOf, keptViews, store.state);
+    const memoryIds = collectMemoryIds(keptViews, unsaved, store.state);
+    const plan = planSessionEviction(before, incoming, { parentMap, memoryIds });
+
+    if (plan.mode === "forget") {
+        forgetKept();
+    } else if (plan.mode === "selective") {
+        evictKept(plan.evictIds, plan.listedIds, parentMap);
+    }
 }
 
 /** The view this tab kept of a session, taken out to show (it is kept again when the tab leaves), or an empty one. */
@@ -966,18 +1002,23 @@ addEventListener("storage", (event) => {
     if (event.key === SIGNED_OUT_KEY) {
         deviceCacheStopped = true;
         sidebar.identify(null);
+        uiState.reset(false);
     }
 });
 
 // The server no longer knows this browser's sign-in (it expired, or the owner took it back): what it kept goes too, as at
 // a sign-out. Signing in again loads the page anew.
-store.subscribe((state) => {
-    if (state.me === null && !deviceCacheStopped) {
-        deviceCacheStopped = true;
-        keptViews.clear();
-        void disk.clear().catch(() => {});
-    }
-});
+store.select(
+    (state) => state.me === null,
+    (signedOut) => {
+        if (signedOut && !deviceCacheStopped) {
+            deviceCacheStopped = true;
+            storeJSON(DEVICE_OWNER_KEY, null);
+            forgetMemory();
+            void disk.clear().catch(() => {});
+        }
+    },
+);
 
 /** Whether this browser keeps sessions on the device: the server allows it (`PI_POCKET_SESSION_CACHE`), and it can. */
 const onDevice = () =>
@@ -997,22 +1038,35 @@ let lastSaved = null;
 /** Save a kept session on the device: `kept` as `keptRecord` makes it. A failure keeps nothing there, which is fine. */
 async function saveToDevice(kept) {
     const me = store.state.me;
+    const id = kept.view.conversation?.id;
 
-    if (!onDevice() || !me) {
+    if (id === undefined || !onDevice() || !me || !keepable(kept.view)) {
         return;
     }
 
+    const token = evictionToken(id);
+
     kept.size ??= keptSize(kept.view);
+
+    if (evictionToken(id) !== token) {
+        return;
+    }
 
     try {
         await disk.save(
-            kept.view.conversation.id,
+            id,
             { format: KEPT_FORMAT, view: viewForDisk(kept.view) },
             { owner: ownerOf(me), build: kept.view.build, size: kept.size },
             DEVICE_CHARS,
         );
     } catch {
         // Storage full, refused, or closed: the next save tries again.
+        return;
+    }
+
+    // Evicted or forgotten while the write was in flight: drop immediately so it can never be resurrected in IDB.
+    if (evictionToken(id) !== token && typeof indexedDB !== "undefined") {
+        void disk.drop((info) => info.id === id).catch(() => {});
     }
 }
 
@@ -1036,23 +1090,19 @@ function saveShown() {
     void saveToDevice(keptRecord(view));
 }
 
-let savingShown;
+const savingShown = createIdleDebounce(saveShown, 3000, 2000);
 let savedFor = null;
 
 // A few seconds after the shown session last changed, and as the page goes to the background, where a phone may close it.
-store.subscribe((state) => {
-    if (state.view !== savedFor) {
-        savedFor = state.view;
-        clearTimeout(savingShown);
-        savingShown = setTimeout(
-            () =>
-                typeof requestIdleCallback === "function"
-                    ? requestIdleCallback(saveShown, { timeout: 2000 })
-                    : saveShown(),
-            3000,
-        );
-    }
-});
+store.select(
+    (state) => state.view,
+    (view) => {
+        if (view !== savedFor) {
+            savedFor = view;
+            savingShown.schedule();
+        }
+    },
+);
 document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
         saveShown();
@@ -1069,54 +1119,67 @@ document.addEventListener("visibilitychange", () => {
  */
 const DEVICE_WAIT_MS = 400;
 
+/** Whose sessions the device keeps (`ownerOf`), as the last hello said: nobody else's is named before the next one. */
+const DEVICE_OWNER_KEY = "nadi.deviceOwner";
+
 /**
- * A session the device kept, as `keptView` gives one from memory, if it is this person's, from this run of the server,
- * and the session still shown: undefined otherwise. The server still checks that the person may see it, and says it is
- * missing if not. A device slow to answer counts as nothing kept, and what it brings after is not used: the server
- * sends the whole view by then.
+ * What the device kept of the session shown, from another run of the server or before any hello (`{ id, found }`). Its
+ * rows are never drawn from here: the connection names their content (`have`), and only the server's view, once it says
+ * that this person may see them and that they are still so (`confirmedView`), brings them in.
  */
-async function deviceView(id) {
-    if (!onDevice() || !store.state.me) {
-        return undefined;
+let unverified = null;
+
+/** The session a press on its row read from the device, for the switch about to come: `{ id, token, found }`. */
+let preread = null;
+
+/** Read a session from the device as its row is pressed: only this browser's storage, into memory, and never drawn. */
+export function prefetchDevice(id) {
+    if (!onDevice() || id === store.state.conversationId || keptViews.has(id)) {
+        return;
     }
 
-    const late = Symbol("late");
+    if (preread?.id !== id) {
+        const read = { id, token: evictionToken(id), found: readDevice(id, false) };
+
+        preread = read;
+        // A press that opened nothing (a scroll) holds nothing for long.
+        setTimeout(() => preread === read && (preread = null), 5000);
+    }
+}
+
+/** What the device kept of a session, unchecked: undefined if nothing, it cannot be read, or it is slow to answer. */
+async function deviceRecord(id) {
+    const token = evictionToken(id);
+    const read = preread?.id === id && preread.token === token ? preread.found : readDevice(id);
     let timer;
+
+    preread = null;
     const found = await Promise.race([
-        readDevice(id),
+        read,
         new Promise((resolve) => {
-            timer = setTimeout(resolve, DEVICE_WAIT_MS, late);
+            timer = setTimeout(resolve, DEVICE_WAIT_MS);
         }),
     ]);
 
     clearTimeout(timer);
 
-    return found === late ? undefined : adopt(id, found);
+    return evictionToken(id) === token ? found : undefined;
 }
 
-/** What the device kept of a session, unchecked (`adopt` checks it): undefined if nothing, or it cannot be read. */
-function readDevice(id) {
+function readDevice(id, touch = true) {
     return typeof indexedDB === "undefined"
         ? Promise.resolve(undefined)
-        : disk.read(id).catch(() => undefined);
+        : disk.read(id, touch).catch(() => undefined);
 }
 
-/** Whether what the device kept of session `id` may be used: this person's, with the same rights, of this run. */
+/** Whether what the device kept of session `id` is this person's, with the same rights. */
 function usable(found, id) {
-    const { me, server } = store.state;
+    const { me } = store.state;
 
     return (
-        found !== undefined &&
         onDevice() &&
-        me != null &&
-        found.record?.format === KEPT_FORMAT &&
-        found.info.owner === ownerOf(me) &&
-        found.info.build === server?.build &&
-        found.record.view?.build === server.build &&
-        found.record.view.run === server.build &&
-        found.record.view.conversation?.id === id &&
-        found.record.view.entries instanceof Map &&
-        Array.isArray(found.record.view.order)
+        !!me &&
+        fitsDeviceRecord(found, id, { owner: ownerOf(me), format: KEPT_FORMAT })
     );
 }
 
@@ -1128,33 +1191,35 @@ const subagentOf = new Map();
 let subagentsSeen = null;
 let boardSeen = null;
 
-store.subscribe((state) => {
-    const { view, boardAgents } = state;
+store.select(
+    (s) => [s.view.conversation?.id, s.view.subagents, s.boardAgents],
+    ([conversationId, subagents, boardAgents]) => {
+        if (subagents !== subagentsSeen) {
+            subagentsSeen = subagents;
 
-    if (view.subagents !== subagentsSeen) {
-        subagentsSeen = view.subagents;
-
-        for (const agent of view.conversation == null ? [] : (view.subagents ?? [])) {
-            subagentOf.set(agent.conversationId, view.conversation.id);
+            for (const agent of conversationId == null ? [] : (subagents ?? [])) {
+                subagentOf.set(agent.conversationId, conversationId);
+            }
         }
-    }
 
-    if (boardAgents !== boardSeen) {
-        boardSeen = boardAgents;
+        if (boardAgents !== boardSeen) {
+            boardSeen = boardAgents;
 
-        for (const agent of boardAgents ?? []) {
-            subagentOf.set(agent.conversationId, agent.id);
+            for (const agent of boardAgents ?? []) {
+                subagentOf.set(agent.conversationId, agent.id);
+            }
         }
-    }
-});
+    },
+    shallowEqual,
+);
 
 /** Whether the session list has session `id`, or, for a subagent, the session it works for (a subagent's, in turn). */
 function listed(id) {
-    const { sessions } = store.state;
+    const { sessionsById } = getSessionIndex(store.state.sessions);
     const seen = new Set();
 
     for (let at = id; at !== undefined && !seen.has(at); at = subagentOf.get(at)) {
-        if (sessions.some((session) => session.id === at)) {
+        if (sessionsById.has(at)) {
             return true;
         }
 
@@ -1165,11 +1230,15 @@ function listed(id) {
 }
 
 /**
- * A session the device kept (`readDevice`), as `deviceView` gives it, once it is checked: over an empty view, so a field
- * that newer code added has its first value.
+ * Take what the device kept of the session shown (`deviceRecord`), if it is this person's: one from this run of the
+ * server shows at once, as `keptView` gives one from memory; any other waits, undrawn, for the server (`unverified`).
+ * The server still checks that the person may see it, and says it is missing if not. After a hello, this checks again
+ * what the page took before it knew whose it is.
  */
 function adopt(id, found) {
-    const { conversationId, view, sessionsLoaded } = store.state;
+    const { conversationId, view, sessionsLoaded, server } = store.state;
+
+    unverified = null;
 
     // Once the list is in, only a session it has, or a subagent of one: one it no longer has is not this person's to see.
     if (
@@ -1178,13 +1247,20 @@ function adopt(id, found) {
         view.conversation != null ||
         (sessionsLoaded && !listed(id))
     ) {
-        return undefined;
+        return;
     }
 
-    keptViews.set(id, { view: { ...emptyView(), ...found.record.view }, size: found.info.size });
-
-    return keptView(id);
+    if (sentByRun(found, server.build)) {
+        store.set({ view: viewFromDisk(found.record.view) });
+    } else {
+        unverified = { id, found };
+    }
 }
+
+const warmEntryUsable = (id, token, found) =>
+    evictionToken(id) === token && usable(found, id) && sentByRun(found, store.state.server.build);
+const canCommitWarmed = (id, token, listedNow) =>
+    id !== store.state.conversationId && evictionToken(id) === token && listedNow.has(id);
 
 /** Whose and which run's sessions `warmFromDevice` last read ahead, so it does so once for each. */
 let warmedFor = null;
@@ -1225,10 +1301,10 @@ async function warmFromDevice() {
     }
 
     // Only sessions the list has: one it no longer has is not this person's to see.
-    const listed = new Set(store.state.sessions.map((session) => session.id));
+    const { sessionsById: listedAtStart } = getSessionIndex(store.state.sessions);
 
     for (const info of infos
-        .filter((each) => listed.has(each.id))
+        .filter((each) => each.build === server.build && listedAtStart.has(each.id))
         .sort((a, b) => b.usedAt - a.usedAt)) {
         if (total + info.size > KEPT_CHARS) {
             break;
@@ -1251,6 +1327,7 @@ async function warmFromDevice() {
             return;
         }
 
+        const token = evictionToken(info.id);
         let found;
 
         try {
@@ -1259,10 +1336,11 @@ async function warmFromDevice() {
             return;
         }
 
-        if (usable(found, info.id)) {
+        if (warmEntryUsable(info.id, token, found)) {
             read.push([
                 info.id,
-                { view: { ...emptyView(), ...found.record.view }, size: found.info.size },
+                { view: viewFromDisk(found.record.view), size: found.info.size },
+                token,
             ]);
         }
     }
@@ -1272,13 +1350,14 @@ async function warmFromDevice() {
         return;
     }
 
-    // Before what the tab kept itself meanwhile, which is newer; never the one it shows.
+    // Before what the tab kept itself meanwhile, which is newer; never the one it shows, and never an evicted session.
     const own = [...keptViews];
+    const { sessionsById: listedNow } = getSessionIndex(store.state.sessions);
 
     keptViews.clear();
 
-    for (const [id, kept] of read) {
-        if (id !== store.state.conversationId) {
+    for (const [id, kept, token] of read) {
+        if (canCommitWarmed(id, token, listedNow)) {
             keptViews.set(id, kept);
         }
     }
@@ -1293,63 +1372,73 @@ async function warmFromDevice() {
 
 /** Drop what the device kept of one session (the server says it is missing, or it did not go on from what it had). */
 function dropFromDevice(id) {
+    bumpEviction(id);
+    unsaved.delete(id);
+    unverified = unverified?.id === id ? null : unverified;
+
     if (typeof indexedDB !== "undefined") {
         void disk.drop((info) => info.id === id).catch(() => {});
     }
 }
 
-/** Drop what the device kept that this server cannot use: another person's, older rights, or another run's. */
+/**
+ * Forget all that was kept on changes of identity or access; on a restart, what could show before the server checks it.
+ * True when who this is, or what they may see, changed: then what shows is gone too, before the hello is taken.
+ */
+function forgetAtHello({ me, server }, data) {
+    // `me` is null after a sign-in that ended, and undefined before a page's first hello.
+    const another = me !== undefined && (me === null || ownerOf(me) !== ownerOf(data.user));
+
+    if (another || (server?.deviceCache === true && data.server?.deviceCache !== true)) {
+        forgetKept();
+    } else if (server != null && data.server?.build !== server.build) {
+        forgetMemory();
+    }
+
+    if (another) {
+        clearShown();
+    }
+
+    return another;
+}
+
+/** Drop what the device kept that is not this person's to see now: another's, older rights', or all of it when off. */
 function tidyDevice(me, server) {
-    if (typeof indexedDB === "undefined") {
-        return;
+    tidyDeviceCache(disk, me, server, ownerOf);
+    storeJSON(DEVICE_OWNER_KEY, server?.deviceCache === true ? ownerOf(me) : null);
+}
+
+/** With the first list of a page: what another run left of sessions it does not have (deleted meanwhile) goes. */
+function tidyUnlisted() {
+    const { conversationId, server } = store.state;
+
+    if (typeof indexedDB !== "undefined") {
+        void disk
+            .drop(
+                ({ id, build }) => build !== server?.build && id !== conversationId && !listed(id),
+            )
+            .catch(() => {});
     }
-
-    if (server?.deviceCache !== true || !me) {
-        void disk.clear().catch(() => {});
-
-        return;
-    }
-
-    const owner = ownerOf(me);
-
-    void disk.drop((info) => info.owner !== owner || info.build !== server.build).catch(() => {});
 }
 
 /**
  * What this tab has of the session it shows, for the server (`have` in `/api/events`): the order's ids up to the last
- * one it has, as a fingerprint, and from where on it has their entries. The server checks it (`Room.push`), and then
- * leaves those out of the view it sends. Null with nothing to name.
+ * one it has and, from where on it has their entries, their content, as a fingerprint. The server checks it
+ * (`Room.push`), and then leaves those out of the view it sends. Null with nothing to name.
  */
-function haveOf(view, id = store.state.conversationId) {
-    // A light entry (`partial`) is not had: the server sends it whole after it, and would not if it were named.
-    if (
-        view.conversation?.id !== id ||
-        view.build == null ||
-        view.build !== store.state.server?.build ||
-        [...view.entries.values()].some((entry) => entry.partial)
-    ) {
-        return null;
-    }
+const haveOf = (view, id = store.state.conversationId) => haveOfView(view, id, loadedFrom);
 
-    const from = loadedFrom(view);
-    const count = view.order.length;
+/** The view to go on from in the open chat: what it shows, or what waits undrawn to be confirmed. */
+function heldView() {
+    const { view, conversationId } = store.state;
 
-    return from >= count
-        ? null
-        : `${from}.${count}.${fingerprint(view.order.join(","))}.${view.build}`;
+    return view.conversation == null && unverified?.id === conversationId
+        ? viewFromDisk(unverified.found.record.view)
+        : view;
 }
 
-/**
- * Whether a view that goes on from `orderFrom` goes on from what this tab has: the same session, with that much order.
- * A full one goes on from what this tab kept (`have`); an update from the order the tab has, all of it.
- */
 function goesOn(view, data) {
-    return (
-        view.conversation?.id === data.conversation.id &&
-        (data.full
-            ? view.run === store.state.server?.build && view.order.length >= data.orderFrom
-            : view.order.length === data.orderFrom)
-    );
+    return viewGoesOn(view, data, store.state.server?.build);
 }
 
 function applyView(data) {
@@ -1374,9 +1463,20 @@ function applyView(data) {
         return;
     }
 
-    // A view that goes on from what this tab kept must go on from what it has. If it does not, which should not happen,
-    // the session opens again from the start.
-    if (data.orderFrom !== undefined && !goesOn(store.state.view, data)) {
+    // What changed in a session whose view has not come yet (sent for an earlier visit): that view brings it.
+    if (!data.full && store.state.view.conversation?.id !== data.conversation.id) {
+        return;
+    }
+
+    // What waits to be confirmed counts only for the full view that says what of it holds (`kept`).
+    const held = data.full && data.kept ? heldView() : store.state.view;
+    const current = confirmedView(held, data, store.state.server?.build);
+
+    wake.viewed();
+
+    // An update must go on from what this tab has. If it does not (rights that changed since, which the hello told of, or
+    // a view forgotten or of another run), the session opens again from the start.
+    if (!goesOn(current, data)) {
         keptViews.delete(data.conversation.id);
         dropFromDevice(data.conversation.id);
         store.set({ view: emptyView() });
@@ -1387,13 +1487,14 @@ function applyView(data) {
 
     if (data.full) {
         synced = data.conversation.id;
+        unverified = null;
     }
 
-    store.set((state) => transcriptUpdate(state.view, data));
+    store.set(() => transcriptUpdate(current, data));
 }
 
-function transcriptUpdate(current, data, onMismatch) {
-    const view = mergeView(current, data, onMismatch);
+function transcriptUpdate(current, data, onMismatch = connect) {
+    const view = mergeView(current, data, store.state.server ?? {}, onMismatch);
     const first = view.order[0];
     const cut = first !== current.order[0] && view.entries.get(first)?.kind === "coldResume";
 
@@ -1514,13 +1615,15 @@ function applyRoomView(id, data) {
         return;
     }
 
-    if (data.orderFrom !== undefined && !goesOn(room.view, data)) {
+    const current = confirmedView(room.view, data, store.state.server?.build);
+
+    if (!goesOn(current, data)) {
         again();
 
         return;
     }
 
-    setUi(id, transcriptUpdate(room.view, data, again));
+    setUi(id, transcriptUpdate(current, data, again));
 }
 
 /**
@@ -1528,173 +1631,6 @@ function applyRoomView(id, data) {
  * kept, which may be old (pi-pocket f8b1fd22).
  */
 export const viewSynced = (id) => synced === id && store.state.view.conversation?.id === id;
-
-/** Which server run this view can name in its next `have` cursor. */
-function viewBuild(current, base, data, build, sameRun) {
-    if (!data.full) {
-        return base.build;
-    }
-
-    // A view this tab forgot (`forgetKept`) stays forgotten unless the server supplies a new order.
-    if (sameRun && current.build !== build && data.orderFrom === undefined) {
-        return null;
-    }
-
-    return build;
-}
-
-/**
- * A view after an update from the server: the full view, or what changed since the last one. A full view of the same
- * conversation, as after a reconnect, keeps the entries loaded before (`loadEarlier`): it brings only the newest.
- */
-function mergeView(current, data, onMismatch = connect) {
-    const same = current.conversation?.id === data.conversation.id;
-    const base = data.full || !same ? emptyView() : current;
-    const build = store.state.server?.build;
-    // Another run of the server may hold other entries under the same ids (another data folder, a restored backup): a
-    // full view from it keeps none of the entries the tab had.
-    const sameRun = same && current.run === build;
-
-    // Nothing came after what this tab kept (`have`): the same order and Map, as for an update that brings none.
-    const nothingNew =
-        data.full &&
-        same &&
-        data.orderFrom === current.order.length &&
-        data.order.length === 0 &&
-        data.entries.length === 0;
-    // Most updates while Pi writes bring no entries: the same Map then, so what is built from it (the transcript's rows)
-    // is not built again for each of them.
-    const unchanged =
-        nothingNew || (!data.full && same && data.entries.length === 0 && !data.order);
-    const entries = unchanged
-        ? current.entries
-        : new Map(data.full && sameRun ? current.entries : base.entries);
-
-    // A light one held from before (the tab left before the whole one came) goes: past the newest rows, the server
-    // counts it as sent, so only `loadEarlier` brings it whole, and it asks for what is missing.
-    if (data.full && sameRun && !unchanged) {
-        for (const [id, entry] of entries) {
-            if (entry.partial) {
-                entries.delete(id);
-            }
-        }
-    }
-
-    for (const entry of data.entries) {
-        // A light one (`partial`) does not replace the whole one this tab has, as after a reconnect: it is sent whole
-        // again right after.
-        const had = entries.get(entry.id);
-
-        if (entry.partial && had !== undefined && !had.partial) {
-            continue;
-        }
-
-        entries.set(entry.id, entry);
-    }
-
-    // Only the end of the order comes after what this tab kept (`have`): it goes on from `orderFrom`.
-    const order = nothingNew
-        ? current.order
-        : data.order === undefined
-          ? base.order
-          : data.orderFrom === undefined
-            ? data.order
-            : current.order.slice(0, data.orderFrom).concat(data.order);
-
-    if (data.order && !nothingNew) {
-        const keep = new Set(order);
-
-        for (const id of entries.keys()) {
-            if (!keep.has(id)) {
-                entries.delete(id);
-            }
-        }
-    }
-
-    return {
-        ...base,
-        conversation: data.conversation,
-        entries,
-        order,
-        run: data.full ? build : base.run,
-        build: viewBuild(current, base, data, build, sameRun),
-        live: mergeLive(base.live, data.live, onMismatch),
-        agent: data.agent,
-        stats: data.stats,
-        approvals: data.approvals,
-        // The server sends these again only when they change: a missing one keeps its last value.
-        inbox: data.inbox ?? base.inbox,
-        artifacts: data.artifacts ?? base.artifacts,
-        subagents: data.subagents ?? base.subagents,
-        authors: data.authors ?? base.authors,
-        reactions: data.reactions ?? base.reactions,
-        pins: data.pins ?? base.pins,
-        turns: data.turns ?? base.turns,
-        decisions: data.decisions ?? base.decisions,
-        schedules: data.schedules ?? base.schedules,
-        // Its Scratches, for the owner's button; null for anyone else and when there are none.
-        scratches: data.scratches === undefined ? base.scratches : data.scratches,
-        // No goal is null, which the server sends too: only a missing field keeps the last value.
-        goal: data.goal === undefined ? base.goal : data.goal,
-        // The session's PR watch, or null: the same.
-        watch: data.watch === undefined ? base.watch : data.watch,
-        ...activityStatus(base, data),
-        // What a Stop held out of the queue: it waits until someone sends it.
-        held: data.held ?? base.held,
-        // What the folder has checked out: `{ branch }` or `{ detached }`, and null outside a repository.
-        branch: data.branch === undefined ? base.branch : data.branch,
-    };
-}
-
-function activityStatus(base, data) {
-    return {
-        subagentsHeld: data.subagentsHeld === undefined ? base.subagentsHeld : data.subagentsHeld,
-        ...retainedViewLists(base, data, ["delegations", "preloadedSkills"]),
-    };
-}
-
-let reconnecting = false;
-
-/**
- * The live run from an update, whose message may come as what changed (`liveMessage`). One that does not fit what this
- * tab has, which should not happen, keeps the message as it was and connects again for a full view.
- */
-function mergeLive(current, live, onMismatch) {
-    if (live.generation?.message?.keep === undefined) {
-        return live;
-    }
-
-    const had = current.generation?.message;
-    let message = liveMessage(had, live.generation.message);
-
-    if (message === null) {
-        message = had;
-
-        // One batch of events may hold several such updates: connect once.
-        if (!reconnecting) {
-            reconnecting = true;
-            setTimeout(() => {
-                reconnecting = false;
-                onMismatch();
-            });
-        }
-    }
-
-    return { ...live, generation: { ...live.generation, message } };
-}
-
-/** The `moving` marks that a session list has not caught up with yet: it still shows those sessions where they were. */
-export function stillMoving(moving, sessions) {
-    const next = { ...moving };
-
-    for (const session of sessions) {
-        if (next[session.id] === Boolean(session.archived)) {
-            delete next[session.id];
-        }
-    }
-
-    return next;
-}
 
 /** Who hears extensions' events: `extension-ui.js`, which imports this module and so cannot be imported here. */
 const extensionListeners = new Set();
@@ -1722,26 +1658,38 @@ const sidebar = new SidebarSync({
 });
 
 export const editSidebar = (patch) => sidebar.edit(patch);
+uiState.configure({ api, readPreference: (key) => readBrowserPreference(localStorage, key) });
 
 addEventListener("storage", (event) => sidebar.storage(event.key));
+
+/** This person's drafts and viewed marks, fetched unless the server has what this tab last took; its own go either way. */
+function refreshUiState(user) {
+    if (store.state.me?.id !== user.id) {
+        return;
+    }
+
+    if (wake.unchanged("uiState")) {
+        uiState.flush();
+
+        return;
+    }
+
+    void wake.stamped("uiState", () => uiState.hello(user), Boolean);
+}
 
 /** What the server sends, by event name. Both transports deliver the same events. */
 const handlers = {
     hello: (data) => {
         const state = store.state;
 
-        // A server that started again may give the same ids to other entries; and this person's rights may have changed
-        // (a role, the sessions shared with them), or another person signed in: what this tab kept goes, and the view it
-        // shows is not kept when it leaves.
-        if (
-            (state.server != null && data.server?.build !== state.server.build) ||
-            (state.me && ownerOf(state.me) !== ownerOf(data.user))
-        ) {
-            forgetKept();
-        }
+        const another = forgetAtHello(state, data);
 
         tidyDevice(data.user, data.server);
+        wake.heardStamps(data.revs, ownerOf(data.user));
+        wake.connecting(state.conversationId !== null);
         sidebar.hello(data.user.id, data.sidebarLayout);
+        uiState.identify(data.user);
+        wake.afterView("uiState", () => refreshUiState(data.user));
 
         if (initialOpen) {
             initialOpen = false;
@@ -1763,13 +1711,20 @@ const handlers = {
             guard: data.guard,
             server: data.server,
             updateAvailable,
-            // Every theme folder (`theme.js`): an older server lists none.
             themeList: Array.isArray(data.themes) ? data.themes : [],
-            // This connection's id, which peek lists name (`peeks.js`). `GET /api/me` answers without one.
             ...groupConnection(state, data),
         });
 
-        // A new connection follows nothing yet.
+        // Said on a connection already open (`refreshUser`), no view follows: a new one brings what may show now.
+        if (another && state.streamId !== undefined) {
+            connect();
+
+            return;
+        }
+
+        adopt(unverified?.id, unverified?.found);
+        wake.afterView("hello", () => dispatchEvent(new CustomEvent("nadi:stream-hello")));
+
         if (data.connection !== undefined && watched.size > 0) {
             sendWatch();
         }
@@ -1777,19 +1732,15 @@ const handlers = {
         // The sessions used last, from the device into memory, once the page settles: after a reload they open at once.
         setTimeout(() => void warmFromDevice(), 1500);
     },
-    sessions: (sessions) => {
+    sessions: (incoming) => {
         const before = store.state.sessions;
 
-        // A session gone from the list (deleted, or no longer shared with this person): nothing kept stays, its
-        // subagents' views included, and the view shown is not kept when the tab leaves it, though the list may come
-        // before the server says it is missing (a reconnect) (pi-pocket 3cabe340).
-        if (sessions !== before) {
-            const listed = new Set(sessions.map((session) => session.id));
-
-            if (before.some((each) => !listed.has(each.id))) {
-                forgetKept();
-            }
-        }
+        // A session gone from the list (deleted, or no longer shared with this person): selectively evict the removed
+        // session(s) and their descendants from memory and IDB (falling back safely to `forgetKept()` on bulk drops or
+        // uncertain linkage), and prevent leaving an evicted active tab from saving it (pi-pocket 3cabe340).
+        reconcileKeptOnSessions(before, incoming);
+        const sessions = reconcileSessions(before, incoming);
+        const first = !store.state.sessionsLoaded;
 
         store.set((state) => ({
             sessions,
@@ -1798,10 +1749,15 @@ const handlers = {
             sessionsLoaded: true,
             moving: stillMoving(state.moving, sessions),
         }));
+
+        if (first) {
+            tidyUnlisted();
+        }
     },
     "routines-changed": () => window.dispatchEvent(new Event("nadi:routines-changed")),
     "folder-favorites": (folderFavorites) => store.set({ folderFavorites }),
     "sidebar-layout": (value) => sidebar.receive(value),
+    "ui-state": (value) => uiState.receive(value),
     seen: (marks) => store.set({ attention: { marks } }),
     models: (models) => store.set({ models }),
     // A theme folder came, went, or changed (`theme.js` loads its new version).
@@ -1821,8 +1777,9 @@ const handlers = {
     presence: (data) =>
         data.conversationId === store.state.conversationId && store.set({ presence: data.people }),
     notes: (data) =>
-        data.conversationId === store.state.conversationId &&
-        store.set({ notes: { text: data.text, rev: data.rev, by: data.by, at: data.at } }),
+        setUi(data.conversationId, {
+            notes: { text: data.text, rev: data.rev, by: data.by, at: data.at },
+        }),
     browser: (data) =>
         data.conversationId === store.state.conversationId && store.set({ browser: data }),
     // Another session as its peek tile shows it (`peeks.js`): kept after it scrolls away, as the tile's last look.
@@ -1842,6 +1799,7 @@ const handlers = {
     },
     // Not this person's to see (any more), or gone: nothing of it stays in this tab, kept or shown.
     missing: (data) => {
+        wake.viewed();
         keptViews.delete(data.conversationId);
         dropFromDevice(data.conversationId);
         store.set((state) => ({
@@ -1888,10 +1846,11 @@ const handlers = {
  * leaves it out. 3: it takes the message being written as what changed (`mergeLive`). 4: a full view brings only the
  * entries of the newest rows, and it loads earlier ones as it shows them (`loadEarlier`). 5: those entries come light
  * (`partial`) at first, whole in the update after. 6: it names what it kept of the session it opens (`have`), and takes a
- * view that leaves that out (`orderFrom`). The server sends a tab below 3 the whole message with each update, and one
+ * view that leaves that out (`orderFrom`). 7: it names that by content, so it holds across a restart (`confirmedView`),
+ * and keeps the agent's instructions when an update leaves them out (`mergeAgent`). The server sends a tab below 3 the whole message with each update, and one
  * whose code names none (as a tab asleep through an update keeps) the queue too.
  */
-const PROTOCOL = 6;
+const PROTOCOL = 7;
 const TRANSPORT_KEY = "nadi.transport";
 const local = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(location.hostname);
 /** After an event stream stalls on this address, poll for a day, then try the stream again: one slow start is not forever. */
@@ -1937,6 +1896,7 @@ function connectionLost() {
 
 function signedOut() {
     sidebar.identify(null);
+    uiState.reset(false);
     store.set({ me: null, ...resetGroups() });
 }
 
@@ -1944,6 +1904,7 @@ export function connect() {
     clearTimeout(watchRetry);
     sidebar.pause();
     source?.close();
+    wake.connecting(store.state.conversationId !== null);
     store.set({ connection: "connecting", streamId: undefined });
     source = pollThisBoot || (pollHere() && !local) ? pollEvents() : streamEvents(eventsQuery());
 }
@@ -1951,7 +1912,7 @@ export function connect() {
 /** What a new connection asks for: this tab, what its code understands, the session it shows, and what it kept of it. */
 function eventsQuery() {
     const id = store.state.conversationId;
-    const have = id === null ? null : haveOf(store.state.view);
+    const have = id === null ? null : haveOf(heldView());
     const shows = id === null ? "" : `&c=${id}`;
     const kept = have === null ? "" : `&have=${have}`;
 
@@ -1974,9 +1935,9 @@ addEventListener("pageshow", (event) => {
 function streamEvents(query) {
     const initialId = store.state.conversationId;
     const events = new EventSource(`/api/events?${query}`);
-    /** The first batch arrived whole: the session's view, or the session list when no session is open. */
+    /** The first batch arrived whole: the session's view, if one is open, and the session list after it. */
     let settled = false;
-    const settles = query.includes("&c=") ? ["view", "missing"] : ["sessions"];
+    const unsettled = new Set(query.includes("&c=") ? ["view", "sessions"] : ["sessions"]);
     /** When this stream last said anything, and how often the server pings it: unknown until a first ping. */
     let heardAt = Date.now();
     let pingMs = pingPeriod;
@@ -2076,9 +2037,8 @@ function streamEvents(query) {
                 return;
             }
 
-            if (settles.includes(name)) {
-                settled = true;
-            }
+            unsettled.delete(name === "missing" ? "view" : name);
+            settled = unsettled.size === 0;
 
             handler(JSON.parse(event.data));
         });
@@ -2500,7 +2460,7 @@ function visitRoute(path, conversationId, options = {}) {
         return;
     }
 
-    changeRoute(route, (state) => ({ ...dismiss, ...sheetChange(sheet, state) }));
+    changeRoute(route, (state) => ({ ...dismiss, ...sheetChange(sheet, state, panelsBeside()) }));
 }
 
 /** Keep the outgoing pane's live transcript in its room until it takes focus again or unmounts. */
@@ -2527,6 +2487,7 @@ function changeRoute({ conversationId, profileDraft, groupTarget, pageTarget }, 
         listed(conversationId);
 
     keepView(state.view);
+    unverified = null;
     arrivingScroll = undefined;
     const kept = conversationId === null ? emptyView() : keptView(conversationId);
 
@@ -2576,7 +2537,7 @@ const FOCUS_TIMEOUT_MS = 6_000;
  * connection is gone on the server.
  */
 function switchFocus(id, turn) {
-    const { connection, streamId, server, view } = store.state;
+    const { connection, streamId, server } = store.state;
     const atSource = source;
 
     if (atSource == null || connection !== "open" || !streamId || server?.focus !== true) {
@@ -2585,7 +2546,7 @@ function switchFocus(id, turn) {
         return;
     }
 
-    const have = id === null ? null : haveOf(view);
+    const have = id === null ? null : haveOf(heldView());
     const seq = ++focusSeq;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), FOCUS_TIMEOUT_MS);
@@ -2637,16 +2598,11 @@ function showKept(id) {
         return;
     }
 
-    void deviceView(id).then((found) => {
-        if (turn !== going) {
-            return;
+    void deviceRecord(id).then((found) => {
+        if (turn === going) {
+            adopt(id, found);
+            switchFocus(id, turn);
         }
-
-        if (found !== undefined) {
-            store.set({ view: found });
-        }
-
-        switchFocus(id, turn);
     });
 }
 
@@ -2660,83 +2616,28 @@ onRoute(() => {
     }
 });
 
+/**
+ * Connect as the page starts, in one trip: what the device kept of its session goes with the connection by name only,
+ * and waits undrawn until the server's hello says who this is and its view that it still holds (`unverified`).
+ */
 export async function start() {
     const id = store.state.conversationId;
 
-    if (id === null || typeof indexedDB === "undefined" || store.state.view.conversation != null) {
-        // With no cached session to validate on disk, the authenticated stream or poll hello establishes identity in one hop.
-        connect();
+    if (id !== null && store.state.view.conversation == null) {
+        const [turn, atStart] = [going, source];
+        const owner = storedJSON(DEVICE_OWNER_KEY);
+        const found = await deviceRecord(id);
 
-        return;
-    }
-
-    const turn = going;
-    const atStart = source;
-    const isCurrent = () => turn === going && source === atStart && store.state.me !== null;
-
-    // Check IndexedDB first (~1-3 ms locally): if nothing is cached for this session (cold visit or after clear),
-    // skip the extra `GET /api/me` round-trip and connect straight to the stream.
-    const late = Symbol("late");
-    let timer;
-    const record = await Promise.race([
-        readDevice(id),
-        new Promise((resolve) => {
-            timer = setTimeout(resolve, DEVICE_WAIT_MS, late);
-        }),
-    ]).finally(() => clearTimeout(timer));
-
-    if (!isCurrent()) {
-        return;
-    }
-
-    if (record === undefined || record === late) {
-        connect();
-
-        return;
-    }
-
-    try {
-        // A cached session is on disk: validate identity and server build via `/api/me` before adopting it for the first attach.
-        const hello = await api("me");
-
-        if (!isCurrent()) {
+        if (turn !== going || source !== atStart || store.state.me === null) {
             return;
         }
 
-        observeWebBuild(hello.server?.webBuild);
-        sidebar.identify(hello.user.id);
-        store.set({
-            me: hello.user,
-            users: hello.users,
-            models: hello.models,
-            guard: hello.guard,
-            server: hello.server,
-            themeList: Array.isArray(hello.themes) ? hello.themes : [],
-        });
-
-        if (store.state.view.conversation == null) {
-            const found = adopt(id, record);
-
-            if (found !== undefined) {
-                store.set({ view: found });
-            }
-        }
-
-        if (isCurrent()) {
-            connect();
-        }
-    } catch (error) {
-        if (!isCurrent()) {
-            return;
-        }
-
-        store.set({ me: error.status === 401 ? null : undefined });
-
-        if (error.status !== 401) {
-            notify("error", `Server unreachable: ${error.message}`);
-            setTimeout(() => isCurrent() && start(), 3000);
+        if (fitsDeviceRecord(found, id, { owner, format: KEPT_FORMAT })) {
+            unverified = { id, found };
         }
     }
+
+    connect();
 }
 
 /** Read Scratch's room without focusing the main stream or keeping any of its entries on the device. */
@@ -2748,7 +2649,8 @@ export function openScratchStream(id, receive, onMissing) {
         const data = JSON.parse(event.data);
 
         if (data.conversation.id === id) {
-            view = mergeView(view, data, onMissing);
+            // This connection asks for protocol 4 (`p=4`), so an update never leaves the instructions out.
+            view = mergeView(view, data, { build: store.state.server?.build }, onMissing);
             receive(view);
         }
     });
@@ -3016,12 +2918,15 @@ export function loadEarlier({ rows, from } = {}, id = null) {
     }
 
     const before = view.order[start];
+    const token = evictionToken(conversationId);
     const query = from !== undefined ? `from=${from}` : rows !== undefined ? `rows=${rows}` : "";
     const promise = actionsFor(conversationId)
         .context(before, query)
         .then((earlier) =>
             setUi(id, (state) => {
+                // Asked before the tab forgot what it had: for another person, or of another run.
                 if (
+                    evictionToken(conversationId) !== token ||
                     state.view.conversation?.id !== conversationId ||
                     !state.view.order.includes(before)
                 ) {
@@ -3121,38 +3026,6 @@ export function peopleDocked(state = store.state) {
 }
 
 /**
- * What showing a sheet changes. On wide screens the chat docks beside the conversation instead, as the People panel, and
- * takes the Browser panel's place: both beside the conversation leave it too narrow.
- */
-function sheetChange(sheet, state) {
-    // Running now was a sheet; it is a board in the conversation's place now, wherever an old caller asks for it.
-    if (sheet?.type === "running") {
-        return { sheet: null, board: "running", boardAgents: null, page: null };
-    }
-
-    if (sheet?.type !== "chat" || !PEOPLE_DOCK.matches) {
-        return { sheet };
-    }
-
-    sessionStorage.setItem(PEOPLE_KEY, "1");
-    sessionStorage.setItem("nadi.browser", "0");
-    sessionStorage.setItem("nadi.files", "0");
-
-    return {
-        sheet: null,
-        peopleOpen: true,
-        browserOpen: false,
-        filesOpen: false,
-        lookPanel: null,
-        peopleAsk: {
-            tab: sheet.tab ?? null,
-            highlight: sheet.highlight ?? null,
-            n: state.peopleAsk.n + 1,
-        },
-    };
-}
-
-/**
  * The Files tile shows now: asked for, in a conversation, for someone who can steer, and not in the Browser panel's
  * place (one panel at a time). `App` draws it by this, and `openFile` opens files in it by this.
  */
@@ -3172,34 +3045,44 @@ export function filesShown(state = store.state) {
 
 /** Show or hide the Files tile, taking the Browser and People panels' place when it opens. */
 export function setFilesOpen(open, tab, filesTarget = null) {
-    sessionStorage.setItem("nadi.files", open ? "1" : "0");
+    if (!open) {
+        if (document.documentElement.dataset.focus === "files-panel") {
+            document.documentElement.dataset.focus = "pane";
+        }
 
-    if (open) {
-        sessionStorage.setItem("nadi.browser", "0");
-        closePeople();
-    } else if (document.documentElement.dataset.focus === "files-panel") {
-        document.documentElement.dataset.focus = "pane";
+        sessionStorage.setItem("nadi.files", "0");
+        store.set({ filesOpen: false, filesTarget, drawer: false });
+
+        return;
     }
 
-    if (tab) {
-        sessionStorage.setItem("nadi.filesTab", tab);
-    }
+    const filesTab = tab ?? store.state.filesTab;
 
+    sessionStorage.setItem("nadi.filesTab", filesTab);
     store.set({
-        filesOpen: open,
+        ...panelChange("files"),
         filesTarget,
-        drawer: false,
-        // Someone asked for the tile just now: Changes takes the keys (`DiffReview`).
-        ...(open
-            ? {
-                  browserOpen: false,
-                  lookPanel: null,
-                  sheet: null,
-                  filesAsk: { tab: tab ?? store.state.filesTab, at: Date.now() },
-              }
-            : {}),
-        ...(tab ? { filesTab: tab } : {}),
+        filesTab,
+        filesAsk: { tab: filesTab, at: Date.now() },
     });
+}
+
+export function openShelf({ roomId = store.state.conversationId, tab } = {}) {
+    if (roomId !== store.state.conversationId) {
+        navigate(roomId);
+    }
+
+    if (roomId !== null && roomId === store.state.conversationId && !store.state.missing) {
+        store.set(shelfChange(tab));
+    }
+}
+
+export function setShelfOpen(open) {
+    if (open) {
+        openShelf();
+    } else {
+        store.set({ shelfOpen: false });
+    }
 }
 
 /** Hide the People panel. Showing it is `openSheet({ type: "chat" })`, which docks it on wide screens. */
@@ -3272,7 +3155,7 @@ export function openSheet(sheet) {
         return;
     }
 
-    store.set((state) => ({ ...sheetChange(sheet, state), drawer: false }));
+    store.set((state) => ({ ...sheetChange(sheet, state, panelsBeside()), drawer: false }));
 }
 
 /**
@@ -3284,6 +3167,42 @@ export function insertIntoComposer(text, files = [], { inline = false } = {}) {
         sheet: null,
         composerInsert: { text, files, inline, n: (state.composerInsert?.n ?? 0) + 1 },
     }));
+}
+
+// Conversations whose draft was prefilled from a widget/extension while a send may be in flight.
+const prefilledDrafts = new Set();
+
+/** Keep text as an ordinary message, never a slash or `!` command. */
+export const neutralizeCommand = (text) =>
+    /^[/!]/.test(text.trimStart()) ? `> ${text.trimStart()}` : text;
+
+export function takePrefilled(conversationId) {
+    return prefilledDrafts.delete(conversationId);
+}
+
+export function clearPrefilled(conversationId) {
+    prefilledDrafts.delete(conversationId);
+}
+
+/**
+ * Put `text` in conversation `conversationId`'s own draft (after what is there, on a new line) and open it: the person
+ * reads it and sends it, or not. Neutralizes leading `/` or `!` command syntax on both the inserted text and the
+ * combined draft so widget text never becomes a command or command arguments. No other conversation's draft changes.
+ */
+export function prefillComposer(conversationId, text) {
+    const draft = drafts.get(conversationId);
+    const empty = draft.trim() === "";
+    const added = neutralizeCommand(text);
+    const combined = empty ? added : neutralizeCommand(`${draft.replace(/\s+$/, "")}\n${added}`);
+
+    drafts.set(conversationId, combined);
+    prefilledDrafts.add(conversationId);
+    store.set((state) => ({
+        sheet: null,
+        shelfOpen: state.shelfOpen && panelsBeside() && state.conversationId === conversationId,
+        composerPrefill: { id: conversationId, n: (state.composerPrefill?.n ?? 0) + 1 },
+    }));
+    navigate(conversationId);
 }
 
 // A pre-session upgrade may finish with another pane open. Unlike Share, its destination is fixed.
@@ -3306,7 +3225,7 @@ export function takeProfileHandoff(id) {
 export function discuss(entryId, text) {
     store.set((state) => ({
         chatQuote: { entryId, text },
-        ...sheetChange({ type: "chat" }, state),
+        ...sheetChange({ type: "chat" }, state, panelsBeside()),
         drawer: false,
     }));
 }
@@ -3325,19 +3244,19 @@ export function activeGroupId(state = store.state) {
     return listedGroup(state.groupTarget, state)?.id ?? null;
 }
 
-function reportVisibility() {
+function reportVisibility(active) {
     const visible = document.visibilityState === "visible";
     const groupId = activeGroupId();
 
-    if ((visible === lastVisible && groupId === lastGroupId) || !collab()) {
-        return;
+    if (!collab() || (!active && visible === lastVisible && groupId === lastGroupId)) {
+        return false;
     }
 
     const seq = ++visibilitySeq;
 
     lastVisible = visible;
     lastGroupId = groupId;
-    api("visibility", { tab: TAB, visible, groupId }, { keepalive: !visible }).catch(() => {
+    api("visibility", { tab: TAB, visible, groupId, active }, { keepalive: !visible }).catch(() => {
         if (visibilitySeq === seq) {
             lastVisible = null;
             lastGroupId = null;
@@ -3345,19 +3264,24 @@ function reportVisibility() {
     });
 }
 
-document.addEventListener("visibilitychange", reportVisibility);
-store.subscribe((state) => {
-    // Report again after each (re)connect: the server starts every new connection as visible with no active Group.
-    if (state.connection !== "open" || state.streamId !== visibleStream) {
-        visibleStream = state.streamId;
-        lastVisible = null;
-        lastGroupId = null;
-    }
+startActivityHeartbeat(() => store.state.connection === "open" && reportVisibility(true));
+document.addEventListener("visibilitychange", () => reportVisibility(!document.hidden));
+store.select(
+    (s) => [s.connection, s.streamId, (s.server?.collab ?? 0) >= 2, activeGroupId(s)],
+    ([connection, streamId]) => {
+        // Reconnect reports are passive, even when the tab is visible.
+        if (connection !== "open" || streamId !== visibleStream) {
+            visibleStream = streamId;
+            lastVisible = null;
+            lastGroupId = null;
+        }
 
-    if (state.connection === "open" && state.streamId !== undefined) {
-        reportVisibility();
-    }
-});
+        if (connection === "open" && streamId !== undefined) {
+            reportVisibility();
+        }
+    },
+    shallowEqual,
+);
 
 export function closeSheet() {
     store.set({ sheet: null });
@@ -3440,7 +3364,11 @@ function groupConnection(state, { user, connection }) {
     const changed = state.me && ownerOf(state.me) !== ownerOf(user);
 
     if (ownsGroups(user) && (!state.groupsLoaded || connection !== state.streamId || changed)) {
-        scheduleGroupsRefresh();
+        wake.afterView("groups", () => {
+            if (!store.state.groupsLoaded || !wake.unchanged("groups")) {
+                scheduleGroupsRefresh();
+            }
+        });
     }
 
     return {
@@ -3513,7 +3441,11 @@ export async function refreshGroups({ quiet = true } = {}) {
     const seq = ++groupsSeq;
 
     try {
-        const found = await api("groups");
+        const found = await wake.stamped(
+            "groups",
+            () => api("groups"),
+            (each) => seq === groupsSeq && Array.isArray(each?.groups),
+        );
 
         if (!Array.isArray(found?.groups)) {
             throw new Error("Missing group list");
@@ -3665,27 +3597,7 @@ export function canKeepProfileDraft(person) {
     return !deviceCacheStopped && me?.id === person && me?.role === "owner" && !scoped();
 }
 
-// View deltas omit unchanged lists; an explicitly empty list replaces the previous value.
-function retainedViewLists(base, data, keys) {
-    return Object.fromEntries(keys.map((key) => [key, data[key] ?? base[key]]));
-}
-
-// Preload metadata describes one process and may name host paths. Keep it off device storage.
-function viewForDisk({ preloadedSkills: _preloaded, ...view }) {
-    return view;
-}
-
-// Per-conversation composer drafts survive reloads, including the automatic ones after a live edit.
-export const drafts = {
-    get: (id) => localStorage.getItem(`pocket.draft.${id ?? "home"}`) ?? "",
-    set: (id, text) => {
-        if (text) {
-            localStorage.setItem(`pocket.draft.${id ?? "home"}`, text);
-        } else {
-            localStorage.removeItem(`pocket.draft.${id ?? "home"}`);
-        }
-    },
-};
+export { drafts };
 
 /** Fetch only exposes a TypeError when a connection fails; give people a useful message. */
 function networkError(error) {

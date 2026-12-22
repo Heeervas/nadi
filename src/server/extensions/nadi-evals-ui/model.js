@@ -27,6 +27,7 @@ export const OUTCOME_LABEL = {
 };
 const RUN_STATE_LABEL = {
     preview: "Draft",
+    queued: "Queued",
     running: "Running",
     paused: "Paused",
     done: "Done",
@@ -99,8 +100,38 @@ export function runsForSuite(runs, suiteId) {
     return runs.filter((run) => run.templateId === suiteId);
 }
 
+export const isLiveRun = (run) => run?.state === "running" || run?.state === "queued";
+
+export function runStatusTone(run) {
+    switch (run.state) {
+        case "running":
+            return "ev-pill--running";
+        case "queued":
+            return "ev-pill--queued";
+        case "done":
+            return (run.errorCount ?? 0) > 0 ? "ev-pill--error" : "ev-pill--done";
+        case "paused":
+        case "cancelled":
+            return "ev-pill--warn";
+        default:
+            return "ev-pill--draft";
+    }
+}
+
+export function readProgress(run, summary) {
+    const trials = run.trials ?? [];
+    const total = summary?.totalTrials ?? run.cost?.trials ?? trials.length;
+    const done = summary?.completedTrials ?? trials.filter((t) => t.phase === "done").length;
+
+    return { total, done };
+}
+
 export function runStatusLabel(run) {
     const state = RUN_STATE_LABEL[run.state] ?? run.state;
+
+    if (run.state === "queued" && run.queuePosition) {
+        return `${state} #${run.queuePosition}`;
+    }
 
     if (run.state !== "done") {
         return state;

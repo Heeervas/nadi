@@ -28,9 +28,15 @@ test(
     async () => {
         await ui.ready;
         await ui.page.navigate(`${ui.base}/`);
-        await ui.page.evaluate(
-            `(await import("/sessions/stream/store.js")).openSettings("function-models")`,
-        );
+        await ui.page.evaluate(`
+            window.__raf = window.requestAnimationFrame;
+            window.__queuedFrames = [];
+            window.requestAnimationFrame = (cb) => {
+                window.__queuedFrames.push(cb);
+                return window.__queuedFrames.length;
+            };
+            (await import("/sessions/stream/store.js")).openSettings("function-models");
+        `);
         assert.ok(await ui.page.waitFor({ selector: timeout }));
         assert.equal(await exists(bar), false);
 
@@ -44,6 +50,11 @@ test(
         );
         assert.match(await text(".settings-page .error"), /5 to 120/);
         await ui.page.evaluate(`document.querySelector("${bar} .text-action").click()`);
+        // Release post-paint frames queued while Settings opened: mount focus must not steal from Go to.
+        await ui.page.evaluate(`
+            window.requestAnimationFrame = window.__raf;
+            for (const cb of window.__queuedFrames.splice(0)) cb(performance.now());
+        `);
         assert.equal(
             await ui.inPage<boolean>(
                 `return JSON.stringify(document.activeElement.matches(${JSON.stringify(timeout)}))`,

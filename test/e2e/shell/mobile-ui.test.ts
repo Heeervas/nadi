@@ -172,7 +172,7 @@ test("the owner can queue Recreate in one tap and cancel it at phone width", rea
         `const { openSettings } = await import("/sessions/stream/store.js"); openSettings();`,
     );
     await tap('.settings-nav-item[data-page="computer"]');
-    const button = '.settings-page[data-page="computer"] button';
+    const maintenance = '.settings-page[data-page="computer"] .settings-row-head button';
 
     await until(() => status.mock.callCount() > 0, "Computer status to load");
     await page.evaluate(`
@@ -184,7 +184,7 @@ test("the owner can queue Recreate in one tap and cancel it at phone width", rea
         };
         window.confirm = () => { throw new Error("Recreate should not ask"); };
     `);
-    await tap(button);
+    await tap(maintenance);
     await until(() => recreate.mock.callCount() === 1, "one-tap Recreate request");
     assert.equal(await inPage<number>(`return JSON.stringify(window.recreatePosts)`), 1);
     const cancelButton = '.settings-page[data-page="computer"] .settings-row-description button';
@@ -472,6 +472,92 @@ after(async () => {
     server?.close();
     await app?.close();
     cleanUp();
+});
+
+test("Computer saves one startup draft", real, async (t) => {
+    await fresh();
+    await page.evaluate(`(await import('/sessions/stream/store.js')).openSettings('computer')`);
+    const preference = '[data-setting="startOnBoot"] button[role="switch"]';
+
+    assert.ok(await page.waitFor({ selector: `${preference}:not(:disabled)` }));
+    await tap(preference);
+    assert.equal(app.config.computerStartOnBoot, false, "draft does not save before Save");
+    await savePage();
+    await until(() => app.config.computerStartOnBoot, "startup preference persisted");
+    t.after(() => {
+        app.config.setComputerStartOnBoot(false);
+    });
+});
+
+test("Apps retries a late listener without Refresh", real, async (t) => {
+    await fresh();
+    await page.setViewport({ width: 1280, height: 800, scale: 1, mobile: false });
+    let starts = 0;
+    let reads = 0;
+    let running = false;
+    let release!: () => void;
+    const firstStart = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+
+    t.mock.method(app.computer, "startApps", async () => {
+        starts++;
+        await firstStart;
+        running = true;
+    });
+    t.after(release);
+    t.mock.method(app.computer, "appsSnapshot", async () => {
+        reads++;
+
+        return {
+            state: running ? "ready" : "stopped",
+            checkedAt: Date.now(),
+            ports: [
+                {
+                    port: 12100,
+                    status: starts === 2 ? "open" : "closed",
+                    enrolled: running,
+                    registered: running,
+                    title: "Late app",
+                    project: null,
+                    purpose: null,
+                    lifecycle: "persistent",
+                    deadline: null,
+                    dataPath: null,
+                    routes: [],
+                    internalUrl: "http://nadi-computer:12100/",
+                },
+            ],
+        };
+    });
+    await app.setExtensionEnabled(owner(app), "nadi-apps.ts", true);
+    t.after(async () => {
+        await app.setExtensionEnabled(owner(app), "nadi-apps.ts", false);
+    });
+    const rail = '.rail-ext[title="Apps"]';
+    const wake = ".na-hero-actions button:first-child";
+    const label = () => page.evaluate(`document.querySelector('${wake}')?.textContent.trim()`);
+
+    assert.ok(await page.waitFor({ selector: rail }));
+    await tap(rail);
+    await until(async () => (await label()) === "Start Computer", "Apps recovery button");
+    await page.setViewport({ ...VIEWPORTS.mobile, width: 390, height: 844 });
+    assert.equal(await page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "true");
+    const beforeRefresh = reads;
+
+    await tap(".na-hero-actions button:nth-child(2)");
+    await until(() => reads > beforeRefresh, "passive Refresh read");
+    assert.equal(starts, 0);
+    await tap(wake);
+    await until(async () => (await label()) === "Starting Computer…", "busy label");
+    assert.equal(await page.evaluate(`document.querySelector('${wake}').disabled`), "true");
+    release();
+    await until(async () => (await label()) === "Waiting for apps…", "listener wait after startup");
+    await until(async () => (await label()) === "Retry", "retry after listener deadline", 30_000);
+    assert.ok(running && reads > beforeRefresh + 1);
+    await tap(wake);
+    await until(async () => (await label()) === "Refresh", "listener ready after retry");
+    assert.equal(starts, 2);
 });
 
 test("back closes the open file, then the Files tile, then leaves the session", real, async () => {

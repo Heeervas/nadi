@@ -19,7 +19,7 @@ import {
     work,
 } from "../../../helpers.ts";
 import assert from "node:assert/strict";
-import {
+import fs, {
     existsSync,
     mkdirSync,
     mkdtempSync,
@@ -29,6 +29,7 @@ import {
     writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -301,6 +302,36 @@ test("the logs of tasks that leave the list, and stray ones, move to kept/ and s
         [],
     );
     assert.match((await app.background.output(id, ids[1]!))?.text ?? "", /trace-two/);
+});
+
+test("a sweep trims every log of a folder from one listing of it", async (t) => {
+    const dataDir = mkdtempSync(join(root, "bg-listing-"));
+    const app = await openApp(scriptedModel(), dataDir);
+
+    t.after(() => app.close());
+    const id = await newSession(app, work);
+    const folder = join(dataDir, "background", String(id));
+    const logs = (ends: string) =>
+        ["one", "two"].flatMap((task) => [...ends].map((end) => `${task}.log.aaaaa${end}`));
+
+    mkdirSync(folder, { recursive: true });
+    logs("abcd").forEach((name) => writeFileSync(join(folder, name), "0123456789"));
+    await app.harness.commit(async (tx) => {
+        (await tx.doc(BackgroundDoc, id)).items = {
+            one: { id: "one" },
+            two: { id: "two" },
+        } as never;
+    }, context);
+
+    app.background.sizes.maxLog = 30;
+    const list = t.mock.method(fs, "readdirSync");
+
+    syncBuiltinESMExports();
+    await app.background.sweep();
+    list.mock.restore();
+    syncBuiltinESMExports();
+    assert.equal(list.mock.calls.filter(({ arguments: [path] }) => path === folder).length, 1);
+    assert.deepEqual(readdirSync(folder).sort(), logs("bcd"));
 });
 
 test("Adjust 3: pre-spawn BackgroundCallDoc prevents double-spawn and restart adopts & stops with background.ts OFF", async (t) => {

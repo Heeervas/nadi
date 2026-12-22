@@ -425,6 +425,11 @@ const UP = 44;
 /** How far a sideways swipe may drift up or down before it counts as scrolling after all. */
 const DRIFT = 56;
 
+// Shelf still covers the conversation on tablets with a visible session list.
+function swipeEnabled(target) {
+    return NARROW.matches || target.closest?.(".shelf-tile[aria-modal]");
+}
+
 /** Something between `target` and `root` scrolls sideways (a wide code block, a table): a swipe there scrolls it. */
 function scrollsSideways(target, root) {
     for (let node = target; node && node !== root; node = node.parentElement) {
@@ -445,8 +450,8 @@ function scrollsSideways(target, root) {
  * right goes back, left opens a place (the Files tile), each with a mark that follows the finger and lights when
  * letting go would act; the conversation leans a little the same way. In the Files tile, right goes back too. Up from
  * the message box (not its text, nor the queue and bars above it) opens the places; on the subagents board, right goes
- * back, and on an extension's page too (`"board"` as well), both at a phone's width only. `swipes(where)` says, when a
- * touch starts on `"conversation"`, `"files"`, or `"board"`, what each does now: `{ right, left }` as
+ * back, and on an extension's page too, both at a phone's width only. `swipes(where)` says, when a
+ * touch starts on the conversation or a back-only screen, what each does now: `{ right, left }` as
  * `{ path, label, run }`, and `up` as a function, or none. No swipe starts in a field, nor in anything marked
  * `data-no-swipe` (what an extension's page keeps its sideways swipes for, or the whole page).
  */
@@ -481,7 +486,7 @@ export function startSwipes(swipes) {
             // A second finger coming down lets go of a swipe under way.
             stop(false);
 
-            if (event.touches.length !== 1 || !NARROW.matches) {
+            if (event.touches.length !== 1 || !swipeEnabled(event.target)) {
                 return;
             }
 
@@ -497,7 +502,7 @@ export function startSwipes(swipes) {
             }
 
             const root = target.closest?.(
-                ".pane > .scroller, .pane > .groups-split .group-messages, .files-tile:not(.leaving), .board.phone, .ext-page",
+                ".pane > .scroller, .pane > .groups-split .group-messages, :is(.files-tile, .shelf-tile[aria-modal]):not(.leaving), .board.phone, .ext-page",
             );
 
             // An extension's page swipes back only at a phone's width, where it fills the screen, as the board does.
@@ -505,13 +510,8 @@ export function startSwipes(swipes) {
                 return;
             }
 
-            const acts = swipes(
-                root?.classList.contains("files-tile")
-                    ? "files"
-                    : root?.classList.contains("board") || root?.classList.contains("ext-page")
-                      ? "board"
-                      : "conversation",
-            );
+            const backOnly = root?.matches(".files-tile, .shelf-tile, .board, .ext-page");
+            const acts = swipes(backOnly ? "back" : "conversation");
             const at = {
                 x: touch.clientX,
                 y: touch.clientY,

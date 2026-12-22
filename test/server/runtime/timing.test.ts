@@ -6,7 +6,7 @@ import {
     type AssistantMessageEventStream,
     createAssistantMessageEventStream,
 } from "@earendil-works/pi-ai";
-import { measureModelStreams } from "../../../src/server/runtime/timing.ts";
+import { measureModelStreams, perfStats } from "../../../src/server/runtime/timing.ts";
 
 function message(text: string): AssistantMessage {
     return {
@@ -65,4 +65,12 @@ test("a measured stream that ends without a terminal event still gives its resul
     const result = await Promise.race([consumed, pause(1000).then(() => "hung")]);
 
     assert.equal(result, final);
+});
+
+test("stats keep a count and fixed buckets, also of work that fails", async () => {
+    perfStats.record("room.push", 9_999);
+    await assert.rejects(perfStats.time("room.push", () => Promise.reject(new Error("no"))));
+    const { count, maxMs, buckets } = perfStats.snapshot()["room.push"]!;
+
+    assert.deepEqual([count, maxMs, buckets.length, buckets.at(-1)], [2, 9_999, 7, 1]);
 });

@@ -27,14 +27,7 @@ import {
     runSamskaraCli,
 } from "./samskara-context.ts";
 
-export const SAMSKARA_TOOL_NAMES = [
-    "samsk_context",
-    "samsk_search",
-    "samsk_get",
-    "samsk_health",
-    "samsk_add",
-    "samsk_update",
-] as const;
+export { SAMSKARA_TOOL_NAMES } from "../tools/policy-types.ts";
 
 const CARD_KINDS = ["decision", "fact", "lesson", "trait"] as const;
 const CONTEXT_MODES = ["index", "full"] as const;
@@ -677,7 +670,7 @@ function buildAddTool(host: NadiHost, isAlive: () => boolean, onMutate: () => vo
         ...WRITE_CONTRACT,
         name: "samsk_add",
         description:
-            "Add to own profile (default; direct private owner or verified delegation). Only in direct private owner chat, propose Global + Always on natural request or rare stable cross-bot value; requires scope='global', always=true, no links and owner tap. Never fall back to Profile. Replay-unsafe.",
+            "Required: kind + rule. Add to own profile (default; direct private owner or verified delegation). Only in direct private owner chat, propose Global + Always on natural request or rare stable cross-bot value; requires scope='global', always=true, no links and owner tap. Never fall back to Profile. Replay-unsafe.",
         parameters: obj({
             scope: opt(StringEnum(["profile", "global"] as const)),
             kind: StringEnum(CARD_KINDS),

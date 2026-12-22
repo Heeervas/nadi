@@ -3,6 +3,7 @@
 // when editing an unsaved bot draft or dirty sheet without losing form state underneath.
 
 import { useEffect, useMemo, useState } from "preact/hooks";
+import { panelChange } from "../sessions/settings/shelf-state.js";
 import { useBack } from "../shell/back.js";
 import { SwitchLine } from "../shell/controls.js";
 import { Face } from "../faces/face.js";
@@ -20,9 +21,7 @@ import {
 import {
     actions,
     api,
-    closePeople,
     closeSettings,
-    closeSheet,
     notify,
     panelsBeside,
     store,
@@ -165,17 +164,8 @@ export function latestSelfFace(state = store.state) {
 
 /** Open the right-hand Appearance panel for a bot (`{ kind: "bot", id }`) or yourself (`{ kind: "me" }`). */
 export function openLookPanel(target) {
-    sessionStorage.setItem("nadi.files", "0");
-    sessionStorage.setItem("nadi.browser", "0");
-    closePeople();
     closeSettings();
-    closeSheet();
-    store.set({
-        lookPanel: target,
-        filesOpen: false,
-        browserOpen: false,
-        drawer: false,
-    });
+    store.set({ ...panelChange("look"), lookPanel: target });
 }
 
 /** Close the right-hand Appearance panel. */

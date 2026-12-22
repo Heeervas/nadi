@@ -5,6 +5,46 @@ export const SIDEBAR_LAYOUT_KEY = "nadi.sidebarLayout";
 export const SIDEBAR_FILTERS = ["all", "bots", "groups"];
 
 const VALID_FILTERS = new Set(SIDEBAR_FILTERS);
+const RESERVED_IDS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_OPT_INS = 128;
+
+function isValidEntityId(value) {
+    return typeof value === "string" && /^[\w.:-]{1,128}$/.test(value) && !RESERVED_IDS.has(value);
+}
+
+export function isValidRoutineKey(key) {
+    if (typeof key !== "string") {
+        return false;
+    }
+
+    const at = key.indexOf(":");
+
+    return at > 0 && /^[1-9]\d{0,11}$/.test(key.slice(0, at)) && isValidEntityId(key.slice(at + 1));
+}
+
+function uniqueValidStrings(list, check, max = MAX_OPT_INS) {
+    if (!Array.isArray(list)) {
+        return [];
+    }
+
+    const seen = new Set();
+    const out = [];
+
+    for (const entry of list) {
+        if (!check(entry) || seen.has(entry)) {
+            continue;
+        }
+
+        seen.add(entry);
+        out.push(entry);
+
+        if (out.length >= max) {
+            break;
+        }
+    }
+
+    return out;
+}
 
 /** Key for a non-main bot in `pinned` or a folder's `items`. */
 export function botKey(botId) {
@@ -64,6 +104,8 @@ export function defaultSidebarLayout() {
         pinned: [],
         pinnedCollapsed: false,
         pinnedSessions: {},
+        pinnedRoutines: [],
+        pinnedPulses: [],
         folders: [],
         topOrder: [],
         filter: "all",
@@ -159,6 +201,8 @@ export function normalizeSidebarLayout(raw) {
     const pinned = uniqueValidKeys(raw.pinned);
     const pinnedCollapsed = raw.pinnedCollapsed === true;
     const pinnedSessions = normalizePinnedSessions(raw.pinnedSessions);
+    const pinnedRoutines = uniqueValidStrings(raw.pinnedRoutines, isValidRoutineKey);
+    const pinnedPulses = uniqueValidStrings(raw.pinnedPulses, isValidEntityId);
     const filter = VALID_FILTERS.has(raw.filter) ? raw.filter : "all";
     const folders = [];
     const folderIds = new Set();
@@ -196,7 +240,16 @@ export function normalizeSidebarLayout(raw) {
 
     const topOrder = uniqueValidTopKeys(raw.topOrder, folderIds);
 
-    return { pinned, pinnedCollapsed, pinnedSessions, folders, topOrder, filter };
+    return {
+        pinned,
+        pinnedCollapsed,
+        pinnedSessions,
+        pinnedRoutines,
+        pinnedPulses,
+        folders,
+        topOrder,
+        filter,
+    };
 }
 
 export function parseSidebarLayout(rawJson) {
@@ -271,6 +324,42 @@ export function togglePinnedSession(layout, botId, sessionId) {
     }
 
     return { ...clean, pinnedSessions };
+}
+
+export function isRoutinePinned(layout, key) {
+    return Array.isArray(layout?.pinnedRoutines) && layout.pinnedRoutines.includes(key);
+}
+
+export function togglePinnedRoutine(layout, key) {
+    const clean = normalizeSidebarLayout(layout);
+
+    if (!isValidRoutineKey(key)) {
+        return clean;
+    }
+
+    const pinnedRoutines = clean.pinnedRoutines.includes(key)
+        ? clean.pinnedRoutines.filter((each) => each !== key)
+        : [...clean.pinnedRoutines, key].slice(0, MAX_OPT_INS);
+
+    return { ...clean, pinnedRoutines };
+}
+
+export function isPulsePinned(layout, botId) {
+    return Array.isArray(layout?.pinnedPulses) && layout.pinnedPulses.includes(botId);
+}
+
+export function togglePinnedPulse(layout, botId) {
+    const clean = normalizeSidebarLayout(layout);
+
+    if (!isValidEntityId(botId)) {
+        return clean;
+    }
+
+    const pinnedPulses = clean.pinnedPulses.includes(botId)
+        ? clean.pinnedPulses.filter((each) => each !== botId)
+        : [...clean.pinnedPulses, botId].slice(0, MAX_OPT_INS);
+
+    return { ...clean, pinnedPulses };
 }
 
 export function setSidebarFilter(layout, filter) {

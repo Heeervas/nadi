@@ -238,3 +238,53 @@ test("parallel skills keep sorted depth-first precedence and discard a partially
         [slow],
     );
 });
+
+test("bot workspace GOALS.md loads only when includeGoals is true, non-empty, confined and capped", async (t) => {
+    const parent = mkdtempSync(join(tmpdir(), "nadi-goals-"));
+    const workspace = join(parent, "bot");
+    const sub = join(workspace, "sub");
+    const env = new NodeExecutionEnv({ cwd: sub });
+
+    t.after(() => rmSync(parent, { recursive: true, force: true }));
+    mkdirSync(join(sub, ".git"), { recursive: true });
+    writeFileSync(join(workspace, "AGENTS.md"), "bot rules");
+    writeFileSync(join(workspace, "GOALS.md"), "   \n");
+    writeFileSync(join(parent, "GOALS.md"), "outside");
+
+    // Empty GOALS.md is skipped (0 tokens).
+    const emptyFiles = await contextFilesIn(env, sub, context, workspace, true);
+
+    assert.equal(
+        emptyFiles.some((f) => f.path.endsWith("GOALS.md")),
+        false,
+    );
+
+    // Non-empty GOALS.md loads only when includeGoals=true, even from a nested .git subdir.
+    writeFileSync(join(workspace, "GOALS.md"), "# Goals\n- [active] Ship v1\n");
+    const offFiles = await contextFilesIn(env, sub, context, workspace, false);
+
+    assert.equal(
+        offFiles.some((f) => f.path.endsWith("GOALS.md")),
+        false,
+    );
+    const onFiles = await contextFilesIn(env, sub, context, workspace, true);
+
+    assert.match(onFiles.find((f) => f.path.endsWith("GOALS.md"))?.content ?? "", /Ship v1/);
+
+    // Oversized GOALS.md is capped cleanly; symlink escaping workspace is rejected.
+    writeFileSync(join(workspace, "GOALS.md"), "x".repeat(10_000));
+    const capped = await contextFilesIn(env, sub, context, workspace, true);
+
+    assert.match(
+        capped.find((f) => f.path.endsWith("GOALS.md"))?.content ?? "",
+        /Truncated GOALS\.md/,
+    );
+    rmSync(join(workspace, "GOALS.md"));
+    symlinkSync(join(parent, "GOALS.md"), join(workspace, "GOALS.md"));
+    const escaped = await contextFilesIn(env, sub, context, workspace, true);
+
+    assert.equal(
+        escaped.some((f) => f.path.endsWith("GOALS.md")),
+        false,
+    );
+});

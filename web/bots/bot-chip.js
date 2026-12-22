@@ -3,14 +3,15 @@ import { Face, faceOf } from "../faces/face.js";
 import { ChipPick } from "../shell/controls.js";
 import { html } from "../shell/ui.js";
 
-/** One bot's chip; `bot` absent shows `label` as unavailable. */
-export function BotChip({ bot, label, on, onToggle, disabled, size = 24 }) {
+/** One bot's chip; `bot` absent shows `label` as unavailable; `partial`: only some of several bots have it. */
+export function BotChip({ bot, label, on, partial, onToggle, disabled, size = 24 }) {
     return html`<${ChipPick}
         dataKey=${bot?.id ?? label}
         label=${bot?.name ?? label}
         title=${bot ? undefined : "Bot unavailable"}
         tone=${bot ? undefined : "warn"}
         on=${on}
+        mixed=${partial}
         onToggle=${onToggle}
         disabled=${disabled}
     >

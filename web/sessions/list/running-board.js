@@ -1090,6 +1090,9 @@ function Row({
 
 function Detail({ schedule, now, steer, color, onClose, onOpen, onCancel }) {
     const zone = zoneName(schedule.zone, schedule.next);
+    const outcome = schedule.skips
+        ? "It skips each scheduled time until the limit is raised."
+        : "At its time it is cancelled, unless that changes first.";
 
     return html`<div class="rb-detail">
         <div class="rb-detail-head">
@@ -1104,12 +1107,7 @@ function Detail({ schedule, now, steer, color, onClose, onOpen, onCancel }) {
         ${
             schedule.held &&
             html`<div class="rb-held">
-                Held: ${schedule.held}.
-                ${
-                    schedule.waits
-                        ? " It goes out once they are back."
-                        : " At its time it is cancelled, unless that changes first."
-                }
+                Held: ${schedule.held}. ${schedule.waits ? "It goes out once they are back." : outcome}
             </div>`
         }
         <pre class="rb-message">${schedule.text}</pre>
@@ -1134,6 +1132,7 @@ function Detail({ schedule, now, steer, color, onClose, onOpen, onCancel }) {
                 html`<dt>Went out</dt>
                     <dd>${schedule.runs} ${schedule.runs === 1 ? "time" : "times"}</dd>`
             }
+            ${schedule.skipped > 0 && html`<dt>Last skip</dt><dd>${schedule.skipReason}</dd>`}
             <dt>Id</dt>
             <dd class="mono">${schedule.id}</dd>
         </dl>

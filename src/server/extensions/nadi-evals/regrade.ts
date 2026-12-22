@@ -9,7 +9,7 @@ import {
     type Run,
     type Trial,
 } from "./run-record.ts";
-import { RunsDoc, RunConflict, selectRun } from "./runner.ts";
+import { RunsDoc, RunConflict, selectRun, rejectQueued } from "./queue.ts";
 import { evalError, evalPath } from "./shared.ts";
 import { deterministicCheckFields, type EvalSpec } from "./template.ts";
 import type { Tx } from "@earendil-works/pi-durable";
@@ -154,6 +154,8 @@ type DraftRevision = Awaited<ReturnType<typeof regradeRun>>;
 export type RegradeRevision = DraftRevision & { revision: number };
 
 function checkState(run: Run) {
+    rejectQueued(run);
+
     if (run.state === "preview" || run.state === "running") {
         throw new RunConflict("Regrade an eval after it finishes, pauses or is stopped.");
     }

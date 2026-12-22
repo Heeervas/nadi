@@ -20,3 +20,39 @@ export function fingerprint(text) {
 
     return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
 }
+
+/** Each entry's content fingerprint, worked out once: an entry is never changed in place (a new one replaces it). */
+const contents = new WeakMap();
+
+/** The fingerprint of an entry as it is held: its JSON, which reads the same before it is sent and after it came. */
+export function contentHash(entry) {
+    let hash = contents.get(entry);
+
+    if (hash === undefined) {
+        hash = fingerprint(JSON.stringify(entry));
+        contents.set(entry, hash);
+    }
+
+    return hash;
+}
+
+/**
+ * Names the first `count` of an order by what it holds (protocol 7): the ids, and from `from` on each entry's content
+ * too, so an entry another run, an edit, or a restored backup put under the same id gives another key. `entryAt(index)`
+ * gives the entry there. Undefined when one is missing or still light (`partial`): nothing can vouch for it.
+ */
+export function prefixKey(order, from, count, entryAt) {
+    const parts = [];
+
+    for (let index = 0; index < count; index++) {
+        const entry = index < from ? undefined : entryAt(index);
+
+        if (index >= from && (entry == null || entry.partial)) {
+            return undefined;
+        }
+
+        parts.push(index < from ? `${order[index]}` : `${order[index]}:${contentHash(entry)}`);
+    }
+
+    return fingerprint(parts.join(","));
+}

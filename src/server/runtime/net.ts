@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { networkInterfaces } from "node:os";
 import * as undici from "undici";
 
 const ignore = (_error: unknown): void => {};
@@ -51,4 +52,12 @@ export function configureHttp(idleTimeoutMs = 300_000, httpProxy?: string): void
 
     undici.setGlobalDispatcher(dispatcher);
     undici.install?.();
+}
+
+/** This machine's IPv4 addresses on its local networks: where phones on the same Wi-Fi reach it. */
+export function lanAddresses(): string[] {
+    return Object.values(networkInterfaces())
+        .flat()
+        .filter((net) => net !== undefined && net.family === "IPv4" && !net.internal)
+        .map((net) => net!.address);
 }

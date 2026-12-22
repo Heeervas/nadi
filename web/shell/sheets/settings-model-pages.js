@@ -3,15 +3,15 @@
 import { useState } from "preact/hooks";
 import { InfoTip, SwitchLine } from "../controls.js";
 import { api, notify, store } from "../../sessions/stream/store.js";
-import { html } from "../ui.js";
+import { html, Icon } from "../ui.js";
 import { TRANSCRIPTION_MODELS } from "../../sessions/composer/voice.js";
 import { SpeechButton } from "../../sessions/transcript/speech-button.js";
 import { isUnrestrictedOwner } from "../../onboarding/state.js";
 import { SaveBar, useSettingsDraft } from "./settings-form.js";
 import {
-    COMPACTION_LEVELS,
     FunctionModelRow,
     modelPatch,
+    ModelPickerRow,
     offModelOptions,
     Row,
     SECONDS_FIELDS,
@@ -321,6 +321,7 @@ function TranscriptionTestRow() {
 /** Task models: the models behind jobs Nadi does for a chat, apart from the chat's own model. */
 export function TaskModelsPage() {
     const server = store.state.server ?? {};
+    const models = store.state.models ?? [];
     const form = useSettingsDraft(
         {
             titleModel: server.titleModel ?? "",
@@ -328,32 +329,44 @@ export function TaskModelsPage() {
             compactionThinking: server.compactionThinking ?? "",
             classifyModel: server.classifyModel ?? "",
             localClassifierEnabled: server.localClassifierEnabled === true,
+            proactivityModel: server.proactivityModel ?? "",
+            proactivityThinking: server.proactivityThinking ?? "",
+            proactivitySpeed: server.proactivitySpeed ?? "",
         },
         { toPatch: modelPatch },
     );
 
     return html`<div class="settings-rows">
-        <${FunctionModelRow}
+        <${ModelPickerRow}
             form=${form}
             field="titleModel"
             title="Title model"
-            about="Names a session after its first complete answer. Provider/model ID, or blank to disable."
+            about="Names a session after its first complete answer. Off disables automatic titles."
+            models=${models}
+            defaultLabel="Off"
         />
-        <${FunctionModelRow}
+        <${ModelPickerRow}
             form=${form}
             field="compactionModel"
+            thinkingField="compactionThinking"
             title="Summary model"
-            about="Summarizes a long chat to make room (compaction). Provider/model ID; blank uses the bot’s model."
-        />
-        <${FunctionModelRow}
-            form=${form}
-            field="compactionThinking"
-            title="Summary reasoning"
-            about="Thinking level used to summarize context."
-            options=${COMPACTION_LEVELS}
+            about="Summarizes a long chat to make room (compaction)."
+            models=${models}
+            defaultLabel="Use bot’s model"
         />
         <${ClassifyModelRow} form=${form} />
         <${PulseNanoRow} form=${form} />
+        <${ModelPickerRow}
+            form=${form}
+            field="proactivityModel"
+            thinkingField="proactivityThinking"
+            speedField="proactivitySpeed"
+            label="Proactivity model"
+            title=${html`<span class="icon-title"><${Icon} name="pulse" size=${15} /> Proactivity model</span>`}
+            about="For Off / Low, a light model is enough. For real proactivity in Medium / High, pick a semi-capable model."
+            models=${models}
+            defaultLabel="Use bot’s model"
+        />
         <${SaveBar} form=${form} />
     </div>`;
 }
@@ -361,6 +374,7 @@ export function TaskModelsPage() {
 /** Images: how pictures sent to a bot are read, and the model that makes them. */
 export function ImagesPage() {
     const server = store.state.server ?? {};
+    const visionModels = (store.state.models ?? []).filter((model) => model.images === true);
     const form = useSettingsDraft(
         {
             visionModel: server.visionModel ?? "",
@@ -373,11 +387,13 @@ export function ImagesPage() {
     );
 
     return html`<div class="settings-rows">
-        <${FunctionModelRow}
+        <${ModelPickerRow}
             form=${form}
             field="visionModel"
             title="Vision model"
-            about="Image-capable provider/model ID; blank uses bot’s model."
+            about="Reads images sent to a bot. Only image-capable models are listed."
+            models=${visionModels}
+            defaultLabel="Use bot’s model"
         />
         <${FunctionModelRow}
             form=${form}

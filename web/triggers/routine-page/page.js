@@ -6,6 +6,7 @@ import { SubSheet } from "../../shell/controls.js";
 import { useBack } from "../../shell/back.js";
 import {
     actions,
+    api,
     attempt,
     closeTool,
     navigate,
@@ -39,12 +40,17 @@ import {
     saveRoutineChanges,
 } from "./settings-form.js";
 
-/** Find the routine this page shows in the Routines list. */
-function rowOf(list, home, scheduleId) {
-    return (list?.cron ?? []).find(
-        (row) =>
-            row.sessionId === home && (scheduleId === undefined || row.scheduleId === scheduleId),
-    );
+/** The routine this page shows, as its row in the Routines list; null when it is gone. */
+function readRow(home, scheduleId) {
+    const id = scheduleId === undefined ? "" : `/${encodeURIComponent(scheduleId)}`;
+
+    return api(`routines/${home}${id}`).catch((err) => {
+        if (err.status === 404) {
+            return null;
+        }
+
+        throw err;
+    });
 }
 
 /** Back to where it was opened from: never into the routine's own chat, which is empty when each run gets its own. */
@@ -299,8 +305,12 @@ function useRunView(row, narrow, runs, acting, settings) {
     const program = row?.program;
     const trial = program && html`<${ProgramTest} row=${row} preview=${preview} />`;
 
+    const running = program?.pending || runs.some((run) => run.status === "running");
+
     return {
-        running: program?.pending || runs.some((run) => run.status === "running"),
+        running,
+        // Its webhook may start a run at any time.
+        polling: running || program?.hook,
         busy: acting || program?.pending,
         trial,
         editable: row && !isOver(row),
@@ -348,6 +358,25 @@ function rebaseDraft(current, before, fresh) {
     return next;
 }
 
+/** Look again 3 s after each load (`seen`) while `on`. A hidden tab does not: it looks when it shows. */
+function usePolling(on, load, seen) {
+    useEffect(() => {
+        if (!on) {
+            return undefined;
+        }
+
+        const look = () => !document.hidden && attempt(() => load());
+        const timer = setTimeout(look, 3000);
+
+        document.addEventListener("visibilitychange", look);
+
+        return () => {
+            clearTimeout(timer);
+            document.removeEventListener("visibilitychange", look);
+        };
+    }, [Boolean(on), seen]);
+}
+
 function RoutineEditPage({ home, scheduleId, address }) {
     const box = useRef(null);
     const [row, setRow] = useState(null);
@@ -369,16 +398,14 @@ function RoutineEditPage({ home, scheduleId, address }) {
 
     const load = async (keepDraft = true) => {
         const id = ++request.current;
-        const [list, ran] = await Promise.all([
-            actions.routines(),
+        const [found, ran] = await Promise.all([
+            readRow(home, scheduleId),
             actions.scheduleRunsIn(home).catch(() => ({ unavailable: true })),
         ]);
 
         if (id !== request.current) {
             return;
         }
-
-        const found = rowOf(list, home, scheduleId);
 
         if (!found) {
             setMissing(true);
@@ -410,22 +437,20 @@ function RoutineEditPage({ home, scheduleId, address }) {
     }, [home, scheduleId]);
 
     // While a run is going, look again until it settles.
-    const { running, busy, trial, panel, editable } = useRunView(row, narrow, runs.runs, acting, {
-        draft,
-        saved,
-        setDraft,
-        saving,
-    });
+    const { running, polling, busy, trial, panel, editable } = useRunView(
+        row,
+        narrow,
+        runs.runs,
+        acting,
+        {
+            draft,
+            saved,
+            setDraft,
+            saving,
+        },
+    );
 
-    useEffect(() => {
-        if (!running && !row?.program?.hook) {
-            return undefined;
-        }
-
-        const timer = setTimeout(() => attempt(() => load()), 3000);
-
-        return () => clearTimeout(timer);
-    }, [running, runs]);
+    usePolling(polling, load, runs);
 
     if (missing) {
         return html`<${AutomationEmpty}

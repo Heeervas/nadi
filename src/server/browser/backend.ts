@@ -1,7 +1,20 @@
 /** The browser as the tool and panel see it. No engine process, protocol, or target IDs. */
 import type { Viewport, ViewportPreset } from "./viewport.ts";
 
-export class BrowserError extends Error {}
+export class BrowserError extends Error {
+    readonly rejected?: boolean;
+
+    constructor(message: string, options?: { rejected?: boolean }) {
+        super(message);
+
+        if (options?.rejected) {
+            this.rejected = true;
+        }
+    }
+}
+
+export const isPreDispatchError = (error: unknown): boolean =>
+    error instanceof BrowserError && error.rejected === true;
 
 export type BrowserState = {
     /** A browser to run was found on this machine. */
@@ -102,6 +115,7 @@ export interface BrowserBackend {
 
 type ActionOptions = { signal?: AbortSignal };
 type LoadOptions = ActionOptions & { wait?: boolean };
+export type SnapshotOptions = ActionOptions & { timeoutMs?: number };
 
 /** Placement stays in the Computer process; the server only sees names and sizes. */
 export type ComputerDownloads = {
@@ -121,6 +135,12 @@ export interface BrowserTab {
     readonly title: string;
     readonly viewport: Viewport;
     readonly logSeq: number;
+    /** Monotonic highest dialog log sequence, unaffected by clearing console logs. */
+    readonly dialogSeq?: number;
+    /** False when the last input action's post-input settle wait timed out. */
+    readonly lastSettled?: boolean;
+    /** Refresh cached tab state (URL, title, logs) from the live backend before input. */
+    refreshState?(options?: SnapshotOptions): Promise<void>;
     frame(after: number, signal?: AbortSignal): Promise<Frame | undefined>;
     input(events: readonly unknown[]): Promise<void>;
     stop(): Promise<void>;
@@ -140,7 +160,10 @@ export interface BrowserTab {
     reload(options?: LoadOptions): Promise<void>;
     /** Answer the page's sign-in and load it again: whether the site took it. No login dismisses the request. */
     authenticate(login: HttpLogin | undefined): Promise<boolean>;
-    snapshot(maxChars?: number): Promise<{
+    snapshot(
+        maxChars?: number,
+        options?: SnapshotOptions,
+    ): Promise<{
         lines: string;
         truncated: boolean;
         scrollY: number;
@@ -169,7 +192,7 @@ export interface BrowserTab {
             append?: boolean;
             submit?: boolean;
         },
-    ): Promise<{ label: string; pageSubmitted: boolean; note?: string }>;
+    ): Promise<{ label: string; pageSubmitted: boolean; note?: string; interrupted?: string }>;
     press(combo: string, options?: ActionOptions): Promise<void>;
     hover(target: Target): Promise<string>;
     select(target: Target, value: string): Promise<string>;

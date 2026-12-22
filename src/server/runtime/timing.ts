@@ -13,6 +13,66 @@ import {
     type TranscriptContext,
 } from "@earendil-works/pi-ai";
 
+/** Prompt sections that read or wait before the model request, and `StreamTiming`, starts. */
+export type WakeStage =
+    | "preamble"
+    | "warm_trunk"
+    | "project_context"
+    | "skills"
+    | "workplace"
+    | "environment"
+    | "turn_limits";
+
+/** All that is counted: a closed list, so no key can hold an id, a path or anything a person wrote. */
+type PerfKey =
+    | `wake.${WakeStage}`
+    | "templates.ran"
+    | "templates.skipped"
+    | "background.sweep"
+    | "http.compress"
+    | "room.push"
+    | "session.broadcast";
+
+/** Upper bounds of the histogram's buckets; one more holds the rest. */
+const PERF_BOUNDS_MS = [1, 5, 25, 100, 500, 2_000];
+
+type PerfStat = { count: number; totalMs: number; maxMs: number; buckets: number[] };
+
+/** How often things happen and how long they take, in memory since the start: fixed in size, never stored or sent. */
+export const perfStats = new (class {
+    readonly #stats = new Map<PerfKey, PerfStat>();
+
+    record(key: PerfKey, ms = 0): void {
+        const stat = this.#stats.get(key) ?? {
+            count: 0,
+            totalMs: 0,
+            maxMs: 0,
+            buckets: Array<number>(PERF_BOUNDS_MS.length + 1).fill(0),
+        };
+        const bucket = PERF_BOUNDS_MS.findIndex((bound) => ms <= bound);
+
+        stat.count++;
+        stat.totalMs += ms;
+        stat.maxMs = Math.max(stat.maxMs, ms);
+        stat.buckets[bucket === -1 ? PERF_BOUNDS_MS.length : bucket]!++;
+        this.#stats.set(key, stat);
+    }
+
+    async time<T>(key: PerfKey, work: () => T | Promise<T>): Promise<T> {
+        const started = performance.now();
+
+        try {
+            return await work();
+        } finally {
+            this.record(key, performance.now() - started);
+        }
+    }
+
+    snapshot(): Partial<Record<PerfKey, PerfStat>> {
+        return structuredClone(Object.fromEntries(this.#stats));
+    }
+})();
+
 /** Timing stamped onto a terminal provider message: plain numbers, so it survives the entry's JSON copy. */
 export type StreamTiming = { startedAt: number; endedAt: number; firstTokenAt?: number };
 export type TimingFields = { nadiTiming?: StreamTiming; pocketTiming?: StreamTiming };

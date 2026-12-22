@@ -17,7 +17,7 @@ const { inPage } = ui;
 let { app, page, base, server } = ui;
 
 /** What each connection said it had of its session, as the server read it (`Client.have`). */
-const attached: { id: number | null; have: string | null }[] = [];
+const attached: { id: number | null; have: string | null; held?: boolean }[] = [];
 
 before(async () => {
     await ui.ready;
@@ -31,13 +31,25 @@ before(async () => {
     const focus = app.focus.bind(app);
 
     app.attach = (client: Client) => {
-        attached.push({
+        const connection: (typeof attached)[number] = {
             id: client.conversationId === undefined ? null : Number(client.conversationId),
             have:
                 client.have === undefined
                     ? null
                     : `${client.have.from}.${client.have.count}.${client.have.key}.${client.have.build}`,
-        });
+        };
+        const send = client.send;
+
+        // Whether its first view went on from what it named.
+        client.send = (event, data) => {
+            if (event === "view") {
+                connection.held ??= (data as { orderFrom?: number }).orderFrom !== undefined;
+            }
+
+            send.call(client, event, data);
+        };
+
+        attached.push(connection);
 
         return attach(client);
     };
@@ -323,15 +335,18 @@ test(
                 15_000,
             );
 
-            // Another run of the server (a restart): what the device kept is neither shown nor named, and it goes.
+            // Another run of the server (a restart): named by content, so what is still so need not come again.
             const build = app.build;
 
             (app as { build: string }).build =
                 build === "0".repeat(16) ? "1".repeat(16) : "0".repeat(16);
 
             try {
-                assert.equal((await reload()).have, null, "another run's is not used");
+                const named = await reload();
+
+                assert.match(named.have ?? "", new RegExp(`\\.${build}$`), "named");
                 await settled();
+                assert.equal(named.held, true, "and still so: it did not come again");
                 await sameAsFresh(session, "after a restart");
             } finally {
                 (app as { build: string }).build = build;
@@ -957,23 +972,22 @@ async function checkMixedTabMarks(tab: PreferenceTab, old: PreferenceTab) {
     const observed = () =>
         tab.evaluate(`
         const { store } = await import("/sessions/stream/store.js");
-        return [store.state.foldedLinked, Boolean(store.state.peekSeen[91])];
+        return [store.state.expandedLinked, Boolean(store.state.peekSeen[91])];
     `);
 
     await old.evaluate(`
-        localStorage.setItem("noid.foldedLinked", "[91]");
+        localStorage.setItem("nadi.expandedLinked", "[91]");
         localStorage.setItem("pocket.peekSeen.91", String(Date.now()));
     `);
     await until(
         async () => JSON.stringify(await observed()) === "[[91],true]",
-        "legacy updates from the old tab",
+        "expandedLinked and legacy peekSeen updates from the other tab",
     );
     await tab.evaluate(`
-        (await import("/sessions/stream/store.js")).toggleFoldedLinked(91);
+        (await import("/sessions/stream/store.js")).toggleLinkedFold(91);
         (await import("/sessions/list/seen.js")).restoreSeen({91: 0});
     `);
     await old.evaluate(`
-        localStorage.setItem("noid.foldedLinked", "[92]");
         localStorage.setItem("pocket.peekSeen.91", String(Date.now() + 1));
         localStorage.setItem("pocket.peekSeen.92", String(Date.now()));
     `);
@@ -987,7 +1001,7 @@ async function checkMixedTabMarks(tab: PreferenceTab, old: PreferenceTab) {
     assert.deepEqual(
         await observed(),
         [[], false],
-        "later old updates cannot undo canonical clears",
+        "canonical clear holds across tabs and later old peekSeen cannot undo it",
     );
     assert.equal(
         await old.evaluate(`return localStorage.getItem("pocket.peekSeen.90")`),
@@ -1012,7 +1026,6 @@ test(
             sessionStorage.setItem("pocket.browser", "1");
             localStorage.setItem("pocket.debugFace", "noid");
             localStorage.setItem("pocket.peekSeen.90", "1");
-            localStorage.setItem("noid.foldedLinked", "[90]");
         `);
             await tab.navigate(`/login?token=${encodeURIComponent(app.config.ownerToken)}`);
             await old.navigate("/icon.svg");

@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "n
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { after, test, type TestContext } from "node:test";
-import type { ConversationId } from "@earendil-works/pi-durable";
+import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { createHandler } from "../../../src/server/http.ts";
 import { BotPoliciesDoc, McpCatalogDoc, McpServersDoc } from "../../../src/server/storage/docs.ts";
 import { liveHostDevelopment } from "../../../src/server/nadi/computer/host-cutover.ts";
@@ -118,6 +118,57 @@ async function grants(app: App, id: ConversationId, names: string[]) {
 
 const conversation = (app: App, path: string) =>
     app.bots.list().find(({ bot }) => bot.file === path)!.conversationId;
+
+test("the agent-file look runs a template pass only after a change, when asked, or within a minute", async (t) => {
+    seed();
+    const path = join(agents, "gate.md");
+    const gate = `---\nname: Gate\nnoidFolder: ${work}\nnadi: {template: base, templateMode: follow}\n---\nWork.\n`;
+
+    writeFileSync(path, gate);
+    const app = await openApp(model, join(root, "template-gate"), undefined, { mainBot: true });
+
+    t.after(() => (unlinkSync(path), app.close()));
+    const id = conversation(app, path);
+    const pass = t.mock.method(app.toolPolicies, "syncTemplates");
+
+    const passes = async (look = () => app.bots.syncAgentFiles()) => {
+        pass.mock.resetCalls();
+        await look();
+
+        return pass.mock.callCount();
+    };
+
+    const hasGrep = async () =>
+        JSON.stringify((await app.harness.snapshot(AgentDoc, id, context))?.tools).includes("grep");
+
+    const change = async (what: string, act: () => unknown) => {
+        // A pass that saved something is followed by one that finds nothing more to save.
+        await passes();
+        await passes();
+        assert.equal(await passes(), 0, "nothing changed");
+        await act();
+        assert.equal(await passes(), 1, what);
+    };
+
+    assert.equal(await hasGrep(), false);
+    await change("templates file", () =>
+        writeFileSync(
+            templates,
+            readFileSync(templates, "utf8").replace('"read"', '"read","grep"'),
+        ),
+    );
+    assert.equal(await hasGrep(), true, "the pass projects the new recipe");
+    await change("saved policy", () =>
+        app.harness.commit(async (tx) => {
+            (await tx.doc(BotPoliciesDoc)).bots.other = {};
+        }, context),
+    );
+    await change("agent file", () => writeFileSync(path, `${gate}More.\n`));
+    assert.equal(await passes(() => app.bots.resyncAgentFiles()), 1, "asked for");
+    const later = Date.now() + 59_000;
+
+    await change("a minute passed", () => t.mock.method(Date, "now", () => later));
+});
 
 test("legacy followers stay fail-closed and block recipe edits until detached; detach keeps access and the tag across restart", async (t) => {
     seed();

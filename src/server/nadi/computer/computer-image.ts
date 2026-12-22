@@ -33,6 +33,7 @@ const FILES = [
     "Dockerfile",
     "browser-policy.json",
     "cdp-bridge.py",
+    "desktop-tree.py",
     "fluxbox/apps",
     "fluxbox/init",
     "install-image-packages.sh",
@@ -192,6 +193,11 @@ export function planImage(
         for (const name of CAMOFOX_FILES) {
             files.push(readEntry(`camofox-source/${name}`, join(server, name), 512 * 1024));
         }
+
+        // The Camofox installer imports it (../../../../npm-cli.ts from its folder).
+        files.push(
+            readEntry("src/npm-cli.ts", join(dirname(context), "src/npm-cli.ts"), 256 * 1024),
+        );
     }
 
     for (const name of APP_HOME_FILES) {

@@ -135,12 +135,61 @@ async function checkNeighbor(href: string) {
         path: `/api/c/${workerId}/download`,
         bytes: "worker neighbor bytes",
     });
+    await checkStandaloneDownload(workerId);
     assert.equal(
         await ui.inPage(
             `return JSON.stringify(document.querySelector('${viewer} [title="Mention it in the message box"]') === null);`,
         ),
         true,
     );
+}
+
+async function checkStandaloneDownload(expectedWorkerId: ConversationId) {
+    const beforeUrl = await ui.inPage<string>(`return JSON.stringify(location.href);`);
+
+    await ui.inPage(`
+        window.__sharedDownload = null;
+        Object.defineProperty(navigator, 'standalone', { configurable: true, value: true });
+        navigator.canShare = ({ files }) => Array.isArray(files) && files.length === 1;
+        navigator.share = async ({ files }) => {
+            const file = files[0];
+            window.__sharedDownload = {
+                name: file.name,
+                type: file.type,
+                text: await file.text(),
+            };
+        };
+        return 'null';
+    `);
+
+    try {
+        await click(`${viewer} a[download]`);
+        await see(
+            `document.querySelector('[data-part="download-toast"]')?.dataset.phase === 'ready'`,
+            "iOS standalone download reaches Ready without navigating away",
+        );
+        assert.equal(await ui.inPage<string>(`return JSON.stringify(location.href);`), beforeUrl);
+        await click('[data-part="download-share"]');
+        await see(`!document.querySelector('[data-part="download-toast"]')`, "share clears toast");
+        const shared = await ui.inPage<{ name: string; type: string; text: string }>(
+            `return JSON.stringify(window.__sharedDownload);`,
+        );
+
+        assert.deepEqual(shared, {
+            name: "neighbor.txt",
+            type: "text/plain",
+            text: "worker neighbor bytes",
+        });
+        assert.ok(expectedWorkerId > 0);
+    } finally {
+        await ui.inPage(`
+            delete navigator.standalone;
+            delete navigator.canShare;
+            delete navigator.share;
+            (await import('/shell/downloads.js')).clearDownload();
+            return 'null';
+        `);
+    }
 }
 
 async function checkDenials(caller: ConversationId, groupFile: string) {

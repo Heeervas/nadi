@@ -27,7 +27,7 @@ import type { TrialToolView } from "../extensions/nadi-evals/trial-runtime.ts";
 import type { AgentFile } from "../nadi/agent-files/agent-files.ts";
 import type { BotProfile } from "../nadi/bots/bots.ts";
 import type { FunctionModels } from "../nadi/function-models/function-models.ts";
-import type { Computer } from "../nadi/computer/computer.ts";
+import type { ComputerAppsBridge } from "../nadi/computer/computer.ts";
 import type { SecretVault } from "../access/secrets.ts";
 import type { McpManager } from "../nadi/mcp/manager.ts";
 import type { Gallery } from "../gallery.ts";
@@ -712,6 +712,10 @@ export interface NadiHost {
     readonly mcpEval: McpManager["eval"];
     /** Committed document reads after startup recovery; undefined when startup was closed. */
     whenReady(): Promise<DocumentReader | undefined>;
+    /** Internal: background eval transitions after whenReady, outside a web or tool task. */
+    evalCommit: WebRequest["commit"];
+    isPausedAll(): boolean;
+    onResumeAll(listener: () => void): () => void;
     /** Attribute an app-authored submission to its payer. */
     requestFor(userId: string, key: string): string;
     /** Whether a Host vision tool call belongs to a private, live owner turn. */
@@ -874,10 +878,7 @@ export interface NadiHost {
     ownerEvalActor(conversationId: ConversationId, taskId: TaskId): Promise<string | undefined>;
     /** The main bot's original session, or the owner's first session if there is no main bot. */
     ownerDefaultConversationId(): ConversationId | undefined;
-    /**
-     * Models Pi may start subagents on besides the session's own (`provider/modelId`); frozen lease list for eval trials,
-     * else owner config (empty by default).
-     */
+    /** Extra subagent models (provider/modelId): frozen eval lease or owner config (default empty). */
     subagentModels(conversationId?: ConversationId): readonly string[];
     /**
      * Why Pi may not use a model now, in words for Pi to pass on (not known here, its provider not signed in, or its
@@ -901,10 +902,7 @@ export interface NadiHost {
         message: string,
         target?: ConversationId | "owner",
     ): void;
-    /**
-     * Why work Pi would start in a conversation with nobody asking (a subagent's report, say) may not start now: the
-     * spend limit its session or whoever pays there reached. Undefined when it may.
-     */
+    /** Session or payer spend limit blocking unsolicited work (e.g. subagent reports), else undefined. */
     heldBack(conversationId: ConversationId): string | undefined;
     /** Call `listener` whenever the owner changes a spend limit; returns how to stop. */
     onLimitsChanged(listener: () => void): () => void;
@@ -1045,7 +1043,7 @@ export interface NadiHost {
         | "shareTheme"
     >;
     /** Internal to the built-in Apps extension. Hidden from drop-ins. */
-    readonly computerApps?: Pick<Computer, "appsSnapshot" | "restartApp">;
+    readonly computerApps?: ComputerAppsBridge;
     /** Internal to Session cleanup (`session-cleanup.ts`). Hidden from drop-in extensions. */
     readonly sessionCleanup?: Pick<
         SessionCleanup,

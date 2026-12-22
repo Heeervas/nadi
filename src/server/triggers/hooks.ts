@@ -962,9 +962,9 @@ export class Hooks {
             throw new HttpError(503, "The main bot's session tools are turned off on this server.");
         }
 
-        // Paused by the owner when its bot moved to Host: the post is refused, not queued here.
-        if (app.bots.pausedRoute({ hook: hook.id })) {
-            throw new HttpError(503, PAUSED);
+        // Paused by the owner (Stop all, or its bot moved to Host): the post is refused, not queued here.
+        if (app.pausedAll || app.bots.pausedRoute({ hook: hook.id })) {
+            throw new HttpError(503, app.pausedAll ?? PAUSED);
         }
 
         return person;
@@ -1707,10 +1707,10 @@ export class Hooks {
         }
 
         // Paused while its gate ran: the decision is dropped, so a later post asks the gate again.
-        if (app.bots.pausedRoute({ hook: hookId })) {
+        if (app.pausedAll || app.bots.pausedRoute({ hook: hookId })) {
             await this.#clearHookDecision(hookId, key);
 
-            throw new HttpError(503, PAUSED);
+            throw new HttpError(503, app.pausedAll ?? PAUSED);
         }
 
         return { latest, currentPerson };

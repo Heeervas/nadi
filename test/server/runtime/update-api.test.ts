@@ -695,13 +695,17 @@ test("customBotAdvisory tracks installed release and hides on failed updates", u
     assert.equal(advisory?.id, "orchestration-unification-0.16");
     assert.match(advisory?.prompt ?? "", /Nadi v0\.16\.0[^]*Do not edit/);
     assert.equal(customBotAdvisoryFor("0.16.0", { ok: false }), undefined);
+    const v17 = customBotAdvisoryFor("0.17.0");
+
+    assert.equal(v17?.id, "setup-review-0.17");
+    assert.match(v17?.prompt ?? "", /Reply in your owner's language[^]*Proactivity v2/);
 
     const checkout = join(root, "advisory-checkout");
 
     mkdirSync(checkout, { recursive: true });
     const { call, data } = await api(t, "advisory-api", { updateCheckout: checkout });
 
-    assert.equal((await call("GET")).body.customBotAdvisory?.id, "orchestration-unification-0.16");
+    assert.equal((await call("GET")).body.customBotAdvisory?.id, "setup-review-0.17");
     writeFileSync(
         join(data, "update.json"),
         JSON.stringify({

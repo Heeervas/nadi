@@ -201,3 +201,57 @@ test("invalid layouts leave stored data alone and viewer/scoped streams get no s
         }
     }
 });
+
+test("pinnedRoutines and pinnedPulses validate, persist, survive older clients, and clear explicitly", async () => {
+    const me = owner(app);
+    const start = (await app.hello(me)).sidebarLayout!;
+    const withOptIns = {
+        ...layout,
+        pinnedRoutines: ["42:daily-check"],
+        pinnedPulses: ["work"],
+    };
+    const saved = await app.sidebarLayout.set(me, {
+        user: me.id,
+        rev: start.rev,
+        layout: withOptIns,
+    });
+
+    assert.equal(saved.accepted, true);
+    assert.deepEqual(saved.layout!.pinnedRoutines, ["42:daily-check"]);
+    assert.deepEqual(saved.layout!.pinnedPulses, ["work"]);
+
+    // Older tab omitting the new optional keys preserves them.
+    const olderSave = await app.sidebarLayout.set(me, {
+        user: me.id,
+        rev: saved.rev,
+        layout: { ...layout, botOrder: ["work"] },
+    });
+
+    assert.equal(olderSave.accepted, true);
+    assert.deepEqual(olderSave.layout!.pinnedRoutines, ["42:daily-check"]);
+    assert.deepEqual(olderSave.layout!.pinnedPulses, ["work"]);
+
+    // Explicit empty arrays clear them.
+    const cleared = await app.sidebarLayout.set(me, {
+        user: me.id,
+        rev: olderSave.rev,
+        layout: { ...layout, pinnedRoutines: [], pinnedPulses: [] },
+    });
+
+    assert.equal(cleared.accepted, true);
+    assert.deepEqual(cleared.layout!.pinnedRoutines, []);
+    assert.deepEqual(cleared.layout!.pinnedPulses, []);
+
+    for (const invalid of [
+        { ...layout, pinnedRoutines: ["1:constructor"] },
+        { ...layout, pinnedRoutines: ["0:daily"] },
+        { ...layout, pinnedRoutines: ["bad-key"] },
+        { ...layout, pinnedPulses: ["__proto__"] },
+        {
+            ...layout,
+            pinnedPulses: Array.from({ length: 129 }, (_, i) => `bot-${i}`),
+        },
+    ]) {
+        assert.equal((await post({ user: me.id, rev: cleared.rev, layout: invalid })).status, 400);
+    }
+});

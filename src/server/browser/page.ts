@@ -12,6 +12,7 @@ import {
     type PageDownload,
     type Purchase,
     type Saved,
+    type SnapshotOptions,
     type Target,
 } from "./backend.ts";
 import type { Connection, Json } from "./cdp.ts";
@@ -31,16 +32,8 @@ import { detectCodeRow, focusCodeBeforeSubmit, typeCode } from "./code-fields.ts
 import { clamp, presetOf, type Viewport } from "./viewport.ts";
 import { cutWhole } from "../sessions/records/cut.ts";
 import { FETCH_SIGN_IN, PageSignIn } from "./http-auth.ts";
+import { keptValueNote, type KeptValue } from "./observation.ts";
 import { withoutUserinfo } from "./urls.ts";
-
-/** What a field that may drop part of an insert kept (`KEPT_VALUE_SCRIPT`). */
-type KeptValue = {
-    value: string;
-    number: boolean;
-    limit?: number;
-    password?: boolean;
-    single?: boolean;
-};
 
 const MAX_LOGS = 300;
 /** Frame numbers, for every page: a page opened again goes on from where the last one was. */
@@ -119,6 +112,7 @@ function enabled<T extends { label: string; disabled?: boolean }>(found: T): T {
     if (found.disabled === true) {
         throw new BrowserError(
             `${found.label} is disabled, so nothing happened. Pick another control from a new snapshot.`,
+            { rejected: true },
         );
     }
 
@@ -132,7 +126,7 @@ function aborted(signal: AbortSignal | undefined): void {
 }
 
 /** A page script's result, or its exception as an error. */
-function evaluated(response: Json): Json {
+function evaluated(response: Json, rejected = false): Json {
     if (response.exceptionDetails !== undefined) {
         const details = response.exceptionDetails;
         const message =
@@ -141,7 +135,9 @@ function evaluated(response: Json): Json {
             details.text ??
             "The script failed";
 
-        throw new BrowserError(String(message).split("\n    at ")[0] ?? "The script failed");
+        throw new BrowserError(String(message).split("\n    at ")[0] ?? "The script failed", {
+            rejected,
+        });
     }
 
     return response.result?.value;
@@ -183,12 +179,14 @@ export class BrowserPage implements BrowserTab {
     #loading = false;
     #starts = 0;
     #stops = 0;
+    #lastSettled = true;
     readonly #stopWaiters = new Set<() => void>();
     #viewport: Viewport;
     #canGoBack = false;
     #canGoForward = false;
     #logs: LogEntry[] = [];
     #logSeq = 0;
+    #dialogSeq = 0;
     #downloads: PageDownload[] = [];
     #downloadSeq = 0;
     readonly #downloadWaiters = new Set<() => void>();
@@ -294,6 +292,9 @@ export class BrowserPage implements BrowserTab {
 
     get viewport(): Viewport {
         return { ...this.#viewport };
+    }
+    get lastSettled(): boolean {
+        return this.#lastSettled;
     }
 
     /** Send a command to the page; a reload or stop again while a navigation swaps its document (`RETRY_WHILE_SWAPPING`). */
@@ -632,6 +633,8 @@ export class BrowserPage implements BrowserTab {
 
         if (level === "error") {
             this.#errors++;
+        } else if (level === "dialog") {
+            this.#dialogSeq = entry.seq;
         }
 
         this.#changed();
@@ -925,15 +928,12 @@ export class BrowserPage implements BrowserTab {
 
     // ─── Navigation ───────────────────────────────────────────────────────────
 
-    /** Where loading stands before an action, to tell the loads it started from those already going on. */
     #mark(): { starts: number; stops: number } {
+        this.#lastSettled = true;
+
         return { starts: this.#starts, stops: this.#stops };
     }
 
-    /**
-     * Wait for the load an action started, until it stops; false when that took longer than `timeoutMs`. A load that was
-     * going on before (a request that never ends) does not count. With `started`, the action surely started one.
-     */
     async #settle(
         mark: { starts: number; stops: number },
         timeoutMs: number,
@@ -941,7 +941,6 @@ export class BrowserPage implements BrowserTab {
         started = false,
     ): Promise<boolean> {
         if (!started) {
-            // A navigation a click starts begins a moment later.
             await wait(this.#settleMs);
 
             if (this.#starts === mark.starts) {
@@ -958,6 +957,7 @@ export class BrowserPage implements BrowserTab {
                 clearTimeout(timer);
                 signal?.removeEventListener("abort", stop);
                 this.#stopWaiters.delete(wake);
+                this.#lastSettled = ok;
                 done(ok);
             };
 
@@ -1148,13 +1148,14 @@ export class BrowserPage implements BrowserTab {
 
     // ─── What Pi does ─────────────────────────────────────────────────────────
 
-    async #evaluate(expression: string, timeoutMs = 15_000): Promise<Json> {
+    async #evaluate(expression: string, timeoutMs = 15_000, rejected = false): Promise<Json> {
         return evaluated(
             await this.#send(
                 "Runtime.evaluate",
                 { expression, returnByValue: true, awaitPromise: true, userGesture: true },
                 timeoutMs,
             ),
+            rejected,
         );
     }
 
@@ -1182,10 +1183,11 @@ export class BrowserPage implements BrowserTab {
         ) {
             throw new BrowserError(
                 "Say what to act on: a ref from the snapshot, a selector, a label, or x and y.",
+                { rejected: true },
             );
         }
 
-        return await this.#evaluate(`(${LOCATE_SCRIPT})(${JSON.stringify(target)})`);
+        return await this.#evaluate(`(${LOCATE_SCRIPT})(${JSON.stringify(target)})`, 15_000, true);
     }
 
     /**
@@ -1293,55 +1295,87 @@ export class BrowserPage implements BrowserTab {
         return found.label;
     }
 
-    /**
-     * Type into a target (clicking it first), or into what has focus. Replaces what the field holds unless `append`.
-     * Returns what it typed into, and with `submit`, whether the page submitted a code itself (Enter is then not
-     * pressed, but its load is waited for as Enter's would be).
-     */
+    async #pageNavigated(url: string, loader: string): Promise<boolean> {
+        if (this.#url !== url || this.#loaderId !== loader || this.#loading) {
+            return true;
+        }
+
+        const href = await this.#evaluate("location.href").catch(() => null);
+
+        if (href === null) {
+            return this.#url !== url || this.#loaderId !== loader || this.#loading;
+        }
+
+        return (
+            withoutUserinfo(String(href)) !== url ||
+            this.#url !== url ||
+            this.#loaderId !== loader ||
+            this.#loading
+        );
+    }
+
+    async #selectFieldText(text: string): Promise<void> {
+        const field = await this.#evaluate(SELECT_ALL_SCRIPT);
+
+        if (field === "keys") {
+            await this.#key("a", 2);
+        }
+
+        if ((field === "selected" || field === "keys") && text === "") {
+            await this.#key("Backspace", 0);
+        }
+    }
+
     async type(
         target: Target | undefined,
         text: string,
         options: { append?: boolean; submit?: boolean; signal?: AbortSignal } = {},
-    ): Promise<{ label: string; pageSubmitted: boolean; note?: string }> {
+    ): Promise<{ label: string; pageSubmitted: boolean; note?: string; interrupted?: string }> {
         this.usedAt = Date.now();
+        const startUrl = this.#url;
+        const startLoader = this.#loaderId;
+        const startMark = this.#mark();
         let label = "the focused element";
-        let note: string | undefined;
         let clicked = false;
 
-        if (
-            target !== undefined &&
-            (target.ref ?? target.selector ?? target.label ?? target.x) !== undefined
-        ) {
+        if (target && (target.ref ?? target.selector ?? target.label ?? target.x) !== undefined) {
             const found = enabled(await this.locate(target));
 
             await this.#click({ x: found.x, y: found.y }, "left", 1);
             label = found.label;
             clicked = true;
+
+            if (await this.#pageNavigated(startUrl, startLoader)) {
+                await this.#settle(startMark, 10_000, options.signal);
+
+                return {
+                    label,
+                    pageSubmitted: false,
+                    interrupted: "clicking the target navigated the page before typing",
+                };
+            }
         }
 
         const evaluate = (expression: string) => this.#evaluate(expression);
         const row = await detectCodeRow(evaluate, text, clicked);
 
-        // A code's row is selected box by box as it is typed (`#typeCode`).
-        if (options.append !== true && !row.box) {
-            const field = await this.#evaluate(SELECT_ALL_SCRIPT);
+        if (clicked && (await this.#pageNavigated(startUrl, startLoader))) {
+            await this.#settle(startMark, 10_000, options.signal);
 
-            // Some fields (email, number) cannot be selected by script: the editor's select-all works on them.
-            if (field === "keys") {
-                await this.#key("a", 2);
-            }
-
-            if ((field === "selected" || field === "keys") && text === "") {
-                await this.#key("Backspace", 0);
-            }
+            return {
+                label,
+                pageSubmitted: false,
+                interrupted: "clicking the target navigated the page before typing",
+            };
         }
 
-        // Code fields with a box per character take keys one at a time, as focus moves along; every other field takes
-        // the text in one insert. A code the page took itself (a form submitted, a load started, or the row emptied or
-        // gone) was submitted by the page: Enter would send it again.
-        let submitted = false;
-        // Where loading stood before typing: a code whose page submits it starts a load that Enter's wait would see.
+        if (options.append !== true && !row.box) {
+            await this.#selectFieldText(text);
+        }
+
         const mark = this.#mark();
+        let submitted = false;
+        let note: string | undefined;
 
         if (row.box) {
             submitted = await typeCode(
@@ -1360,76 +1394,29 @@ export class BrowserPage implements BrowserTab {
         } else if (text !== "") {
             await this.#send("Input.insertText", { text });
 
-            // A field that drops part of the text says so rather than keep it silently: a number field what is not a
-            // number ("12a" leaves "12"; spaces aside, and the same number written another way is what was typed), a
-            // field with a length limit what goes past it. The field was noted as select-all ran. It is a note, not an
-            // error: the text went in as before, and Enter still follows with submit (neither upstream checks plain
-            // fields; a page may clamp or cut on purpose).
             if (options.append !== true) {
                 const kept = (await this.#evaluate(KEPT_VALUE_SCRIPT).catch(
                     () => null,
                 )) as KeptValue | null;
 
-                if (kept !== null) {
-                    // A field may format what it keeps: only text cut at the limit counts, as the field takes it (a
-                    // one-line field makes each line break a space; spaces at the end are nothing to keep, but in a
-                    // password, where they are part of it), in the units its limit counts (an emoji is two). A mask
-                    // that keeps all but punctuation and spaces (a phone number without its dashes) cut nothing.
-                    const lines = kept.single === true ? text.replace(/\r\n|[\r\n]/g, " ") : text;
-                    const taken = kept.password === true ? lines : lines.trimEnd();
-                    // What is left once punctuation, spaces, and currency and math signs ($, +), which masks add or drop, are
-                    // taken out (an emoji stays); all of a password.
-                    const code = (value: string) =>
-                        kept.password === true
-                            ? value
-                            : value.replace(/[\p{P}\p{Z}\p{Sc}\p{Sm}\s]/gu, "");
-                    const cut =
-                        !kept.number &&
-                        kept.limit !== undefined &&
-                        taken.length > kept.limit &&
-                        kept.value.length < taken.length &&
-                        code(kept.value) !== code(taken);
-                    // A field with no limit that kept one letter or digit of several, the first or the last: a box per
-                    // character with no maxlength (a chip, or a mask that drops a country code, keeps more than one).
-                    const letters = (value: string) =>
-                        value.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
-                    const lost =
-                        !kept.number &&
-                        kept.limit === undefined &&
-                        [...letters(kept.value)].length === 1 &&
-                        [...letters(taken)].length > 1 &&
-                        (letters(taken).startsWith(letters(kept.value)) ||
-                            letters(taken).endsWith(letters(kept.value)));
-                    const typed = text.replace(/\s+/g, "");
-                    const dropped =
-                        kept.number &&
-                        kept.value !== typed &&
-                        !(kept.value !== "" && Number(kept.value) === Number(typed));
-
-                    if (lost) {
-                        note = `${label} kept ${
-                            kept.password === true
-                                ? `${String(kept.value.length)} of ${String(taken.length)} characters`
-                                : `"${kept.value}" of "${text}"`
-                        }: a field per character may need a key at a time (press each).`;
-                    } else if (cut || dropped) {
-                        note = kept.number
-                            ? `${label} is a number field: it kept "${kept.value}" of "${text}".`
-                            : `${label} takes ${String(kept.limit)} ${kept.limit === 1 ? "character" : "characters"}: it kept ${
-                                  // A password is not repeated: only how much of it went in.
-                                  kept.password === true
-                                      ? `${String(kept.value.length)} of ${String(taken.length)}`
-                                      : `"${kept.value}" of "${text}"`
-                              }.`;
-                    }
-                }
+                note = kept === null ? undefined : keptValueNote(kept, label, text);
             }
         }
 
-        // A code the page submitted itself: Enter would send it again. Its load is waited for as Enter's would be.
         if (submitted) {
             await this.#settle(mark, 10_000, options.signal);
         } else if (options.submit === true) {
+            if (await this.#pageNavigated(startUrl, startLoader)) {
+                await this.#settle(startMark, 10_000, options.signal);
+
+                return {
+                    label,
+                    pageSubmitted: false,
+                    ...(note === undefined ? {} : { note }),
+                    interrupted: "typing navigated the page before submitting",
+                };
+            }
+
             const before = this.#mark();
 
             if (row.box) {
@@ -1443,10 +1430,6 @@ export class BrowserPage implements BrowserTab {
         return { label, pageSubmitted: submitted, ...(note === undefined ? {} : { note }) };
     }
 
-    /**
-     * Where typing a code stands (`TYPING_STATE_SCRIPT`), selecting the focused box's text first with `select`. A page
-     * that could not be read comes back `failed`, with focus gone (`#typeCode` decides what that means).
-     */
     async press(combo: string, options: { signal?: AbortSignal } = {}): Promise<void> {
         this.usedAt = Date.now();
         const { key, modifiers } = parseKeys(combo);
@@ -1462,6 +1445,8 @@ export class BrowserPage implements BrowserTab {
         return String(
             await this.#evaluate(
                 `(${SELECT_OPTION_SCRIPT})(${JSON.stringify(target)}, ${JSON.stringify(value)})`,
+                15_000,
+                true,
             ),
         );
     }
@@ -1479,11 +1464,13 @@ export class BrowserPage implements BrowserTab {
             15_000,
         );
 
-        evaluated(found);
+        evaluated(found, true);
         const objectId = found.result?.objectId as string | undefined;
 
         if (objectId === undefined) {
-            throw new BrowserError("No file upload there: take a new snapshot.");
+            throw new BrowserError("No file upload there: take a new snapshot.", {
+                rejected: true,
+            });
         }
 
         try {
@@ -1523,17 +1510,14 @@ export class BrowserPage implements BrowserTab {
         return `${amount >= 0 ? "down" : "up"} ${Math.abs(amount)}px`;
     }
 
-    async snapshot(maxChars = limitRow("browserSnapshotChars").default): Promise<{
-        lines: string;
-        truncated: boolean;
-        controls: number;
-        scrollY: number;
-        scrollHeight: number;
-        innerHeight: number;
-    }> {
+    async snapshot(maxChars = limitRow("browserSnapshotChars").default, options?: SnapshotOptions) {
+        options?.signal?.throwIfAborted();
         this.usedAt = Date.now();
 
-        return await this.#evaluate(snapshotScript(maxChars), 20_000);
+        return (await this.#evaluate(
+            snapshotScript(maxChars),
+            options?.timeoutMs ?? 20_000,
+        )) as Awaited<ReturnType<BrowserTab["snapshot"]>> & { controls: number };
     }
 
     /**
@@ -1705,6 +1689,9 @@ export class BrowserPage implements BrowserTab {
 
     get logSeq(): number {
         return this.#logSeq;
+    }
+    get dialogSeq(): number {
+        return this.#dialogSeq;
     }
 
     /** The browser-level event identifies a popup by its main frame, whose ID is its target ID. */

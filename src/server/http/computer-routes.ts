@@ -15,43 +15,50 @@ export async function computerRoutes(
 ): Promise<void> {
     requireOwner(user, "Only the owner can manage the computer.");
 
-    if (request.method === "GET") {
-        if (action === undefined) {
-            return json(response, 200, await app.computer.status());
+    const { computer, config } = app;
+
+    switch (`${request.method} ${action ?? ""}`) {
+        case "GET ":
+            return json(response, 200, await computer.status());
+        case "GET installed-tools":
+            return json(response, 200, await computer.installedTools());
+        case "GET startup":
+            return json(response, 200, { startOnBoot: config.computerStartOnBoot });
+
+        case "PUT startup": {
+            const body = await readJson<{ startOnBoot?: unknown } | null>(request, 256);
+
+            return json(response, 200, {
+                startOnBoot: config.setComputerStartOnBoot(body?.startOnBoot),
+            });
         }
 
-        if (action === "installed-tools") {
-            return json(response, 200, await app.computer.installedTools());
+        case "PUT binds":
+            return json(response, 200, await computer.saveBinds(await readJson<BindEdit>(request)));
+
+        case "PUT packages": {
+            const edit = await readJson<Record<string, unknown>>(request, PACKAGE_REQUEST_BYTES);
+
+            return json(response, 200, computer.savePackages(edit));
         }
+
+        case "POST rebuild": {
+            const { revision } = await readJson<{ revision?: unknown }>(request, 256);
+
+            return json(response, 202, computer.requestRebuild(revision));
+        }
+
+        case "POST restart":
+            return json(response, 202, computer.requestMaintenance("restart"));
+        case "POST recreate":
+            return json(response, 202, computer.requestMaintenance("recreate"));
+        case "DELETE waiting":
+            computer.cancelMaintenance();
+
+            return json(response, 200, { ok: true });
+        default:
+            throw new HttpError(404, "Unknown computer route");
     }
-
-    if (request.method === "PUT" && action === "binds") {
-        return json(response, 200, await app.computer.saveBinds(await readJson<BindEdit>(request)));
-    }
-
-    if (request.method === "PUT" && action === "packages") {
-        const edit = await readJson<Record<string, unknown>>(request, PACKAGE_REQUEST_BYTES);
-
-        return json(response, 200, app.computer.savePackages(edit));
-    }
-
-    if (request.method === "POST" && action === "rebuild") {
-        const { revision } = await readJson<{ revision?: unknown }>(request, 256);
-
-        return json(response, 202, app.computer.requestRebuild(revision));
-    }
-
-    if (request.method === "POST" && (action === "restart" || action === "recreate")) {
-        return json(response, 202, app.computer.requestMaintenance(action));
-    }
-
-    if (request.method === "DELETE" && action === "waiting") {
-        app.computer.cancelMaintenance();
-
-        return json(response, 200, { ok: true });
-    }
-
-    throw new HttpError(404, "Unknown computer route");
 }
 
 export async function desktopRoutes(

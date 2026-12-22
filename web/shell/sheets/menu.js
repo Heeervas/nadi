@@ -14,13 +14,16 @@ import { workingRuns } from "../../subagents/subagent-runs.js";
 import { openSubagent } from "../../subagents/subagents.js";
 import {
     actions,
+    api,
     attempt,
     canSteer,
     canToggleTurns,
     closeSheet,
     collab,
+    notify,
     openSettings,
     openSheet,
+    openShelf,
     openTool,
     scoped,
     signOut,
@@ -39,6 +42,7 @@ import {
     pinAction,
     renameSession,
 } from "../../sessions/list/session-actions.js";
+import { interceptDownloadLink } from "../downloads.js";
 import { html, Icon, item, Keys, modelLabel, Sheet } from "../ui.js";
 
 // Key hints are for people with a keyboard: a touch screen has none.
@@ -148,7 +152,7 @@ function PlacesGrid({ changes = null }) {
             icon: "artifact",
             label: "Artifacts",
             count: view.artifacts.length,
-            run: () => openSheet({ type: "artifacts" }),
+            run: () => openShelf({ tab: "artifacts" }),
         },
         collab() && {
             id: "chat",
@@ -228,20 +232,6 @@ function whereOf(view) {
     return [folderName(view.agent?.cwd), view.agent?.model && modelLabel(view.agent)]
         .filter(Boolean)
         .join(" · ");
-}
-
-/** Alone, the People row is hidden but the pins and notes are not: this row opens them. Until the Session Shelf (W2b). */
-function soloPinsRow(company, view) {
-    return (
-        collab() &&
-        !company && {
-            id: "pins-notes",
-            icon: "pin",
-            label: "Pinned & notes",
-            value: view.pins?.length > 0 ? String(view.pins.length) : "",
-            run: instead({ type: "chat", tab: "pins" }),
-        }
-    );
 }
 
 /**
@@ -427,7 +417,7 @@ function runHeading(run) {
 }
 
 /** One row of a menu: a button, or a link when it downloads something. */
-function PopRow({ id, icon, label, value, keys, run, href, danger = false, disabled = false }) {
+function PopRow({ id, icon, label, value, title, keys, run, href, danger, disabled }) {
     const parts = html`<${Icon} name=${icon} size=${16} class="pop-icon" />
         <span class="pop-label">${label}</span>
         ${value !== undefined && value !== "" && html`<span class="pop-value">${value}</span>`}
@@ -435,7 +425,21 @@ function PopRow({ id, icon, label, value, keys, run, href, danger = false, disab
     const className = `pop-row ${danger ? "danger" : ""}`;
 
     return href
-        ? html`<a class=${className} role="menuitem" data-row=${id} href=${href} download onClick=${closeSheet}>
+        ? html`<a
+              class=${className}
+              role="menuitem"
+              data-row=${id}
+              href=${href}
+              download
+              onClick=${(event) => {
+                  interceptDownloadLink(event, {
+                      url: href,
+                      filename: "conversation.md",
+                      copyable: true,
+                  });
+                  closeSheet();
+              }}
+          >
               ${parts}
           </a>`
         : html`<button
@@ -443,6 +447,7 @@ function PopRow({ id, icon, label, value, keys, run, href, danger = false, disab
               class=${className}
               role="menuitem"
               data-row=${id}
+              title=${title}
               disabled=${disabled || undefined}
               onClick=${run}
           >
@@ -584,9 +589,8 @@ export function MenuSheet() {
                     icon: "artifact",
                     label: "Artifacts",
                     value: view.artifacts.length > 0 ? String(view.artifacts.length) : "",
-                    run: instead({ type: "artifacts" }),
+                    run: () => openShelf({ tab: "artifacts" }),
                 },
-                soloPinsRow(company, view),
                 browserAvailable() && {
                     id: "browser",
                     icon: "globe",
@@ -789,6 +793,20 @@ export function MenuSheet() {
     />`;
 }
 
+/** Stop all: the bots at work stop, and routines and webhooks wait until Resume all (`pause-all.ts`). */
+async function setPausedAll(stop) {
+    closeSheet();
+    const answer = await attempt(() => api(`system/${stop ? "stop-all" : "resume-all"}`, {}));
+
+    if (answer) {
+        store.set({ server: { ...store.state.server, pausedAll: answer.paused } });
+        notify(
+            "info",
+            stop ? `All paused. Chats stopped: ${answer.stopped}.` : "Everything resumed.",
+        );
+    }
+}
+
 /** Who you are here, in a word. */
 const roleLabel = (role) => (role === "owner" ? "Owner" : role === "viewer" ? "Can view" : "Guest");
 
@@ -797,7 +815,11 @@ const roleLabel = (role) => (role === "owner" ? "Owner" : role === "viewer" ? "C
  * their sidebars.
  */
 export function AccountSheet() {
-    const { me } = store.state;
+    const { me, server } = store.state;
+    const paused = server?.pausedAll === true;
+    const pause = paused
+        ? { id: "resume-all", icon: "play", label: "Resume all", value: "Paused" }
+        : { id: "stop-all", icon: "pauseCircle", label: "Stop all", danger: true };
 
     return html`<${PopMenu}
         title="Account"
@@ -819,6 +841,17 @@ export function AccountSheet() {
             </span>
         </button>`}
         groups=${[
+            me?.role === "owner" && me.sessions === undefined
+                ? [
+                      {
+                          ...pause,
+                          title: paused
+                              ? "Routines and webhooks are paused: let them run again"
+                              : "Stops active bots and pauses routines & webhooks",
+                          run: () => setPausedAll(!paused),
+                      },
+                  ]
+                : [],
             [
                 {
                     id: "settings",

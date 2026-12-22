@@ -19,6 +19,11 @@ import type { NadiApp } from "../app.ts";
 import type { Schedule } from "../storage/docs.ts";
 import { HttpError } from "../runtime/errors.ts";
 import { startProfileSession } from "../nadi/bots/coordination/profile-sessions.ts";
+import {
+    refreshContent,
+    refreshTarget,
+    type RefreshContent,
+} from "../extensions/nadi-radar/refresh.ts";
 import { planActions } from "./program-actions.ts";
 import { ownerOf } from "../nadi/bots/owner.ts";
 import { CodemodeBudgetDoc, ProgramGrantDoc, SessionsDoc, ToolOutputDoc } from "../storage/docs.ts";
@@ -48,7 +53,7 @@ export type OrdinaryDecision = {
     quietState?: JsonObject;
     actions?: string[];
     operation?: string;
-} & ({ kind: "skip" } | { kind: "wake" | "report"; text: string });
+} & ({ kind: "skip"; card?: RefreshContent } | { kind: "wake" | "report"; text: string });
 export type ProgramDecision = OrdinaryDecision | { kind: "error"; reason: string };
 export type Observation = ProgramDecision | Ambiguity;
 const failure = (reason: string): ProgramDecision => ({ kind: "error", reason });
@@ -89,7 +94,7 @@ const common = {
 };
 const schema = compile(
     union([
-        obj({ ...common, kind: lit("skip") }),
+        obj({ ...common, kind: lit("skip"), card: opt(obj({}, { open: true })) }),
         obj({
             ...common,
             kind: union([lit("report"), lit("wake")]),
@@ -115,11 +120,27 @@ function decision(value: unknown): OrdinaryDecision {
         throw new Error("Invalid program decision: expected {kind, reason, text?, state?}");
     }
 
-    if (value.kind !== "skip" && !value.text.trim()) {
-        throw new Error("Invalid program decision: report or wake needs text");
+    if (value.kind !== "skip") {
+        if (!value.text.trim()) {
+            throw new Error("Invalid program decision: report or wake needs text");
+        }
+
+        return value;
     }
 
-    return value;
+    const { card, ...skip } = value;
+
+    if (card === undefined) {
+        return skip;
+    }
+
+    if (skip.actions || skip.operation) {
+        throw new Error("A Radar refresh must be read-only");
+    }
+
+    checkProgramSize("card", card, 128 * 1024);
+
+    return { ...skip, card: refreshContent(card) };
 }
 
 // Pi emits the execution header then one text block. Truncated output has a warning prefix,
@@ -271,7 +292,14 @@ function observation(app: NadiApp) {
                             : undefined,
                     );
 
-                    if (result.kind !== "classify") {
+                    // A Radar tap cannot run a normal skip's actions, choose a paid branch, report or wake.
+                    if (
+                        result.kind !== "error" &&
+                        refreshTarget(task.input.occurrence) &&
+                        !(result.kind === "skip" && result.card)
+                    ) {
+                        result = failure("Expected a read-only Radar card");
+                    } else if (result.kind !== "classify") {
                         await planActions(app, runtime, task.input, grant, result, ctx);
                     }
                 } catch {

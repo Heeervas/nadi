@@ -10,7 +10,8 @@ import { Component } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { folderColor } from "../bots/avatar.js";
 import { describeCall } from "../sessions/transcript/calls.js";
-import { finishedUnseen, markSeen, seenSince } from "../sessions/list/seen.js";
+import { markSeen, seenSince } from "../sessions/list/seen.js";
+import { unseenResult } from "../sessions/list/session-state.js";
 import {
     actions,
     api,
@@ -84,7 +85,7 @@ const rank = (session, state, pinned) =>
         ? 0
         : session.busy || (session.subagents?.working ?? 0) > 0
           ? 1
-          : finishedUnseen(session, state)
+          : unseenResult(session, state)
             ? 2
             : pinned.has(session.id)
               ? 3
@@ -116,7 +117,7 @@ export function peekTiles(state = store.state) {
             (session.busy ||
                 session.waiting ||
                 busyAgents(session) > 0 ||
-                finishedUnseen(session, state) ||
+                unseenResult(session, state) ||
                 pinned.has(session.id) ||
                 session.id === lastLeft),
     );
@@ -784,7 +785,7 @@ function tileProps(tiles, compact) {
                 ? "waiting"
                 : session.busy || (session.subagents?.working ?? 0) > 0
                   ? "working"
-                  : finishedUnseen(session, state)
+                  : unseenResult(session, state)
                     ? "done"
                     : "idle";
         // Where only its subagents keep a session waiting or working, the column's label says so. A session waits

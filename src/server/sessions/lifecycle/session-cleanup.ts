@@ -25,9 +25,9 @@ import {
     WatchDoc,
 } from "../../storage/docs.ts";
 import { describe, HttpError } from "../../runtime/errors.ts";
-import { BotMailRelayDoc } from "../../nadi/bots/coordination/intercom.ts";
-import { DelegationsDoc } from "../../nadi/bots/coordination/delegations.ts";
-import { GroupsDoc } from "../../nadi/bots/coordination/groups.ts";
+import { BotMailRelayDoc } from "../../nadi/bots/coordination/intercom-docs.ts";
+import { DelegationsDoc } from "../../nadi/bots/coordination/delegation-provenance.ts";
+import { GroupsDoc } from "../../nadi/bots/coordination/group-docs.ts";
 import {
     checkCompactSpace,
     clearPendingPurge,

@@ -213,38 +213,94 @@ function markChatPanes(chat, anchors, dots) {
     }
 }
 
+function compareRunCreation(a, b) {
+    return (
+        (b.createdAt ?? b.updatedAt ?? 0) - (a.createdAt ?? a.updatedAt ?? 0) ||
+        (b.id ?? 0) - (a.id ?? 0)
+    );
+}
+
+function belongsToRoutineBot(chat, profileId) {
+    return (
+        !chat.archived &&
+        !chat.routineEmptyHome &&
+        (chat.profileId === profileId ||
+            chat.bot?.id === profileId ||
+            chat.worksFor?.id === profileId)
+    );
+}
+
+/** Latest unarchived eligible run per opted-in routine key, by creation order (`createdAt`, then `id`). */
+export function optedInRoutineLatestIds(sessions, profileId, pinnedRoutineKeys = []) {
+    if (!pinnedRoutineKeys?.length) {
+        return new Set();
+    }
+
+    const opted = new Set(pinnedRoutineKeys);
+    const latestByKey = new Map();
+
+    for (const chat of sessions) {
+        const key = belongsToRoutineBot(chat, profileId) ? routineGroupKey(chat) : null;
+
+        if (key === null || !opted.has(key)) {
+            continue;
+        }
+
+        const prev = latestByKey.get(key);
+
+        if (!prev || compareRunCreation(chat, prev) < 0) {
+            latestByKey.set(key, chat);
+        }
+    }
+
+    return new Set([...latestByKey.values()].map((chat) => chat.id));
+}
+
 /**
  * Select eligible routine runs for a bot in the Bots sidebar:
- * waiting, working, failed-unseen, unread (or open/lingering), deduplicated to max 1 per routine
- * with precedence `waiting > working > failed-unseen > unread` and newest `updatedAt` tie-break.
- * If the currently open session is another run of the same routine, it lingers while open.
+ * pinned runs, latest-by-creation run of opted-in routines, one separate actionable winner
+ * (`waiting > working > failed-unseen > unread`), and currently open linger, deduplicated by id.
  */
 export function selectBotRoutineSessions(
     sessions,
     profileId,
     {
+        pinnedIds = [],
+        pinnedRoutineKeys = [],
         activeId = undefined,
         isWorking = isWorkingChat,
         isFailed = () => false,
         isUnread = () => false,
     } = {},
 ) {
+    const pinned = new Set(pinnedIds);
     const eligible = sessions.filter(
         (chat) =>
             !chat.archived &&
             !chat.routineEmptyHome &&
+            routineGroupKey(chat) !== null &&
             (chat.profileId === profileId ||
                 chat.bot?.id === profileId ||
                 chat.worksFor?.id === profileId),
     );
-    const picked = [...routinePicks(eligible, { activeId, isWorking, isFailed, isUnread })];
-    const activeRoutine = eligible.find((chat) => chat.id === activeId && routineGroupKey(chat));
+    const optedLatest = optedInRoutineLatestIds(eligible, profileId, pinnedRoutineKeys);
+    const actionablePool = eligible.filter(
+        (chat) => !pinned.has(chat.id) && !optedLatest.has(chat.id),
+    );
+    const actionable = routinePicks(actionablePool, { activeId, isWorking, isFailed, isUnread });
+    const byId = new Map();
 
-    if (activeRoutine !== undefined && !picked.some((chat) => chat.id === activeRoutine.id)) {
-        picked.push(activeRoutine);
+    for (const chat of eligible) {
+        if (pinned.has(chat.id) || optedLatest.has(chat.id) || chat.id === activeId) {
+            byId.set(chat.id, chat);
+        }
     }
 
-    return picked.sort(compareSessionRecency);
+    for (const chat of actionable) {
+        byId.set(chat.id, chat);
+    }
+
+    return [...byId.values()].sort(compareSessionRecency);
 }
 
 function topLevelDelegation(chat, parent, profileId, anchorId) {
@@ -332,6 +388,8 @@ export function profileSessions(
     {
         includeDelegations = true,
         includeRoutines = false,
+        pinnedIds = [],
+        pinnedRoutineKeys = [],
         activeId = undefined,
         isWorking = isWorkingChat,
         isFailed = () => false,
@@ -374,6 +432,8 @@ export function profileSessions(
     const botRoutines =
         includeRoutines === true
             ? selectBotRoutineSessions(sessions, profileId, {
+                  pinnedIds,
+                  pinnedRoutineKeys,
                   activeId,
                   isWorking,
                   isFailed,
@@ -410,6 +470,7 @@ export function allSidebarProfileSessions(
         includeDelegations = false,
         includeRoutines = false,
         pinnedIds = [],
+        pinnedRoutineKeys = [],
         activeId = undefined,
         isWorking = isWorkingChat,
         isFailed = () => false,
@@ -420,6 +481,8 @@ export function allSidebarProfileSessions(
     const base = profileSessions(sessions, profileId, {
         includeDelegations,
         includeRoutines,
+        pinnedIds,
+        pinnedRoutineKeys,
         activeId,
         isWorking,
         isFailed,
@@ -511,6 +574,7 @@ export function sidebarProfileSessions(
         includeDelegations = false,
         includeRoutines = false,
         pinnedIds = [],
+        pinnedRoutineKeys = [],
         activeId = undefined,
         isWorking = isWorkingChat,
         isFailed = () => false,
@@ -518,10 +582,12 @@ export function sidebarProfileSessions(
     } = {},
 ) {
     const pinned = new Set(pinnedIds);
+    const optedIn = optedInRoutineLatestIds(sessions, profileId, pinnedRoutineKeys);
     const all = allSidebarProfileSessions(sessions, profileId, {
         includeDelegations,
         includeRoutines,
         pinnedIds,
+        pinnedRoutineKeys,
         activeId,
         isWorking,
         isFailed,
@@ -537,7 +603,7 @@ export function sidebarProfileSessions(
     );
 
     return roots.filter((chat, index) => {
-        if (index < count || pinned.has(chat.id)) {
+        if (index < count || pinned.has(chat.id) || optedIn.has(chat.id)) {
             return true;
         }
 
@@ -634,6 +700,18 @@ export function expandedSidebarProfileSessions(
     return ordered.slice(0, Math.max(limit, pinnedChats.length + priority.length));
 }
 
+function directBotId(chat) {
+    return chat?.bot?.id ?? chat?.profileId ?? chat?.worksFor?.id;
+}
+
+function ownerProfileId(chat, sessions) {
+    const parentId = chat.delegatedFrom?.id ?? chat.linkedFrom?.id;
+    const parent =
+        parentId !== undefined ? sessions.find((item) => item.id === parentId) : undefined;
+
+    return directBotId(parent) ?? directBotId(chat) ?? chat.forkedFrom?.ownerBot?.botId;
+}
+
 /**
  * Whether the Bots list shows this session: a bot's own session (its row), a visible root under the bot,
  * a direct fork or active delegation nested under a visible root right now, or a bot routine while open/eligible.
@@ -646,6 +724,8 @@ export function inBotList(
         includeDelegations = false,
         includeRoutines = true,
         pinnedIds = [],
+        pinnedByBot = undefined,
+        pinnedRoutineKeys = [],
         activeId = undefined,
         isWorking = isWorkingChat,
         isFailed = () => false,
@@ -656,35 +736,24 @@ export function inBotList(
         return true;
     }
 
-    const byId = new Map(sessions.map((item) => [item.id, item]));
-    const delegationParent =
-        chat.delegatedFrom?.id !== undefined
-            ? byId.get(chat.delegatedFrom.id)
-            : chat.linkedFrom?.id !== undefined
-              ? byId.get(chat.linkedFrom.id)
-              : undefined;
-    const profileId =
-        delegationParent?.bot?.id ??
-        delegationParent?.profileId ??
-        delegationParent?.worksFor?.id ??
-        chat.profileId ??
-        chat.worksFor?.id ??
-        chat.forkedFrom?.ownerBot?.botId;
+    const profileId = ownerProfileId(chat, sessions);
 
     if (profileId === undefined) {
         return false;
     }
 
+    const resolvedPins = pinnedByBot?.[profileId] ?? pinnedIds;
     const all = allSidebarProfileSessions(sessions, profileId, {
         includeDelegations,
         includeRoutines,
-        pinnedIds,
+        pinnedIds: resolvedPins,
+        pinnedRoutineKeys,
         activeId,
         isWorking,
         isFailed,
         isUnread,
     });
-    const { roots, childrenByParent } = groupDirectForks(all, { pinnedIds });
+    const { roots, childrenByParent } = groupDirectForks(all, { pinnedIds: resolvedPins });
     const rootIds = new Set(roots.map((item) => item.id));
     const { byParent: delegationsByParent } = resolveBotActiveDelegations(
         sessions,
@@ -695,7 +764,8 @@ export function inBotList(
     const visibleRoots = sidebarProfileSessions(sessions, profileId, count, {
         includeDelegations,
         includeRoutines,
-        pinnedIds,
+        pinnedIds: resolvedPins,
+        pinnedRoutineKeys,
         activeId,
         isWorking,
         isFailed,

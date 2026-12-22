@@ -13,7 +13,14 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import type { NadiApp } from "../app.ts";
 import type { User } from "../runtime/config.ts";
 import { HttpError } from "../runtime/errors.ts";
-import { accepted, compressed, compressible, MIN_COMPRESS_BYTES } from "./compress.ts";
+import { perfStats } from "../runtime/timing.ts";
+import {
+    accepted,
+    compressed,
+    compressFile,
+    compressible,
+    MIN_COMPRESS_BYTES,
+} from "./compress.ts";
 
 const MAX_JSON = 1_000_000;
 
@@ -44,7 +51,13 @@ export interface ApiRequest {
     readonly user: User;
 }
 
-/** An answer, compressed when it is text the browser takes compressed and large enough to gain from it. */
+/** From this size on, compressing an answer holds the server up for longer than handing it to another thread costs. */
+const ASYNC_COMPRESS_BYTES = 32 * 1024;
+
+/**
+ * An answer, compressed when it is text the browser takes compressed and large enough to gain from it. A large one
+ * goes out once compressed, after this returns: nothing is written until then, and an error reply sent meanwhile wins.
+ */
 export function send(
     response: ServerResponse,
     status: number,
@@ -52,25 +65,52 @@ export function send(
     type = "text/plain; charset=utf-8",
     headers: Record<string, string> = {},
 ): void {
+    const size = Buffer.byteLength(body);
     const encoding =
         compressible(type) &&
         headers["content-encoding"] === undefined &&
-        Buffer.byteLength(body) >= MIN_COMPRESS_BYTES
+        size >= MIN_COMPRESS_BYTES
             ? accepted(response.req)
             : undefined;
 
-    if (encoding !== undefined) {
-        body = compressed(body, encoding);
-        headers = {
+    const write = (sent: string | Buffer, encoded: Record<string, string> = {}) => {
+        response.writeHead(status, {
+            "content-type": type,
+            "cache-control": "no-store",
             ...headers,
-            "content-encoding": encoding,
-            vary:
-                headers.vary === undefined ? "accept-encoding" : `${headers.vary}, accept-encoding`,
-        };
+            ...encoded,
+        });
+        response.end(sent);
+    };
+
+    if (encoding === undefined) {
+        return write(body);
     }
 
-    response.writeHead(status, { "content-type": type, "cache-control": "no-store", ...headers });
-    response.end(body);
+    const encoded = {
+        "content-encoding": encoding,
+        vary: headers.vary === undefined ? "accept-encoding" : `${headers.vary}, accept-encoding`,
+    };
+
+    if (size < ASYNC_COMPRESS_BYTES) {
+        return write(compressed(body, encoding), encoded);
+    }
+
+    void perfStats
+        .time("http.compress", () => compressFile(body, encoding, false))
+        .then(
+            (packed) => () => write(packed, encoded),
+            () => () => write(body),
+        )
+        .then((answer) => {
+            if (!response.headersSent && !response.destroyed) {
+                answer();
+            }
+        })
+        .catch((error: unknown) => {
+            console.error(error);
+            response.destroy();
+        });
 }
 
 export function json(response: ServerResponse, status: number, value: unknown): void {

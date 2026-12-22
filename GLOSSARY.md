@@ -151,8 +151,46 @@ _Avoid_: indirect owner, trusted wake
 _Avoid_: approval card (it is a scoped launch action, not generic approval machinery)
 
 **Routine**:
-A scheduled job: a message to a bot that repeats at fixed times, or a script-only routine (repeating or once) that runs a script with no model and delivers its output. It has its own chat and may run in another one.
-_Avoid_: schedule (in prose), cron, job, reminder
+A scheduled or webhook-triggered job. A **Guarded routine** runs a code check first (zero AI) and wakes a bot only when needed (code name: `program routine`). A **No-AI routine** runs only a script and delivers its output with zero AI spend (repeating or once).
+_Avoid_: schedule (in prose), cron, job, reminder, program routine, script-only routine
+
+### Proactivity, Radar and goals
+
+**Background pulse**:
+An automatic background turn where a bot reviews its area without the owner messaging it. If nothing needs attention, it finishes **Quiet** (`routine_quiet`) with zero notification or unread badge.
+_Avoid_: heartbeat, quiet settlement, silent wake
+
+**Change detector**:
+Comparing a watched list only against what was last **sent** to the owner (separately from what was last **seen**), so nothing repeats and nothing held back overnight is lost.
+_Avoid_: watch diff, `lastObserved` / `lastPosted` in prose
+
+**Proactivity (Off / Low / Medium / High)**:
+Per-bot proactivity level: `Off` (the default; code: no `pulse`), or `Low`, `Medium`, `High` (code: `pulse: true` with the stored `cautious` / `balanced` / `autonomous`; read only through `botProactivityLevel`). **Proactivity model** (Settings → Task models, code `proactivityModel`) runs the background pulses.
+_Avoid_: Trust level (for proactivity)
+
+**Noise filter**:
+Global guard on unasked proactive alerts only (never direct chats): **Daily limit** (max proactive pushes per day), **Do not disturb** (quiet window), and **Daily summary** (at its time the main bot writes one message in its own chat about what the bots produced that day: results that waited for it and pulses that spoke or published a Radar card; a day with nothing produced has none; no push of its own).
+_Avoid_: attention budget, quiet hours, evening digest
+
+**Radar**:
+The home board where proactive items land: **Inbox** (decisions and alerts to review) and **Pinned** (live dashboards and working panels), with declarative cards and interactive HTML widgets.
+_Avoid_: Home feed, Reference tab (in prose)
+
+**Shelf**:
+The per-session side panel grouping `Cards`, `Artifacts`, `Pins` and `Notes`.
+_Avoid_: Session Shelf, chat drawer, side drawer
+
+**Safe actions**:
+Owner-approved actions a routine may run, backed by an **action log** so restarts or repeated webhooks never run the same action twice.
+_Avoid_: program actions with durable receipts
+
+**Wait for condition**:
+(To come.) Waiting in the background for a URL, file or process condition at zero AI cost, then continuing automatically when it fires.
+_Avoid_: `wait_until` (in prose)
+
+**Missions**, **Goal** and **Check loop**:
+**Missions** (to come, Devin Outcomes style): a long-term measurable objective with an approved budget where bots run progressive sessions and report progress. **Goal** (to come, `/goal` or internal `set_goal`): a task-level objective a bot sets or tracks inside its work. **Check loop** (live `/until`): the current single-chat command check that retries up to 5 times.
+_Avoid_: mixing `/until` with Missions or Goals
 
 ### Where bots work
 
@@ -274,9 +312,13 @@ _Avoid_: default model, backup model
 A card asking the owner before one call runs. Bots are autonomous (decision 3b), so approvals are kept only where the owner asks for them, such as the final press that pays.
 _Avoid_: permission, confirmation, consent
 
-**Secret**:
+**Vault secret**:
 An API key, token or password the owner stores in the vault (`<dataDir>/secrets/vault.json`, plaintext, 0600) under an environment variable name, with the bots that may use it ticked (`pi`: sessions with no bot). Only the owner's private turns use it; subagents, guests and evals never do.
 _Avoid_: credential (in prose), env var (for a stored secret), password vault
+
+**Key proxy**:
+(To come.) Outbound server proxy that injects an API key on the way out so neither the bot nor `bash` ever sees the key.
+_Avoid_: secret broker (in prose)
 
 **Secret box**:
 The masked card `request_secret` raises: the owner pastes the value there, and it goes to the vault on its own route, never to the model. Chat only adds new names; replacing one is for Settings.

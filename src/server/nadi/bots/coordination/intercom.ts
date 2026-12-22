@@ -13,9 +13,8 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ConversationId, ToolExecutionApi, Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
-import { IntercomDoc, rebased } from "../../../storage/docs.ts";
+import { IntercomDoc } from "../../../storage/docs.ts";
 import {
-    defineDoc,
     defineExtension,
     defineSignal,
     defineTool,
@@ -51,9 +50,10 @@ import { hasExternalEventInput } from "../../../sessions/submissions/requests.ts
 import { ownerOf } from "../owner.ts";
 import { NOTE_ENTRY } from "../../../sessions/records/entry-format.ts";
 import { groupWork, intercomTeam } from "./delegations.ts";
+import { BotMailRelayDoc, RELAY_CAP, type IntercomArgs } from "./intercom-docs.ts";
 
-/** How many messages bots may send each other before a person writes to a bot again. */
-export const RELAY_CAP = 30;
+export { BotMailRelayDoc, RELAY_CAP, type IntercomArgs } from "./intercom-docs.ts";
+
 /** The entire correction history accompanies each remaining request of this brief. */
 const CORRECTION_CHARS = 8_000;
 
@@ -72,31 +72,9 @@ const parkAsk = (id: string, deadline: number) => ({
 
 export const OVERSEER_EXTENSION = "noid-overseer";
 
-/**
- * Messages between each pair of bots since a person last wrote to one of the two, by the pair's ids in order: counted
- * before each goes, so a restart never loses one. Per pair, so the owner talking to one bot does not let two others
- * loop on.
- */
-export const BotMailRelayDoc = defineDoc<{ pairs: Record<string, number> }>({
-    kind: "x.noid.bot-mail-relay",
-    version: 1,
-    ...rebased,
-    scope: "session",
-    initial: () => ({ pairs: {} }),
-});
-
 const pairOf = (one: string, two: string) => [one, two].sort().join("|");
 
 const reply = (text: string) => ({ output: [{ type: "text" as const, text }] });
-
-export type IntercomArgs = {
-    action: "list" | "send" | "ask" | "reply";
-    peer?: string;
-    to?: string;
-    message?: string;
-    askId?: string;
-    steer?: boolean;
-};
 
 const CREATE_SKILLS = opt(
     preserveEmpty(

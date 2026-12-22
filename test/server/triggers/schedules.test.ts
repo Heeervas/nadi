@@ -14,12 +14,14 @@ import {
     until,
 } from "../../helpers.ts";
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import type { FauxResponseStep } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { ConversationId } from "@earendil-works/pi-durable";
-import { AuthorsDoc, ScheduleDoc } from "../../../src/server/storage/docs.ts";
+import { runningBoard } from "../../../src/server/sessions/runs/running.ts";
+import { AuthorsDoc, ChatDoc, ScheduleDoc } from "../../../src/server/storage/docs.ts";
 import { timingKey } from "../../../src/server/triggers/schedule-timing.ts";
 import {
     describeMoment,
@@ -496,6 +498,7 @@ test("a schedule is cancelled once its person may not steer anymore or a limit i
     const gus = app.config.addUser("Gus", "guest").user;
 
     await app.commands.schedule(id, gus, { when: "in 10m from Gus", zone: "UTC" });
+    await app.commands.schedule(id, gus, { when: "every 10m repeat from Gus", zone: "UTC" });
     await app.commands.schedule(id, owner(app), { when: "in 10m from the owner", zone: "UTC" });
     app.config.updateUser(gus.id, { role: "viewer" });
     await app.spend.setSessionBudget(owner(app), id, 1);
@@ -507,13 +510,72 @@ test("a schedule is cancelled once its person may not steer anymore or a limit i
     });
 
     await restartLater(11);
-    await until(async () => (await items(id)).length === 0, "both to be cancelled");
+    await until(async () => (await items(id)).length === 0, "all three to be cancelled");
     assert.deepEqual(
         (await userTexts(id)).filter((text) => text.includes("[scheduled]")),
         [],
-        "neither went out",
+        "none went out",
     );
 });
+
+for (const gated of [false, true]) {
+    test(`a ${gated ? "gated" : "plain"} repeat skips at the ${gated ? "chat" : "payer"} limit and resumes`, async () => {
+        const id = await newSession(app);
+        const by = gated ? owner(app) : app.config.addUser("Pat", "guest").user;
+        const reason = `${gated ? "this session reached its" : "Pat reached their"} $1.00 spend limit`;
+
+        if (gated) {
+            mkdirSync(join(dataDir, "gates"), { recursive: true, mode: 0o700 });
+            writeFileSync(join(dataDir, "gates", "wake"), `#!/bin/sh\necho '{"wake":true}'\n`, {
+                mode: 0o700,
+            });
+        }
+
+        const repeat = await app.schedules.add(id, {
+            by,
+            when: "every 20m budget ping",
+            zone: "UTC",
+            ...(gated ? { gate: "wake" } : {}),
+        });
+        const limit = (amount: number) =>
+            gated
+                ? app.spend.setSessionBudget(owner(app), id, amount)
+                : app.spend.setPersonBudget(owner(app), by.id, amount);
+        const current = async () => (await items(id))[0];
+
+        await say(id, "start", by);
+        await limit(1);
+        await recordCost(app, id, 2);
+        await until(() => app.spend.heldBack(id, by.id) === reason, "the limit to apply");
+
+        for (const count of [1, 2]) {
+            await restartLater(21);
+            await until(async () => (await current())?.skipped === count, "a counted skip");
+        }
+
+        const chat = await app.harness.snapshot(ChatDoc, id, context);
+        const board = await runningBoard(app, owner(app));
+        const row = board.schedules.find((s) => s.id === repeat.id);
+
+        assert.deepEqual(
+            chat?.messages.filter((m) => m.text.startsWith("skipped")).map((m) => m.text),
+            [`skipped “budget ping” 2 times: ${reason}.`],
+        );
+        assert.equal(row?.runs, 0);
+        assert.equal(row.skipReason, reason);
+        assert.equal(row.held, reason);
+        assert.equal(row.skips, true);
+        await limit(10);
+        await restartLater(21);
+        await until(async () => (await current())?.runs === 1, "the next time to run");
+        await until(
+            async () =>
+                (await userTexts(id)).some((text) => text.includes("[scheduled] budget ping")),
+            "the message to arrive",
+        );
+        await app.schedules.cancel(id, repeat.id);
+    });
+}
 
 test("archiving a session says how many repeating schedules keep running there", async () => {
     const id = await newSession(app);

@@ -24,7 +24,18 @@ export default function createNadiApps(host: NadiHost, web?: ExtensionWeb) {
     // Owner-only: the client and the routes all use the default access.
     web.client("nadi-apps");
 
+    const startApps = apps.startApps;
+
+    if (typeof startApps === "function") {
+        web.route("POST", "start", async () => {
+            await startApps();
+
+            return { ok: true };
+        });
+    }
+
     web.route("GET", "status", async ({ query, snapshot, context }) => ({
+        canStart: typeof startApps === "function",
         snapshot: await apps.appsSnapshot({ fresh: query.get("fresh") === "1" }),
         settings: (await snapshot(Settings, context)) ?? { publicHost: "" },
     }));

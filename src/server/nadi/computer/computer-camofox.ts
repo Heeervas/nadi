@@ -19,6 +19,10 @@ const START_PROBLEM =
     "Computer Camofox could not start. Use Browser on the Desktop, or turn off the Camofox extension to use Chromium in chats.";
 const DRAIN_PROBLEM =
     "Computer Camofox did not confirm a fresh login checkpoint and shutdown. The Computer was not stopped; recent sign-ins and downloads may not be saved.";
+const RECOVER_BUSY =
+    "Computer Camofox is still finishing its previous shutdown. Try again shortly.";
+const FLUSH_TIMEOUT_MS = 20_000;
+const STOP_TIMEOUT_MS = 16_000;
 const MANUAL = "computer";
 
 function opFromPath(path: string): string {
@@ -33,15 +37,22 @@ class Relay {
     readonly exited: Promise<number | null>;
     readonly #child: Child;
     readonly #replies: AsyncGenerator<unknown>;
+    readonly #onDisconnect?: () => void;
     #tail = Promise.resolve();
     #queued = 0;
+    #stopResult: Promise<boolean> | undefined;
 
-    constructor(child: Child) {
+    constructor(child: Child, onDisconnect?: () => void) {
         this.#child = child;
         this.#replies = records(child.stdout, MAX_PIPE_REPLY);
+        this.#onDisconnect = onDisconnect;
         this.exited = new Promise((resolve) => child.once("close", resolve));
         child.on("error", () => child.stdout.destroy());
         child.stdin.on("error", () => child.stdout.destroy());
+    }
+
+    stopConfirmed(): Promise<boolean> {
+        return this.#stopResult ?? Promise.resolve(false);
     }
 
     request(request: RelayRequest, ms: number, signal?: AbortSignal): Promise<RelayReply> {
@@ -50,15 +61,20 @@ class Relay {
         }
 
         this.#queued++;
-        const deadline = AbortSignal.timeout(ms);
         const result = this.#tail
             .then(async () => {
                 signal?.throwIfAborted();
-                deadline.throwIfAborted();
 
-                return this.#exchange(request, deadline);
+                return this.#exchange(request, ms);
             })
             .finally(() => this.#queued--);
+
+        if (request.op === "stop") {
+            this.#stopResult = result.then(
+                (reply) => reply.ok,
+                () => false,
+            );
+        }
 
         this.#tail = result.then(
             () => {},
@@ -68,7 +84,8 @@ class Relay {
         return result;
     }
 
-    async #exchange(request: RelayRequest, deadline: AbortSignal): Promise<RelayReply> {
+    async #exchange(request: RelayRequest, ms: number): Promise<RelayReply> {
+        const deadline = AbortSignal.timeout(ms);
         const abort = () => this.disconnect();
 
         deadline.addEventListener("abort", abort, { once: true });
@@ -93,27 +110,36 @@ class Relay {
         this.#child.stdout.destroy();
         // Only the Docker CLI handle is ours; the lock follows the actual worker inside the Computer.
         this.#child.kill("SIGKILL");
+        this.#onDisconnect?.();
     }
 }
 
-type Connection = { id: string; relay: Relay; confirmed: boolean };
+type Connection = { id: string; relay: Relay };
 type Manual = { tab: string; group: string; release: () => void };
 
 export class ComputerCamofox {
     readonly #computer: Computer;
     readonly #settings: () => Settings;
     readonly #log: (message: string) => void;
+    readonly #onDisconnect?: () => void;
     #active: Promise<Connection> | undefined;
+    #current: Connection | undefined;
     #manual: Manual | undefined;
     #openingManual = false;
-    #draining: Promise<void> | undefined;
+    #draining: Promise<boolean> | undefined;
     #unconfirmed: string | undefined;
     #closed = false;
 
-    constructor(computer: Computer, settings: () => Settings, log: (message: string) => void) {
+    constructor(
+        computer: Computer,
+        settings: () => Settings,
+        log: (message: string) => void,
+        onDisconnect?: () => void,
+    ) {
         this.#computer = computer;
         this.#settings = settings;
         this.#log = log;
+        this.#onDisconnect = onDisconnect;
     }
 
     get manualOpen() {
@@ -125,32 +151,78 @@ export class ComputerCamofox {
             throw new BrowserError("Computer Camofox is stopping.");
         }
 
-        if (this.#unconfirmed) {
-            throw new BrowserError(
-                `${DRAIN_PROBLEM} Restart Nadi to check the writer before trying again.`,
-            );
+        if (this.#active === undefined) {
+            const pending = this.#connect().catch((error: unknown) => {
+                if (this.#active === pending) {
+                    this.#active = undefined;
+                }
+
+                throw error;
+            });
+
+            this.#active = pending;
         }
-
-        this.#active ??= this.#connect().catch((error: unknown) => {
-            this.#active = undefined;
-
-            throw error;
-        });
 
         return this.#active;
     }
 
-    async #connect(): Promise<Connection> {
-        const { id, child } = await this.#computer.connectCamofox();
-        const relay = new Relay(child);
-        const connection = { id, relay, confirmed: false };
+    async #reconcileUnconfirmed(id: string, reason: string): Promise<void> {
+        try {
+            await this.#computer.confirmNoCamofoxWriter(id);
+        } catch {
+            throw new BrowserError(reason);
+        }
 
-        void relay.exited.then(() => {
-            if (!connection.confirmed) {
+        if (this.#unconfirmed === id) {
+            this.#unconfirmed = undefined;
+            this.#log("Computer Camofox: previous writer gone; cleared unconfirmed state.");
+        }
+    }
+
+    #clearCurrent(connection: Connection) {
+        if (this.#current === connection) {
+            this.#current = undefined;
+            this.#active = undefined;
+        }
+    }
+
+    async #connect(): Promise<Connection> {
+        const unconfirmed = this.#unconfirmed;
+
+        if (unconfirmed !== undefined) {
+            await this.#reconcileUnconfirmed(unconfirmed, RECOVER_BUSY);
+        }
+
+        if (this.#closed || this.#draining) {
+            throw new BrowserError("Computer Camofox is stopping.");
+        }
+
+        const { id, child } = await this.#computer.connectCamofox();
+        let connection!: Connection;
+        let dropped = false;
+
+        const drop = (clean: boolean) => {
+            if (dropped) {
+                return;
+            }
+
+            dropped = true;
+            this.#clearCurrent(connection);
+
+            if (!clean) {
                 this.#unconfirmed = id;
                 this.#releaseManual();
+                this.#onDisconnect?.();
                 this.#log(DRAIN_PROBLEM);
             }
+        };
+
+        const relay = new Relay(child, () => drop(false));
+
+        connection = { id, relay };
+        this.#current = connection;
+        void relay.exited.then(async (code) => {
+            drop(code === 0 && (await relay.stopConfirmed()));
         });
 
         try {
@@ -288,7 +360,7 @@ export class ComputerCamofox {
         }
 
         // Flush by profile, not page: the owner could already have closed the window by hand.
-        await this.call("/nadi/flush/computer");
+        await this.call("/nadi/flush/computer", { timeoutMs: FLUSH_TIMEOUT_MS });
         const path = `/nadi/manual-downloads/${manual.group}`;
         const { ready } = await this.call<{ ready: boolean }>(path);
 
@@ -332,6 +404,10 @@ export class ComputerCamofox {
     }
 
     drain(id?: string): Promise<void> {
+        return this.#runDrain(id).then(() => {});
+    }
+
+    #runDrain(id?: string): Promise<boolean> {
         this.#draining ??= this.#drain(id).finally(() => {
             this.#draining = undefined;
         });
@@ -339,51 +415,70 @@ export class ComputerCamofox {
         return this.#draining;
     }
 
-    async #drain(id?: string) {
-        if (this.#unconfirmed && (!id || id === this.#unconfirmed)) {
-            throw new BrowserError(DRAIN_PROBLEM);
+    async #drain(id?: string): Promise<boolean> {
+        const running = await this.#active?.catch(() => undefined);
+
+        if (running && (!id || id === running.id)) {
+            await this.#stopRunning(running);
+
+            return true;
         }
 
-        const running = await this.#active;
+        const unconfirmed = this.#unconfirmed;
 
-        if (!running || (id && id !== running.id)) {
-            if (id) {
-                await this.#computer.confirmNoCamofoxWriter(id);
-            }
+        if (unconfirmed && (!id || id === unconfirmed)) {
+            await this.#reconcileUnconfirmed(unconfirmed, DRAIN_PROBLEM);
 
-            return;
+            return false;
         }
 
-        const response = await running.relay.request({ op: "stop" }, 8500).catch(() => undefined);
+        if (id) {
+            await this.#computer.confirmNoCamofoxWriter(id);
+        }
+
+        return false;
+    }
+
+    async #stopRunning(running: Connection) {
+        // Above the relay's 12 s drain + 3.5 s worker stop, below server STOP_LIMIT_MS (18 s).
+        const response = await running.relay
+            .request({ op: "stop" }, STOP_TIMEOUT_MS)
+            .catch(() => undefined);
 
         if (!response?.ok) {
+            if (response !== undefined) {
+                const gone = await this.#computer
+                    .confirmNoCamofoxWriter(running.id)
+                    .then(() => true)
+                    .catch(() => false);
+
+                if (gone) {
+                    running.relay.disconnect();
+                }
+            }
+
             throw new BrowserError(DRAIN_PROBLEM);
         }
 
-        running.confirmed = true;
         const exit = await Promise.race([
             running.relay.exited,
             sleep(600, undefined, { ref: false }),
         ]);
 
         if (exit !== 0) {
-            this.#unconfirmed = running.id;
             running.relay.disconnect();
 
             throw new BrowserError(DRAIN_PROBLEM);
         }
 
-        this.#active = undefined;
+        this.#clearCurrent(running);
         this.#releaseManual();
     }
 
     async close() {
         this.#closed = true;
-        const hadWorker = this.#active !== undefined;
 
-        await this.drain();
-
-        if (hadWorker) {
+        if (await this.#runDrain()) {
             this.#log("Computer Camofox: fresh login checkpoints confirmed; worker stopped.");
         }
     }

@@ -2,7 +2,7 @@
 // the hook keeps only what was changed (`edits`), so a field nobody touched follows the server's pushes and one that
 // was edited is never overwritten. A page that is changed shows `SaveBar`; Settings asks the form on the page before
 // anything leaves it (`activeForm`).
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { api } from "../../sessions/stream/store.js";
 import { html } from "../ui.js";
 
@@ -215,6 +215,24 @@ export function useSettingsDraft(saved, { toPatch, send, onSaved } = {}) {
         discard,
         save,
     };
+}
+
+/** Focus the Settings dialog synchronously on mount unless a child already holds focus, and restore on close. */
+export function useSettingsDialogFocus(dialogRef, canRestore) {
+    useLayoutEffect(() => {
+        const before = document.activeElement;
+        const box = dialogRef.current;
+
+        if (box && !box.contains(before)) {
+            box.focus({ preventScroll: true });
+        }
+
+        return () => {
+            if (before?.isConnected && !box?.contains(before) && canRestore()) {
+                before.focus({ preventScroll: true });
+            }
+        };
+    }, []);
 }
 
 /** Scroll a field of the page into view and put the focus in it. */

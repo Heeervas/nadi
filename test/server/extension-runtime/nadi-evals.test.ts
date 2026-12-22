@@ -96,10 +96,10 @@ import {
     traceChecks,
 } from "../../../src/server/extensions/nadi-evals/checks.ts";
 import { CLAUDE_CLI_PROVIDER } from "../../../src/server/nadi/function-models/claude-cli.ts";
+import { RunsDoc } from "../../../src/server/extensions/nadi-evals/queue.ts";
 import {
     EvalRunner,
     preview,
-    RunsDoc,
     saveTemplate,
     TemplatesDoc,
     type Run,
@@ -118,8 +118,10 @@ import {
 } from "../../../src/server/extensions/nadi-evals/tool-views.ts";
 import { defaultLimit } from "../../../src/server/runtime/limits.ts";
 import { prepareWorkspace } from "../../../src/server/extensions/nadi-evals/workspace.ts";
+import type { RunView } from "../../../src/server/extensions/nadi-evals/run-record.ts";
 import { evalSummary } from "../../../src/server/extensions/nadi-evals/report.ts";
 import { installTrialBudget } from "../../../src/server/extensions/nadi-evals/trial-worker.ts";
+import { RadarDoc } from "../../../src/server/extensions/nadi-radar.ts";
 
 // @ts-expect-error: a browser module, without types.
 import * as evalUi from "../../../src/server/extensions/nadi-evals-ui/model.js";
@@ -500,9 +502,9 @@ const saveFixtureSuite = async (name: string, markdown = exampleMarkdown) =>
 const makePreview = async (templateId = TEXT_SUITE) =>
     (await call<{ run: Run }>("preview", { templateId })).run;
 const approve = (run: Run) =>
-    call<{ run: Run }>(`runs/${run.id}/approve`, { manifestHash: run.manifestHash });
+    call<{ run: RunView }>(`runs/${run.id}/approve`, { manifestHash: run.manifestHash });
 const details = (id: string) =>
-    call<{ run: Run; summary: ReturnType<typeof evalSummary>; markdown: string }>(`runs/${id}`);
+    call<{ run: RunView; summary: ReturnType<typeof evalSummary>; markdown: string }>(`runs/${id}`);
 
 function completionReply(outcome: "stop" | "error" | "aborted", paid: boolean) {
     const message = fauxAssistantMessage(
@@ -1055,11 +1057,25 @@ test("suite archive, restore and delete never change its historical run", async 
     assert.ok(!afterDelete.templates.some(({ id }) => id === starter.id));
 });
 
-test("Stop aborts the in-flight call, rejects concurrent approval and ignores its late result", async (t) => {
+const storedRun = async (id: string) =>
+    (await app.harness.snapshot(RunsDoc, context))!.runs.find((run) => run.id === id)!;
+
+async function waitForEval(id: string) {
+    await until(async () => (await storedRun(id)).state === "done", `eval ${id} drained`);
+    await app.harness.waitForTask(Number((await storedRun(id)).taskId) as TaskId, context);
+}
+
+test("Stop ignores the late result and drains only after the active call exits", async (t) => {
+    let dispatchedDone = false;
     const dispatched = Promise.withResolvers<AbortSignal>();
     const complete = Promise.withResolvers<ReturnType<typeof completionReply>>();
 
     const scripted: App["models"]["completeSimple"] = async (_model, _input, options) => {
+        if (dispatchedDone) {
+            return completionReply("stop", false);
+        }
+
+        dispatchedDone = true;
         dispatched.resolve(options!.signal!);
 
         return complete.promise;
@@ -1073,7 +1089,7 @@ test("Stop aborts the in-flight call, rejects concurrent approval and ignores it
     const signal = await dispatched.promise;
 
     assert.equal((await details(run.id)).run.trials[0]?.phase, "dispatching");
-    await call(`runs/${other.id}/approve`, { manifestHash: other.manifestHash }, { status: 409 });
+    assert.equal((await approve(other)).run.state, "queued");
     const path = `runs/${run.id}`;
 
     try {
@@ -1082,6 +1098,8 @@ test("Stop aborts the in-flight call, rejects concurrent approval and ignores it
         assert.equal((await call<{ run: Run }>(`${path}/stop`, {})).run.state, "cancelled");
         assert.equal(signal.aborted, true);
         await call(path, undefined, { method: "DELETE", status: 409 });
+        assert.equal((await storedRun(other.id)).state, "queued");
+        assert.equal(model.mock.callCount(), 1);
     } finally {
         complete.resolve(completionReply("stop", true));
     }
@@ -1092,7 +1110,173 @@ test("Stop aborts the in-flight call, rejects concurrent approval and ignores it
     assert.equal(stopped.state, "cancelled");
     assert.equal(stopped.trials[0]?.usage, null);
     assert.equal(app.spend.personSpent(owner(app).id), before + 0.25);
-    assert.equal(model.mock.callCount(), 1);
+    await waitForEval(other.id);
+});
+
+test("FIFO positions, guards and automatic completion drain use the same queue", async (t) => {
+    const first = await makePreview();
+    const second = await makePreview();
+    const third = await makePreview();
+    const release = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let calls = 0;
+
+    t.mock.method(app.models, "completeSimple", async () => {
+        await (++calls <= first.trials.length ? release.promise : finish.promise);
+
+        return completionReply("stop", false);
+    });
+
+    try {
+        await approve(first);
+        assert.equal((await approve(second)).run.queuePosition, 1);
+        assert.equal((await approve(third)).run.queuePosition, 2);
+        const { runs } = await call<{ runs: RunView[] }>("runs");
+
+        assert.equal(runs.find(({ id }) => id === second.id)?.queuePosition, 1);
+        assert.equal((await details(third.id)).run.queuePosition, 2);
+        const path = `runs/${second.id}`;
+
+        assert.equal((await call<RunView>(`${path}?card=1`)).queuePosition, 1);
+
+        for (const [action, body] of [
+            ["approve", { manifestHash: second.manifestHash }],
+            ["archive", { archived: true }],
+            ["rate", { verdict: "better", note: "" }],
+            ["case-rating", { caseIndex: 0, label: "cant_tell" }],
+            ["stop", {}],
+            ["regrade", {}],
+        ] as const) {
+            await call(`${path}/${action}`, body, { status: 409 });
+        }
+
+        await call(path, undefined, { method: "DELETE", status: 409 });
+        release.resolve();
+        await until(
+            async () => (await storedRun(second.id)).state === "running",
+            "FIFO head started",
+        );
+        assert.equal((await details(third.id)).run.queuePosition, 1);
+        await call(`${path}/dequeue`, {}, { status: 409 });
+        assert.equal((await storedRun(second.id)).state, "running");
+    } finally {
+        release.resolve();
+        finish.resolve();
+    }
+
+    await waitForEval(third.id);
+    assert.equal((await storedRun(second.id)).state, "done");
+    assert.equal(calls, first.trials.length + second.trials.length + third.trials.length);
+});
+
+test("owner dequeue and clear restore queued approvals without touching the active eval", async (t) => {
+    const guest = app.config.addUser("Eval queue guest", "guest");
+    const release = Promise.withResolvers<void>();
+
+    t.mock.method(app.models, "completeSimple", async () => {
+        await release.promise;
+
+        return completionReply("stop", false);
+    });
+    const active = await makePreview();
+    const other = await makePreview();
+    const path = `runs/${other.id}/dequeue`;
+
+    try {
+        await approve(active);
+        await approve(other);
+        await call(path, {}, { token: guest.token, status: 404 });
+        const { run } = await call<{ run: Run }>(path, {});
+
+        assert.equal(run.state, "preview");
+        assert.ok(!("queuedAt" in run || "queuedFrom" in run));
+        await approve(other);
+        await approve(await makePreview());
+        await call("queue/clear", {}, { token: guest.token, status: 404 });
+        const { cleared, runs } = await call<{ cleared: number; runs: Run[] }>("queue/clear", {});
+
+        assert.equal(cleared, 2);
+        assert.deepEqual(
+            runs.map((r) => r.state),
+            ["preview", "preview"],
+        );
+        assert.equal((await storedRun(other.id)).state, "preview");
+        assert.equal((await storedRun(active.id)).state, "running");
+    } finally {
+        release.resolve();
+    }
+
+    await waitForEval(active.id);
+});
+
+test("Stop all holds approvals; Resume all skips deleted chats and changed inputs, not frozen history", async (t) => {
+    const chat = await newSession(app);
+    const { run: removed } = await call<{ run: Run }>("preview", {
+        templateId: TEXT_SUITE,
+        conversationId: chat,
+    });
+    const changed = await makePreview();
+    const { template } = await saveFixtureSuite("queued-history");
+    const good = await makePreview(template.id);
+
+    t.mock.method(app.models, "completeSimple", async () => completionReply("stop", false));
+    await app.pauseAll.stopAll(owner(app));
+
+    try {
+        for (const run of [removed, changed, good]) {
+            assert.equal((await approve(run)).run.state, "queued");
+        }
+
+        await app.commands.updateSession(chat, owner(app), { archived: true });
+        const [deleted] = await app.sessionCleanup.remove(owner(app).id, [Number(chat)]);
+
+        assert.equal(deleted?.done, true);
+        await app.harness.commit(async (tx) => {
+            (await tx.doc(RunsDoc)).runs.find((r) => r.id === changed.id)!.manifestHash = "invalid";
+        }, context);
+        await call(`templates/${template.id}`, undefined, { method: "DELETE" });
+        assert.equal((await storedRun(good.id)).taskId, undefined);
+    } finally {
+        app.pauseAll.resumeAll();
+    }
+
+    await waitForEval(good.id);
+
+    for (const run of [removed, changed]) {
+        const restored = await storedRun(run.id);
+
+        assert.equal(restored.state, "preview");
+        assert.equal(restored.taskId, undefined);
+        assert.equal(restored.queuedAt, undefined);
+    }
+});
+
+test("reopen drains queued approvals by timestamp then id without a browser read", async () => {
+    const previews = [await makePreview(), await makePreview()].sort((a, b) =>
+        a.id.localeCompare(b.id),
+    );
+
+    await app.pauseAll.stopAll(owner(app));
+
+    for (const preview of [...previews].reverse()) {
+        await approve(preview);
+    }
+
+    await app.harness.commit(async (tx) => {
+        for (const run of (await tx.doc(RunsDoc)).runs) {
+            if (run.state === "queued") {
+                run.queuedAt = 123;
+            }
+        }
+    }, context);
+    await app.close();
+    app = await open();
+    await waitForEval(previews[1]!.id);
+    const first = await storedRun(previews[0]!.id);
+    const second = await storedRun(previews[1]!.id);
+
+    assert.equal(first.state, "done");
+    assert.ok(Number(first.taskId) < Number(second.taskId));
 });
 
 async function stageRestart(run: Run, dispatching = 1) {
@@ -1154,6 +1338,21 @@ test("restart pauses a dispatching run without a second paid call; orphaned runs
     await call(`runs/${run.id}/case-rating`, { caseIndex: 0, label: "cant_tell" });
     await call(`runs/${run.id}/regrade`, { answerChecks: [{ contains: "never dispatched" }] });
     await call(path, { manifestHash: "wrong" }, { status: 409 });
+    await app.pauseAll.stopAll(owner(app));
+
+    try {
+        const queued = await call<{ run: Run }>(path, { manifestHash: run.manifestHash });
+
+        assert.equal(queued.run.state, "queued");
+        const { run: restored } = await call<{ run: Run }>(`runs/${run.id}/dequeue`, {});
+
+        assert.equal(restored.state, "paused");
+        assert.equal(restored.queuedFrom, undefined);
+        assert.deepEqual(restored.trials, paused.trials);
+    } finally {
+        app.pauseAll.resumeAll();
+    }
+
     const resumes = await Promise.all(
         [0, 1].map(() =>
             fetch(`${base}${path}`, {
@@ -1476,6 +1675,53 @@ async function assertEvalPaneFits(page: EvalBrowser) {
     assert.equal(overflow, "", overflow);
 }
 
+test("Eval Lab run rows show state tones and summary progress", { skip: !chromium }, async (t) => {
+    const page = await evalBrowserPage(t, "evals-row-status");
+
+    await waitForEvalsMenu(page);
+    await page.evaluate(`
+        const runs = [
+            { state: 'running', finishedTrials: 1 },
+            { state: 'queued', queuePosition: 1 },
+            { state: 'paused', finishedTrials: 3 },
+            { state: 'done', finishedTrials: 4, errorCount: 0 },
+            { state: 'done', finishedTrials: 4, errorCount: 1, rating: { verdict: 'better' } },
+            { state: 'preview' },
+        ].map((run, id) => ({ id: String(id), templateId: '${TEXT_SUITE}', createdAt: 1000 - id,
+            armCount: 2, totalTrials: 4, finishedTrials: 0, ...run }));
+        const originalFetch = window.fetch;
+        window.fetch = async (url, init) => url === '/api/x/nadi-evals/runs'
+            ? Response.json({ runs }) : originalFetch(url, init);
+        (await import('/extensions/extension-ui.js')).openPage('nadi-evals', 'evals');
+    `);
+    assert.ok(await page.waitFor({ text: TEXT_SUITE }));
+    await page.type({ selector: 'input[aria-label="Search suites"]' }, TEXT_SUITE);
+    await page.click({ selector: '[aria-label="Suites"] .ev-row' });
+    assert.ok(await page.waitFor({ selector: '.ev-plain-list .ev-run-row[data-run-id="0"]' }));
+    await assertEvalPaneFits(page);
+    await page.click({ label: "View all in Runs" });
+    assert.ok(await page.waitFor({ selector: ".ev-runs-index .ev-run-row" }));
+    await assertEvalPaneFits(page);
+    assert.ok(await page.waitFor({ selector: '.ev-bar-icon[aria-label="Clear queue"] svg' }));
+    const rows = await page.evaluate(`
+        JSON.stringify([...document.querySelectorAll('.ev-runs-index .ev-run-row')].map(row => {
+            const pill = row.querySelector('.ev-pill');
+            const bar = row.querySelector('.ev-row-main [role="progressbar"]');
+            const tone = [...pill.classList].find(name => name.startsWith('ev-pill--'));
+            return [tone, pill.textContent, bar ? bar.getAttribute('aria-valuenow') ?? 'missing' : null];
+        }));
+    `);
+
+    assert.deepEqual(JSON.parse(rows), [
+        ["ev-pill--running", "Running", "25"],
+        ["ev-pill--queued", "Queued #1", null],
+        ["ev-pill--warn", "Paused", "75"],
+        ["ev-pill--done", "Done", null],
+        ["ev-pill--error", "better", null],
+        ["ev-pill--draft", "Draft", null],
+    ]);
+});
+
 test(
     "Eval Lab opens Suites, connects run history, renders errors compactly, and confirms delete",
     { skip: !chromium },
@@ -1545,6 +1791,51 @@ test(
             "deleted run removed from the index",
         );
         await call(`runs/${id}`, undefined, { status: 404 });
+    },
+);
+
+test(
+    "queued chat approval follows Clear queue back to its saved preview",
+    { skip: !chromium },
+    async (t) => {
+        const page = await evalBrowserPage(t, "eval-queued-card");
+
+        await page.navigate(new URL(`/s/${botId}`, base).href);
+        await app.pauseAll.stopAll(owner(app));
+
+        try {
+            const turn = send(`run-card:${TEXT_SUITE}`);
+
+            await until(
+                () => app.approvals.all().some(({ tool }) => tool === "eval_run"),
+                "queue approval",
+            );
+            const approval = app.approvals.all().find(({ tool }) => tool === "eval_run")!;
+
+            await app.answerApproval(approval.id, true, owner(app));
+            await turn;
+            const card = await latestEvalCard();
+
+            assert.equal(card?.state, "queued");
+            assert.equal(card.queuePosition, 1);
+            const queued = '[data-part="eval-card"][data-state="queued"]';
+
+            assert.ok(await page.waitFor({ selector: queued }));
+            assert.match(
+                await page.evaluate(`document.querySelector('${queued}').textContent`),
+                /Queued #1.*Remove from queue/s,
+            );
+            await call("queue/clear", {});
+            await until(
+                async () =>
+                    (await page.evaluate(
+                        `!document.querySelector('${queued}') && [...document.querySelectorAll('[data-part="eval-card"][data-state="preview"]')].some(c => c.textContent.includes("Preview saved"))`,
+                    )) === "true",
+                "queued card restored",
+            );
+        } finally {
+            app.pauseAll.resumeAll();
+        }
     },
 );
 
@@ -2529,6 +2820,34 @@ test("trial admission releases room on synchronous throw and rejected result", a
     assert.deepEqual([trial.outcome, attempts, reached], ["passed", 3, true]);
 });
 
+test("Docker trial settles unclamped Claude Code usage and limits a follow-up turn", async (t) => {
+    injectDocker(t);
+    const model = `${CLAUDE_CLI_PROVIDER}/sonnet`;
+
+    claudeCode.setResponses([
+        (_, opts) => {
+            assert.ok(!Object.hasOwn(opts!, "maxTokens"));
+
+            return fauxAssistantMessage("Done");
+        },
+        askTool("ls", {}),
+        fauxAssistantMessage("x".repeat(800)),
+    ]);
+    const ok = await runAdmissionFixture(model);
+
+    assert.equal(ok.outcome, "passed", ok.detail ?? "");
+    assert.ok(ok.usage && ok.usage.output > 0 && ok.usage.input + ok.usage.cacheWrite > 0);
+    // The 200-token reply alone fits; adding the preceding tool call exceeds the cap.
+    await draftSmoke("claude-limit", {
+        base: { model, tools: { agent: ["ls"] }, limits: { maxOutputTokens: 201 } },
+    });
+    const { run } = await runPreview(await makePreview("claude-limit"));
+    const trial = run.trials[0]!;
+
+    assert.equal(trial.outcome, "limit", trial.detail ?? "");
+    assert.ok((trial.usage?.output ?? 0) > 201);
+});
+
 test("Docker trial refuses a model that cannot honor its output reservation", async (t) => {
     injectDocker(t);
     const before = noCap.state.callCount;
@@ -3288,7 +3607,14 @@ test("failed Docker teardown blocks deletion until the eval container can be rea
     assert.equal(stored.manifestHash, preview.manifestHash);
     assert.equal(readFileSync(report, "utf8"), before);
 
+    const waiting = await makePreview();
+
+    assert.equal((await approve(waiting)).run.state, "queued");
+    await app.pauseAll.stopAll(owner(app));
     failRemoval = false;
+    app.pauseAll.resumeAll();
+    await waitForEval(waiting.id);
+    assert.equal((await storedRun(run.id)).cleanupPending, undefined);
     await call(path, undefined, { method: "DELETE" });
     assert.equal(fake.containers.size, 0);
     assert.ok(!existsSync(preview.runDir!));
@@ -3867,6 +4193,10 @@ test("EV1b recovery interrupts all dispatches and reaps only this Om's orphans w
         ),
     );
     assert.equal(luna.getPendingResponseCount(), before);
+    // The operator removes the legacy container; release the global barrier before the next run.
+    fake.containers.delete(legacy);
+    app.pauseAll.resumeAll();
+    await until(async () => !(await storedRun(run.id)).cleanupPending, "legacy cleanup released");
 });
 
 test("EV1b Stop releases both leased containers and keeps the work so far", async (t) => {
@@ -6657,6 +6987,68 @@ function assertBotRequests(requests: ReturnType<typeof scriptedBotTrial>["reques
 
     assert.notEqual(live.tool.description, "Approved reader");
 }
+
+test("bot harness validates Radar changes and lists only trial cards without touching RadarDoc", async (t) => {
+    await botFixture(t);
+    const before = structuredClone(await app.harness.snapshot(RadarDoc, context));
+    const tool = "radar_card";
+    const pending = await botPreview(
+        "bot-radar",
+        { tools: { agent: [tool] } },
+        { traceChecks: [{ tool, resultKind: "error", min: 1, max: 1 }] },
+    );
+    const blocks = [{ type: "header", title: "Billing" }];
+    const sourceKey = "bill";
+    const replies: string[] = [];
+
+    luna.setResponses([
+        askTool(tool, {
+            op: "upsert",
+            sourceKey,
+            title: "Bill",
+            topic: "billing.check",
+            pin: false,
+            blocks,
+        }),
+        askTool(tool, { op: "list" }),
+        askTool(tool, { op: "pin", sourceKey }),
+        askTool(tool, { op: "dismiss", sourceKey }),
+        askTool(tool, { op: "list" }),
+        askTool(tool, { op: "upsert" }),
+        (input) => {
+            assert.match(
+                getCurrentSystemPrompt(input.messages),
+                /radar_card \(private owner turns\)/,
+            );
+
+            for (const message of input.messages) {
+                if (message.role === "toolResult" && !message.isError) {
+                    replies.push(lastText({ messages: [message] }).text.split("\n")[0]!);
+                }
+            }
+
+            return fauxAssistantMessage(lastText(input).text);
+        },
+    ]);
+    const { run } = await runPreview(pending);
+    const trial = run.trials[0]!;
+
+    assert.equal(trial.outcome, "passed", trial.detail ?? "");
+    assert.match(trial.answer ?? "", /A new card needs a title/);
+    const [created, listed, pinned, dismissed, empty] = replies.map((text) => JSON.parse(text));
+
+    assert.partialDeepStrictEqual(created, {
+        cardId: "rc-eval-1",
+        action: "created",
+        pinned: false,
+    });
+    assert.partialDeepStrictEqual(listed.cards, [{ id: created.cardId, title: "Bill" }]);
+    assert.partialDeepStrictEqual(pinned, { action: "pinned", pinned: true });
+    assert.partialDeepStrictEqual(dismissed, { status: "dismissed", pinned: false });
+    assert.deepEqual(empty.cards, []);
+    assert.deepEqual(before?.cards ?? {}, {});
+    assert.deepEqual(await app.harness.snapshot(RadarDoc, context), before);
+});
 
 test("bot harness with exclusive Samskara uses only the approved memory seeds", async (t) => {
     await botFixture(t);

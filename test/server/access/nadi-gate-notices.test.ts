@@ -621,6 +621,8 @@ test("a script-only routine delivers fenced output with no model, whatever the s
     const { home, id } = await routine("Script Watch");
     const pushes = t.mock.method(app.alerts, "push", async () => {});
 
+    t.mock.method(app.pushStore!, "subscriptions", () => [{}] as never);
+
     // A spend limit already reached holds model routines, never a script-only one.
     t.mock.method(app.spend, "heldBack", () => "$0.00 spend limit");
     assert.equal(app.schedules.held(home, await only(home)), undefined);
@@ -633,8 +635,12 @@ test("a script-only routine delivers fenced output with no model, whatever the s
     assert.equal((await inputs(home)).length, 0);
     assert.equal(requests.length, 0);
     assert.deepEqual((await only(home)).gateState, { runs: 1 });
-    await until(() => pushes.mock.calls.length === 1, "push of the output");
-    assert.match(pushes.mock.calls[0]!.arguments[3]!.body, /NEWS_ONE/);
+    offset += 61_000;
+    app.harness.resume();
+    await until(
+        () => pushes.mock.calls.some((call) => /NEWS_ONE/.test(call.arguments[3]?.body ?? "")),
+        "push of the output",
+    );
 
     output("silent");
     later();

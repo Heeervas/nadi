@@ -136,56 +136,98 @@ test(
     },
 );
 
-test("delegations nest once and stay unread outside Ready to read", real, async () => {
-    const origin = await newSession(app);
-    const children = await Promise.all([newSession(app), newSession(app), newSession(app)]);
-    const child = `.session-row[data-id="${children[0]}"]`;
-    const nested = `.sidebar .session-row[data-id="${origin}"] ~ ${child} .session-branches`;
+async function submitAutomated(id: ConversationId, text: string, key: string): Promise<void> {
+    await app.commands.submit(id, owner(app), { text, requestId: key }, "delegation");
+    await until(() => !app.isBusy(id) && app.endedAt(id) !== undefined, `${key} finished`);
+}
 
-    await app.harness.commit(async (tx) => {
-        (await tx.doc(DelegationsDoc)).chats = Object.fromEntries(
-            children.map((id) => [String(id), { source: Number(origin) }]),
+function rowSignals(id: ConversationId) {
+    return inPage<{ bold: boolean; state: string | null; peek: boolean }>(`
+        const { peekTiles } = await import("/shell/peeks.js");
+        const row = document.querySelector('.sidebar .session-row[data-id="${id}"]');
+        return JSON.stringify({
+            bold: row?.classList.contains("unseen") ?? false,
+            state: row?.dataset.state ?? null,
+            peek: peekTiles().some((s) => s.id === ${id}),
+        });
+    `);
+}
+
+test(
+    "delegations stay quiet when automated, surface unread on human reply or manual mark",
+    real,
+    async () => {
+        const origin = await newSession(app);
+        const [autoChild, humanChild, failChild] = await Promise.all([
+            newSession(app),
+            newSession(app),
+            newSession(app),
+        ]);
+        const nested = `.sidebar .session-row[data-id="${origin}"] ~ .session-row[data-id="${autoChild}"] .session-branches`;
+
+        const originFold = `.sidebar .session-row[data-id="${origin}"] [data-part="session-fold"]`;
+
+        await app.harness.commit(async (tx) => {
+            (await tx.doc(DelegationsDoc)).chats = Object.fromEntries(
+                [autoChild, humanChild, failChild].map((id) => [
+                    String(id),
+                    { source: Number(origin) },
+                ]),
+            );
+        }, context);
+        await present(originFold, "origin shows folded pill for 3 idle delegations in Recent");
+        assert.equal(await exists(nested), false, "idle delegations start folded in Recent");
+        await click(originFold);
+        await present(nested, "expanding origin reveals delegated rows in Recent");
+        await click('.sidebar .session-tabs [data-tab="folders"]');
+        await present(nested, "expanded origin keeps delegated rows under it in Folders");
+        await click(originFold);
+        await gone(nested, "refolding origin hides idle delegations in Folders");
+        await click('.sidebar .session-tabs [data-tab="priority"]');
+
+        await submitAutomated(autoChild, "auto brief", "delegation-1");
+        await until(
+            () =>
+                inPage<boolean>(`
+                    const { store } = await import("/sessions/stream/store.js");
+                    return JSON.stringify(store.state.sessions.find((s) => s.id === ${autoChild})?.endedAt !== undefined);
+                `),
+            "automated delegation endedAt reached browser",
         );
-    }, context);
-    await present(nested, "the delegated row directly under its origin in Recent");
-    assert.equal(
-        await inPage<number>(
-            `return JSON.stringify(document.querySelectorAll('.sidebar ${child}').length)`,
-        ),
-        1,
-    );
-    await click('.sidebar .session-tabs [data-tab="folders"]');
-    await present(nested, "the delegated row directly under its origin in Folders");
+        await drawn();
+        assert.equal(await exists(group("ready")), false, "automated delegation makes no Ready");
+        assert.deepEqual(await rowSignals(autoChild), { bold: false, state: "idle", peek: false });
 
-    await click('.sidebar .session-tabs [data-tab="priority"]');
-    await page.evaluate(`
-        const { setUnread } = await import("/sessions/stream/store.js");
-        for (const id of ${JSON.stringify(children)}) { setUnread(id, true); }
-    `);
-    await drawn();
-    assert.equal(
-        await exists(group("ready")),
-        false,
-        "three unread delegations make no Ready group",
-    );
-    await page.evaluate(`
-        const { setUnread } = await import("/sessions/stream/store.js");
-        setUnread(${origin}, true);
-        setUnread(${children[2]}, false);
-    `);
-    await present(rowIn("ready", origin), "the origin to read");
-    assert.deepEqual(await idsIn("ready"), [Number(origin)]);
-    assert.equal(await text(`${group("ready")} .group-count`), "1");
-    await click(`${group("ready")} [data-part="session-group-action"]`);
-    await gone(group("ready"), "only the origin was in Ready");
-    assert.deepEqual(
-        await inPage<number[]>(`
-        const { store } = await import("/sessions/stream/store.js");
-        return JSON.stringify(store.state.unread);
-    `),
-        children.slice(0, 2),
-    );
-});
+        await app.commands.submit(humanChild, owner(app), { text: "follow up", requestId: "hu-1" });
+        await app.commands.submit(origin, owner(app), { text: "plain chat", requestId: "pl-1" });
+        await present(rowIn("ready", humanChild), "human-replied delegation enters Ready");
+        await present(rowIn("ready", origin), "ordinary chat enters Ready");
+        assert.deepEqual(await rowSignals(humanChild), { bold: true, state: "done", peek: true });
+
+        await page.evaluate(`
+            const { setUnread, openSheet } = await import("/sessions/stream/store.js");
+            setUnread(${humanChild}, true);
+            openSheet({ type: "session", id: ${humanChild} });
+        `);
+        await present(".sheet-list button", "touch session sheet");
+        await page.evaluate(
+            `[...document.querySelectorAll('.sheet-list button')].find((b) => b.textContent.includes("Mark read")).click()`,
+        );
+        await gone(rowIn("ready", humanChild), "touch Mark read clears both unread signals");
+
+        await page.evaluate(
+            `(await import("/sessions/stream/store.js")).setUnread(${autoChild}, true)`,
+        );
+        await present(rowIn("ready", autoChild), "manual unread delegation enters Ready");
+        await click(`${group("ready")} [data-part="session-group-action"]`);
+        await gone(group("ready"), "Mark all read clears origin and manual delegation");
+
+        await submitAutomated(failChild, "fail now", "delegation-2");
+        await present(rowIn("needs", failChild), "failed automated delegation enters Needs you");
+        await click(`${rowIn("needs", failChild)} [data-part="session-dismiss"]`);
+        await gone(rowIn("needs", failChild), "dismissed failed automated delegation");
+    },
+);
 
 test("a routine's chat shows in Recent above the chat it handed work to", real, async () => {
     const origin = await newSession(app);
@@ -201,8 +243,13 @@ test("a routine's chat shows in Recent above the chat it handed work to", real, 
         (await tx.doc(DelegationsDoc)).chats = { [String(child)]: { source: Number(origin) } };
     }, context);
     await present(
+        `${originRow} [data-part="session-fold"]`,
+        "routine chat shows folded child pill",
+    );
+    await click(`${originRow} [data-part="session-fold"]`);
+    await present(
         `${originRow} ~ .session-row[data-id="${child}"] .session-branches`,
-        "the routine's chat, with the chat it handed work to under it",
+        "expanding routine chat shows the chat it handed work to under it",
     );
 });
 

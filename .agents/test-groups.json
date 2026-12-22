@@ -8,6 +8,7 @@
         "test/export-public.test.ts",
         "test/validation/land-script.test.ts",
         "test/validation/land-restart.test.ts",
+        "test/validation/push-windows.test.ts",
         "test/validation/land-format.test.ts",
         "test/validation/quality-gate.test.ts",
         "test/validation/owner-scripts.test.ts"
@@ -36,12 +37,126 @@
         "src/server/http/{api,conversation-routes,events,io}.ts"
     ],
     "groups": {
+        "pause-all": {
+            "paths": [
+                "src/server/runtime/pause-all.ts",
+                "src/server/http/pause-routes.ts",
+                "src/server/triggers/{hooks,schedule-skip,schedules}.ts",
+                "src/server/app.ts",
+                "src/server/runtime/session-hello.ts"
+            ],
+            "tests": ["test/server/runtime/pause-all.test.ts"]
+        },
+        "harness-reentrancy": {
+            "paths": [
+                "src/server/runtime/harness-reentrancy.ts",
+                "src/server/runtime/startup-recovery.ts",
+                "src/server/triggers/pulse-quiet.ts",
+                "src/server/triggers/pulse-followup.ts"
+            ],
+            "tests": [
+                "test/server/runtime/harness-reentrancy.test.ts",
+                "test/server/triggers/pulse-followup.test.ts"
+            ]
+        },
+        "app-cut-e": {
+            "paths": [
+                "src/server/app.ts",
+                "src/server/runtime/startup-recovery.ts",
+                "src/server/runtime/extension-host-adapter.ts"
+            ],
+            "tests": [
+                "test/server/runtime/app-cut-e.test.ts",
+                "test/server/runtime/app.test.ts",
+                "test/server/runtime/launcher-recovery.test.ts"
+            ]
+        },
+        "app-cut-d": {
+            "paths": [
+                "src/server/app.ts",
+                "src/server/runtime/app-helpers.ts",
+                "src/server/runtime/document-publisher.ts",
+                "src/server/runtime/extension-host-adapter.ts",
+                "src/server/runtime/turn-capability.ts"
+            ],
+            "tests": [
+                "test/server/runtime/app-cut-d.test.ts",
+                "test/server/runtime/document-publisher.test.ts",
+                "test/server/runtime/app.test.ts",
+                "test/server/computer/nadi-host-cutover.test.ts",
+                "test/server/extension-runtime/extension-loader.test.ts",
+                "test/server/models/providers/spend.test.ts",
+                "test/server/tools/nadi-tool-policy.test.ts",
+                "test/server/tools/turn-origin.test.ts"
+            ]
+        },
+        "app-cut-c": {
+            "paths": [
+                "src/server/app.ts",
+                "src/server/runtime/access-uploads.ts",
+                "src/server/runtime/approvals-secrets.ts",
+                "src/server/runtime/session-activity.ts",
+                "src/server/runtime/session-hello.ts",
+                "src/server/runtime/session-projections.ts"
+            ],
+            "tests": [
+                "test/server/runtime/app-cut-c.test.ts",
+                "test/server/runtime/app-cut-b.test.ts",
+                "test/server/runtime/app-cuts.test.ts",
+                "test/server/runtime/app.test.ts",
+                "test/server/access/secrets.test.ts",
+                "test/server/tools/approvals.test.ts",
+                "test/server/sessions/records/projection.test.ts",
+                "test/server/sessions/runs/session-priority.test.ts",
+                "test/server/sessions/subagents/subagents.test.ts",
+                "test/server/sessions/lifecycle/focus-switch.test.ts"
+            ]
+        },
+        "app-cut-b": {
+            "paths": [
+                "src/server/runtime/client-connections.ts",
+                "src/server/runtime/conversation-env.ts",
+                "src/server/runtime/skills-service.ts",
+                "src/server/runtime/browser-themes.ts",
+                "src/server/runtime/revisions.ts",
+                "src/server/runtime/subagent-models.ts"
+            ],
+            "tests": [
+                "test/server/runtime/app-cut-b.test.ts",
+                "test/server/runtime/app.test.ts",
+                "test/server/sessions/lifecycle/focus-switch.test.ts",
+                "test/server/sessions/subagents/subagent-models.test.ts",
+                "test/server/extension-runtime/nadi-evals-bot-stubs.test.ts",
+                "test/server/extension-runtime/extension-web.test.ts",
+                "test/server/browser/browser.test.ts",
+                "test/server/browser/camofox-routing.test.ts",
+                "test/server/skills/skills.test.ts",
+                "test/server/skills/nadi-skill-folders.test.ts",
+                "test/server/computer/nadi-computer-skills.test.ts"
+            ]
+        },
+        "app-cuts": {
+            "paths": [
+                "src/server/app.ts",
+                "src/server/runtime/settings-service.ts",
+                "src/server/runtime/model-settings.ts",
+                "src/server/runtime/extension-lifecycle.ts"
+            ],
+            "tests": [
+                "test/server/runtime/app-cuts.test.ts",
+                "test/server/runtime/app.test.ts",
+                "test/server/models/functions/function-models.test.ts",
+                "test/server/browser/camofox-routing.test.ts",
+                "test/server/extension-runtime/extension-loader.test.ts",
+                "test/server/tools/nadi-mcp-settings.test.ts"
+            ]
+        },
         "request-speed": {
             "paths": [
                 "src/server/app.ts",
                 "src/server/extensions/{agent-teams,subagents}.ts",
                 "src/server/models/providers/{request-speed,models,shared-prompt-cache,cache-keeper}.ts",
-                "src/server/sessions/{room.ts,lifecycle/linked-sessions.ts,submissions/commands.ts}",
+                "src/server/sessions/{room.ts,room-parts.ts,lifecycle/linked-sessions.ts,submissions/commands.ts}",
                 "src/server/storage/docs.ts"
             ],
             "tests": ["test/server/models/providers/request-speed.test.ts"]
@@ -55,9 +170,17 @@
             ],
             "tests": ["test/e2e/sessions/fast-selector-ui.test.ts"]
         },
-        "solo-pins-ui": {
-            "paths": ["web/shell/sheets/menu.js", "web/sessions/transcript/chat.js"],
-            "tests": ["test/e2e/sessions/solo-pins-ui.test.ts"]
+        "session-shelf-ui": {
+            "paths": [
+                "web/app.js",
+                "web/extensions/sheets.js",
+                "web/shell/{ui.js,panel-host.js,sheets/menu.js}",
+                "web/sessions/{transcript/chat,stream/store,panes/panes,settings/shelf,settings/shelf-state,settings/viewers}.js",
+                "web/bots/settings/groups.js",
+                "web/extensions/extension-ui.js",
+                "src/server/extensions/nadi-radar/**"
+            ],
+            "tests": ["test/e2e/sessions/session-shelf-ui.test.ts"]
         },
         "optional-args": {
             "paths": [
@@ -78,7 +201,7 @@
         },
         "validation": {
             "paths": [
-                "scripts/validation/test-select.ts",
+                "scripts/validation/test-{select,classify}.ts",
                 "scripts/validation/private-checkout.ts",
                 "scripts/validation/test-health.ts",
                 "scripts/validation/run-tiered.mjs",
@@ -87,6 +210,9 @@
                 "scripts/board-fold.ts",
                 "scripts/land",
                 "scripts/land-restart",
+                "scripts/work-hours",
+                "scripts/systemd/nadi-push-catchup.{service,timer}",
+                "scripts/git-hooks/pre-push",
                 ".agents/{test-groups.json,validation.md,quality.yaml,schemas/**}",
                 ".agents/memory/**",
                 "AGENTS.md",
@@ -113,6 +239,7 @@
                 "test/validation/guardrail-scripts.test.ts",
                 "test/validation/land-script.test.ts",
                 "test/validation/land-restart.test.ts",
+                "test/validation/push-windows.test.ts",
                 "test/validation/quality-gate.test.ts",
                 "test/validation/owner-scripts.test.ts",
                 "test/export-public.test.ts"
@@ -253,16 +380,32 @@
                 "test/web/sessions/sidebar-sync.test.ts"
             ]
         },
+        "ui-state-sync": {
+            "paths": [
+                "src/server/work/files/user-ui-state.ts",
+                "src/server/work/files/sidebar-layout.ts",
+                "web/sessions/stream/ui-state-sync.js",
+                "web/sessions/stream/store.js",
+                "web/sessions/composer/composer.js",
+                "web/files/diff.js"
+            ],
+            "tests": [
+                "test/server/work/user-ui-state.test.ts",
+                "test/web/sessions/ui-state-sync.test.ts",
+                "test/e2e/sessions/ui-state-sync-ui.test.ts"
+            ]
+        },
         "shell-boot": {
             "paths": [
                 "web/{app,sw}.js",
-                "web/shell/{back,controls,ui}.js",
-                "web/sessions/stream/store.js",
+                "web/shell/{back,controls,panel-host,ui}.js",
+                "web/sessions/stream/{activity-heartbeat,store}.js",
                 "web/{index.html,style.css}",
                 "src/server/browser.ts",
                 "src/server/browser/{discovery,page,viewport}.ts",
                 "web/extensions/sheets.js",
                 "web/triggers/notify.js",
+                "web/triggers/notify-sheet.js",
                 "web/shell/lazy.js"
             ],
             "tests": [
@@ -460,7 +603,7 @@
         },
         "artifact-viewer": {
             "paths": [
-                "web/sessions/settings/{artifact-target.js,viewers.js,artifact-panel.css}",
+                "web/sessions/settings/{artifact-target.js,viewers.js,artifact-panel.css,shelf-state.js,shelf.js}",
                 "web/{index.html,style.css}",
                 "web/{bots/bot-workspace,bots/settings/groups,extensions/sheets,sessions/panes/panes,sessions/transcript/transcript,shell/ui}.js",
                 "src/server/http/artifacts.ts"
@@ -528,6 +671,10 @@
                 "test/e2e/bots/nadi-samskara-ui.test.ts"
             ]
         },
+        "lineage-key": {
+            "paths": ["web/sessions/list/lineage-key.js", "web/sessions/list/linked-sessions.js"],
+            "tests": ["test/web/sessions/lineage-key.test.ts"]
+        },
         "desktop-split-tree": {
             "paths": ["web/sessions/panes/split-tree.js", "web/sessions/target.js"],
             "tests": ["test/web/sessions/split-tree.test.ts"]
@@ -537,7 +684,7 @@
                 "web/{app,launcher}.js",
                 "web/style.css",
                 "web/sessions/{target,tabs/tabs,panes/panes,panes/split-tree,stream/store}.js",
-                "web/sessions/list/{bot-list,rail,sidebar-unified,seen,linked-sessions}.js",
+                "web/sessions/list/{bot-list,rail,sidebar-unified,seen,lineage-key,linked-sessions}.js",
                 "web/bots/settings/{groups,group-composer,group-sheets}.js",
                 "web/shell/{back,gestures,tool-page}.js"
             ],
@@ -545,7 +692,7 @@
         },
         "desktop-session-panes": {
             "paths": [
-                "web/{app.js,launcher.js,style.css}",
+                "web/{app.js,launcher.js,style.css,shell/panel-host.js}",
                 "web/sessions/panes/{panes,split-tree}.js",
                 "web/sessions/list/{seen,sessions}.js",
                 "web/sessions/stream/{conversation-view,store}.js",
@@ -567,8 +714,8 @@
         "session-links": {
             "paths": [
                 "src/server/runtime/optional-args.ts",
-                "web/sessions/list/{linked-sessions,session-cache,session-kind,session-row-parts,session-tree}.js",
-                "src/server/sessions/{collab,room}.ts",
+                "web/sessions/list/{lineage-key,linked-sessions,session-cache,session-kind,session-row-parts,session-tree,session-visibility}.js",
+                "src/server/sessions/{collab,room,room-parts}.ts",
                 "src/server/sessions/lifecycle/linked-sessions.ts",
                 "web/bots/{avatar,home}.js",
                 "web/triggers/share.js",
@@ -602,8 +749,8 @@
         "session-navigation": {
             "paths": [
                 "src/server/runtime/optional-args.ts",
-                "web/sessions/list/{linked-sessions,session-cache,session-kind,session-row-parts,session-tree}.js",
-                "src/server/sessions/{collab,room}.ts",
+                "web/sessions/list/{lineage-key,linked-sessions,session-cache,session-kind,session-row-parts,session-tree,session-visibility}.js",
+                "src/server/sessions/{collab,room,room-parts}.ts",
                 "src/server/sessions/lifecycle/linked-sessions.ts",
                 "web/bots/{avatar,home}.js",
                 "web/browser/dock.js",
@@ -687,6 +834,7 @@
                 "web/extensions/settings/camofox.js"
             ],
             "tests": [
+                "test/server/browser/browser-observation.test.ts",
                 "test/server/browser/camofox-install.test.ts",
                 "test/server/browser/camofox-routing.test.ts",
                 "test/server/browser/camofox.test.ts",
@@ -705,6 +853,7 @@
             ],
             "tests": [
                 "test/server/browser/browser-downloads.test.ts",
+                "test/server/browser/browser-observation.test.ts",
                 "test/server/browser/camofox-routing.test.ts",
                 "test/web/shell/browser-paste.test.ts",
                 "test/e2e/workspace/browser-purchase.test.ts",
@@ -726,9 +875,9 @@
                 "src/server/extensions/prompt.ts",
                 "computer/**",
                 "src/server/nadi/bots/teach.ts",
-                "src/server/nadi/computer/access/{desktop,host-chrome,terminal}.ts",
-                "src/server/nadi/computer/{computer-binds,computer-camofox,computer-claim,computer-image,computer-maintenance,computer-packages,computer-preflight,computer-workspace-import,computer}.ts",
-                "src/server/nadi/function-models/claude-cli.ts",
+                "src/server/nadi/computer/access/{desktop,desktop-commands,desktop-observation,desktop-tool,desktop-tree,host-chrome,terminal}.ts",
+                "src/server/nadi/computer/{computer-apps,computer-binds,computer-camofox,computer-claim,computer-image,computer-maintenance,computer-packages,computer-preflight,computer-workspace-import,computer}.ts",
+                "src/server/nadi/function-models/{claude-cli,claude-cli-stream}.ts",
                 "test/fixtures/fake-claude.sh",
                 "src/server/nadi/skills/{computer-skills,skill-organize}.ts",
                 "src/server/work/files/env-files.ts",
@@ -758,6 +907,20 @@
                 "test/server/skills/nadi-warm-trunk.test.ts"
             ]
         },
+        "desktop-atspi": {
+            "paths": [
+                "computer/Dockerfile",
+                "computer/start.sh",
+                "computer/desktop-tree.py",
+                "src/server/nadi/computer/computer-image.ts",
+                "src/server/nadi/computer/access/{desktop,desktop-commands,desktop-observation,desktop-tool,desktop-tree}.ts"
+            ],
+            "tests": [
+                "test/server/computer/nadi-desktop.test.ts",
+                "test/server/computer/nadi-desktop-tree.test.ts",
+                "test/e2e/computer/desktop-atspi.docker.test.ts"
+            ]
+        },
         "nadi-app-home": {
             "paths": ["computer/app-home/runtime_services/status.py"],
             "tests": ["test/server/computer/nadi-app-home.test.ts"]
@@ -768,9 +931,112 @@
                 "src/server/extension-runtime/{host,reload}.ts",
                 "src/server/extensions/nadi-apps.ts",
                 "src/server/extensions/nadi-apps/**",
-                "src/server/nadi/computer/computer.ts"
+                "src/server/nadi/computer/{computer-apps,computer}.ts"
             ],
-            "tests": ["test/server/extensions/nadi-apps.test.ts"]
+            "tests": [
+                "test/server/extensions/nadi-apps.test.ts",
+                "test/e2e/shell/mobile-ui.test.ts"
+            ]
+        },
+        "nadi-radar-refresh": {
+            "paths": [
+                "src/server/extensions/nadi-radar.ts",
+                "src/server/extensions/nadi-radar/**",
+                "src/server/triggers/{routine-program,schedules,program-actions,attention}.ts"
+            ],
+            "tests": ["test/server/extensions/nadi-radar-refresh.test.ts"]
+        },
+        "nadi-radar": {
+            "paths": [
+                "src/server/extension-runtime/{host,reload}.ts",
+                "src/server/extensions/nadi-radar.ts",
+                "src/server/extensions/nadi-radar/**",
+                "src/server/nadi/tools/tool-groups.ts",
+                "src/server/nadi/tools/tool-policy.ts"
+            ],
+            "tests": ["test/server/extensions/nadi-radar.test.ts"]
+        },
+        "radar-widgets": {
+            "paths": [
+                "src/server/extensions/nadi-radar.ts",
+                "src/server/extensions/nadi-radar/{blocks,feed,index,refresh,widget}.{tsx,js}",
+                "src/server/extensions/nadi-radar/{style,feed,widget}.css",
+                "web/sessions/transcript/run-frame.{js,d.ts}",
+                "src/server/http/artifacts.ts"
+            ],
+            "tests": [
+                "test/server/extensions/nadi-radar-widget.test.ts",
+                "test/e2e/sessions/radar-widget-ui.test.ts"
+            ]
+        },
+        "radar-webkit-smoke": {
+            "paths": [
+                "scripts/validation/webkit-run.{mjs,d.mts}",
+                "src/server/extensions/nadi-radar/**",
+                "web/sessions/transcript/run-frame.js",
+                "web/sessions/shelf/**",
+                "web/sessions/settings/{shelf,shelf-state}.js"
+            ],
+            "tests": ["test/e2e/sessions/radar-webkit-smoke.test.ts"]
+        },
+        "radar-widget-bridge": {
+            "paths": [
+                "src/server/extensions/nadi-radar.ts",
+                "src/server/extensions/nadi-radar/widget-state.ts",
+                "src/server/extensions/nadi-radar/widget.{tsx,js,css}",
+                "web/sessions/transcript/run-frame.{js,d.ts}",
+                "web/sessions/{stream/store,settings/shelf,settings/shelf-state}.js",
+                "web/sessions/composer/composer.js",
+                "web/extensions/extension-ui.js"
+            ],
+            "tests": [
+                "test/server/extensions/nadi-radar-widget-state.test.ts",
+                "test/e2e/sessions/radar-widget-bridge-ui.test.ts"
+            ]
+        },
+        "tool-cards": {
+            "paths": [
+                "web/extensions/extension-ui.js",
+                "web/sessions/transcript/transcript.js",
+                "src/server/extensions/nadi-radar/**"
+            ],
+            "tests": ["test/e2e/sessions/tool-card-ui.test.ts"]
+        },
+        "radar-grid-people": {
+            "paths": [
+                "src/server/extensions/nadi-radar.ts",
+                "src/server/extensions/nadi-radar/**",
+                "src/server/http/{api,extension-routes}.ts",
+                "web/sessions/transcript/chat.js"
+            ],
+            "tests": [
+                "test/server/extensions/nadi-radar-layout.test.ts",
+                "test/e2e/sessions/radar-grid-people-ui.test.ts"
+            ]
+        },
+        "nadi-radar-feedback": {
+            "paths": [
+                "src/server/extensions/nadi-radar.ts",
+                "src/server/extensions/nadi-radar/{cards,feedback,refresh}.ts",
+                "src/server/extensions/nadi-radar/{blocks,feed}.{tsx,js}",
+                "src/server/extensions/nadi-radar/feed.css",
+                "src/server/triggers/{pulse-log,pulse-prompt}.ts"
+            ],
+            "tests": [
+                "test/server/extensions/nadi-radar-feedback.test.ts",
+                "test/e2e/sessions/radar-feedback-ui.test.ts"
+            ]
+        },
+        "radar-home-ui": {
+            "paths": [
+                "web/app.js",
+                "web/bots/home.js",
+                "web/sessions/list/{rail,sessions}.js",
+                "web/shell/ui.js",
+                "web/style.css",
+                "src/server/extensions/nadi-radar/**"
+            ],
+            "tests": ["test/e2e/sessions/radar-home-ui.test.ts"]
         },
         "bot-create-file": {
             "paths": [
@@ -959,6 +1225,13 @@
                 "test/e2e/shell/mobile-ui.test.ts"
             ]
         },
+        "pre-compact-facts": {
+            "paths": [
+                "src/server/nadi/context/pre-compact-facts.ts",
+                "src/server/nadi/context/compaction.ts"
+            ],
+            "tests": ["test/server/nadi/context/pre-compact-facts.test.ts"]
+        },
         "summary-citations": {
             "paths": [
                 "src/server/nadi/context/{compaction,chat-search,citations}.ts",
@@ -977,7 +1250,7 @@
                 "src/server/nadi/agent-files/{agent-file-edit,agent-files}.ts",
                 "src/server/nadi/bots/{bots,bot-settings,owner}.ts",
                 "src/server/nadi/tools/{policy-types,tool-policy}.ts",
-                "src/server/nadi/bots/coordination/{intercom,delegate-verbs,delegation-entries,delegation-provenance,delegations,group-activity,groups,profile-sessions,work-guard}.ts",
+                "src/server/nadi/bots/coordination/{intercom,intercom-docs,delegate-verbs,delegation-entries,delegation-provenance,delegations,group-activity,group-docs,groups,profile-sessions,work-guard}.ts",
                 "src/server/sessions/lifecycle/order.ts",
                 "src/server/nadi/context/chat-search.ts",
                 "web/bots/{bot-profile,bot-workspace,profile-session-list,profile-session-start,task-receipt}.js",
@@ -1021,7 +1294,7 @@
                 "web/extensions/settings/{skill-folders,tool-groups,tool-templates}.js",
                 "src/server/extensions/nadi-tools-ui.ts",
                 "src/server/extensions/nadi-tools-ui.js",
-                "src/server/nadi/tools/{capability-request,capability-summary,repeat-guard,tool-groups,tool-templates,turn-origin}.ts",
+                "src/server/nadi/tools/{capability-request,capability-summary,repeat-guard,template-sync,tool-groups,tool-templates,turn-origin}.ts",
                 "src/server/nadi/bots/bot-create-selection.ts",
                 "web/bots/settings/{bot-agent-file,bot-delegation,bot-manage}.js",
                 "web/bots/settings/{bot,bot-sheet-save,bot-sheet-shell}.js"
@@ -1354,6 +1627,7 @@
         "ui-prefs": {
             "paths": [
                 "src/server/runtime/config.ts",
+                "src/server/runtime/ui-prefs.ts",
                 "src/server/http/api.ts",
                 "src/server/app.ts",
                 "web/appearance/theme.js",
@@ -1429,6 +1703,13 @@
             "paths": ["src/server/triggers/watch-diff.ts"],
             "tests": ["test/server/triggers/watch-diff.test.ts"]
         },
+        "routine-homes": {
+            "paths": [
+                "src/server/triggers/{routine-run,routines}.ts",
+                "src/server/runtime/{session-projections,startup-recovery}.ts"
+            ],
+            "tests": ["test/server/triggers/routine-calendar.test.ts"]
+        },
         "routine-calendar": {
             "paths": [
                 "src/server/triggers/{routine-calendar,routines,schedule-timing}.ts",
@@ -1447,7 +1728,7 @@
                 "src/server/access/gates.ts",
                 "src/server/runtime/when.ts",
                 "src/server/sessions/runs/running.ts",
-                "src/server/triggers/{automation-tools,gate-notices,hooks,routine-delivery,routine-run,routines,schedule-guards,schedule-timing,schedules}.ts",
+                "src/server/triggers/{automation-tools,gate-notices,hooks,routine-delivery,routine-run,routines,schedule-guards,schedule-skip,schedule-timing,schedules}.ts",
                 "src/server/extensions/{schedules,triggers}.ts",
                 "src/server/http/{hook-routes,routine-routes}.ts",
                 "web/access/gate-ui.js",
@@ -1735,6 +2016,67 @@
                 "test/web/sessions/voice.test.ts"
             ]
         },
+        "attention-budget": {
+            "paths": [
+                "src/server/triggers/{attention,attention-doc,daily-summary,alerts}.ts",
+                "src/server/http/push-routes.ts",
+                "src/server/storage/docs.ts",
+                "src/server/nadi/bots/bots.ts",
+                "src/server/sessions/submissions/attribution.ts"
+            ],
+            "tests": ["test/server/triggers/attention.test.ts"]
+        },
+        "bots-bulk": {
+            "paths": [
+                "src/server/nadi/bots/{bots-bulk,bots,profile-model}.ts",
+                "src/server/http/push-routes.ts",
+                "src/server/nadi/bots/coordination/profile-sessions.ts",
+                "src/server/nadi/tools/tool-policy.ts",
+                "src/server/triggers/attention.ts",
+                "web/shell/sheets/settings-bots-page.js"
+            ],
+            "tests": [
+                "test/server/bots/nadi-bots-bulk.test.ts",
+                "test/e2e/shell/settings-bots-ui.test.ts"
+            ]
+        },
+        "background-pulses": {
+            "paths": [
+                "src/server/triggers/{background-pulses,pulse-log,pulse-quiet,pulse-prompt,alerts,attention}.ts",
+                "src/server/http/{proactivity-routes,push-routes}.ts",
+                "src/server/runtime/startup-recovery.ts",
+                "web/sessions/stream/activity-heartbeat.js"
+            ],
+            "tests": ["test/server/triggers/background-pulses.test.ts"]
+        },
+        "pulse-followup": {
+            "paths": [
+                "src/server/triggers/{pulse-followup,background-pulses,pulse-quiet,pulse-prompt,alerts}.ts",
+                "src/server/nadi/context/cold-resume.ts"
+            ],
+            "tests": ["test/server/triggers/pulse-followup.test.ts"]
+        },
+        "vitals-ui": {
+            "paths": [
+                "web/triggers/{vitals-pane,routines-pane}.js",
+                "web/sessions/list/pane-tabs.js",
+                "web/bots/bot-workspace.js",
+                "src/server/http/proactivity-routes.ts",
+                "src/server/triggers/background-pulses.ts"
+            ],
+            "tests": ["test/web/triggers/vitals-pane.test.ts"]
+        },
+        "attention-trust-ui": {
+            "paths": [
+                "src/server/triggers/attention.ts",
+                "src/server/http/push-routes.ts",
+                "web/triggers/notify.js",
+                "web/triggers/notify-sheet.js",
+                "web/bots/settings/{bot,bot-sheet-shell,bot-proactivity}.js",
+                "web/shell/sheets/settings-model-pages.js"
+            ],
+            "tests": ["test/e2e/shell/attention-trust-ui.test.ts"]
+        },
         "read-aloud": {
             "paths": [
                 "src/server/models/providers/speech-models.ts",
@@ -1751,6 +2093,60 @@
                 "test/server/models/functions/tts.test.ts",
                 "test/e2e/shell/read-aloud-ui.test.ts"
             ]
+        },
+        "pwa-downloads": {
+            "paths": [
+                "web/shell/downloads.js",
+                "web/shell/notices.js",
+                "web/files/actions/file.js",
+                "web/shell/sheets/menu.js",
+                "web/sessions/composer/commands.js",
+                "web/bots/settings/bot-recommend.js",
+                "src/server/extensions/nadi-evals-ui/{artifacts,runs-view}.js"
+            ],
+            "tests": [
+                "test/web/shell/downloads.test.ts",
+                "test/e2e/workspace/source-file-reference-ui.test.ts",
+                "test/e2e/bots/nadi-recommend-ui.test.ts"
+            ]
+        },
+        "server-import-cycles": {
+            "paths": [
+                "src/server/nadi/bots/coordination/**",
+                "src/server/sessions/lifecycle/session-cleanup.ts",
+                "src/server/sessions/submissions/commands.ts",
+                "src/server/nadi/tools/policy-types.ts",
+                "src/server/nadi/computer/host-cutover.ts"
+            ],
+            "tests": ["test/server/architecture/import-cycles.test.ts"]
+        },
+        "perf-web-quick-wins": {
+            "paths": [
+                "web/shell/ui.js",
+                "web/sessions/transcript/transcript.js",
+                "web/sessions/transcript/run-frame.js",
+                "web/sessions/list/bot-list.js",
+                "web/triggers/{vitals-pane,notify,notify-sheet}.js",
+                "web/extensions/sheets.js",
+                "src/server/extensions/nadi-radar/index.{tsx,js}"
+            ],
+            "tests": ["test/web/shell/perf-quick-wins.test.ts"]
+        },
+        "client-reactivity": {
+            "paths": [
+                "web/app.js",
+                "web/app-slices.js",
+                "web/sessions/stream/store.js",
+                "web/sessions/stream/store-reactivity.js",
+                "web/sessions/stream/view-merge.js",
+                "web/sessions/stream/wake.js",
+                "web/text-hash.js",
+                "web/sessions/list/sessions.js",
+                "web/sessions/list/session-row-memo.js",
+                "web/sessions/list/rail.js",
+                "web/sessions/panes/panes.js"
+            ],
+            "tests": ["test/web/sessions/client-reactivity.test.ts"]
         }
     }
 }

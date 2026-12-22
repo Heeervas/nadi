@@ -79,6 +79,18 @@ export function ModelScopeToggle({ scopeName, showAll, onChange, tabHint = false
     </span>`;
 }
 
+const defaultText = (label) => label || "Use default model";
+const matchesDefault = (query, label) =>
+    query === "" || matchesWords(defaultText(label).toLowerCase(), query);
+
+const emptyPickerNote = (modelsCount, shownCount, showDefault, query, emptyNoModels) => {
+    if (modelsCount === 0) {
+        return emptyNoModels;
+    }
+
+    return shownCount === 0 && !showDefault ? `No model matches “${query.trim()}”.` : null;
+};
+
 /**
  * Shared filter, scope, sort, and keyboard-cursor state for single-model pickers.
  */
@@ -89,6 +101,7 @@ export function useModelPicker({
     excludeKey = null,
     initialQuery = "",
     allowDefault = false,
+    defaultLabel,
     sortByCurrent = false,
     skipSignIn = false,
     initialShowAll = "auto",
@@ -112,9 +125,7 @@ export function useModelPicker({
         );
     });
     const choices = showAll || scopedModels.length === 0 ? baseModels : scopedModels;
-    const trimmedQuery = query.trim();
-    const showDefault =
-        allowDefault && (trimmedQuery === "" || matchesWords("use default model", trimmedQuery));
+    const showDefault = allowDefault && matchesDefault(query.trim(), defaultLabel);
     const filtered = choices.filter((model) => matchesModel(model, query));
     const shown = sortByCurrent ? sortModels(filtered, currentKey, currentProvider) : filtered;
     const missingCurrent =
@@ -216,6 +227,7 @@ export function ModelPickerList({
     modelsCount,
     shown,
     showDefault = false,
+    defaultLabel,
     query = "",
     currentKey = null,
     activeKey = null,
@@ -234,6 +246,7 @@ export function ModelPickerList({
     const isSheet = variant === "sheet";
     const listClass = isSheet ? "sheet-list bot-model-picker-list" : "pop-menu-list";
     const activeSelector = isSheet ? ".list-item.focused" : ".pop-menu-row.on";
+    const emptyNote = emptyPickerNote(modelsCount, shown.length, showDefault, query, emptyNoModels);
 
     useEffect(() => {
         if (!keyedRef?.current) {
@@ -275,23 +288,16 @@ export function ModelPickerList({
             >
                 <span class=${isSheet ? "bot-model-item-text" : "pop-menu-row-text"}>
                     <span class=${isSheet ? "bot-model-item-name" : "pop-menu-row-name"}>
-                        Use default model
+                        ${defaultText(defaultLabel)}
                     </span>
                 </span>
                 ${currentKey === null && html`<${Icon} name="check" size=${14} />`}
             </button>`
         }
         ${
-            modelsCount === 0 &&
+            emptyNote &&
             html`<p class=${isSheet ? "muted small bot-model-empty" : "muted pop-menu-note"}>
-                ${emptyNoModels}
-            </p>`
-        }
-        ${
-            modelsCount > 0 &&
-            shown.length === 0 &&
-            html`<p class=${isSheet ? "muted small bot-model-empty" : "muted pop-menu-note"}>
-                No model matches “${query.trim()}”.
+                ${emptyNote}
             </p>`
         }
         ${shown.map((model) => {
@@ -360,7 +366,7 @@ export function ModelChip({ agent, disabled, groupRoom, onOpen, pending, label =
     </button>`;
 }
 
-const THINKING_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+export const THINKING_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /** Pi keeps a supported level, otherwise choosing the nearest higher (or then lower) one. */
 export function adjustedThinking(levels = ["off"], level = "off") {

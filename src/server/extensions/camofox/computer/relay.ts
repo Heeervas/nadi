@@ -33,7 +33,10 @@ async function run(request: RelayRequest): Promise<RelayReply> {
     }
 
     if (request.op === "stop" && client && worker) {
-        const { saved } = await client.call<{ saved: boolean }>("/nadi/drain", { timeoutMs: 4800 });
+        // A profile checkpoint with IndexedDB takes ~6 s on a real Computer; stay inside Nadi's 15 s wait.
+        const { saved } = await client.call<{ saved: boolean }>("/nadi/drain", {
+            timeoutMs: 12_000,
+        });
 
         if (saved !== true) {
             return { ok: false, status: 503 };

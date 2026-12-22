@@ -10,7 +10,7 @@ On Linux with a systemd user manager, [`contrib/systemd/nadi.service`](../contri
 
 Make an editable copy of the template and replace **every** `/path/to/` value before installing it:
 
-- **Node:** use the absolute path to a patched Node binary. The app requires Node 22.19 or newer; use patched Node 26 (26.12.1 or newer in 26.x) to match the project's validation runtime. Check the chosen binary with `--version` and use it to run `<checkout>/bin/nadi.js --help`. The unit does not load shell startup files or version-manager hooks.
+- **Node:** use the absolute path to a patched Node binary. The app requires Node 22.19 or newer; use patched Node 26 (26.15.1 or newer in 26.x, for CVE-2026-143945) to match the project's validation runtime. Check the chosen binary with `--version` and use it to run `<checkout>/bin/nadi.js --help`. The unit does not load shell startup files or version-manager hooks.
 - **Checkout:** use the same absolute checkout path in `WorkingDirectory` and before `/bin/nadi.js` in `ExecStart`. Install its dependencies first as described in the [README](../README.md).
 - **Data:** keep the explicit `--data` flag and use the absolute path you want Nadi to use, for example `%h/.nadi` on a new install. It takes precedence over `NADI_DIR`, `NOID_DIR` and `PI_POCKET_DIR`. `%h` means your home; `--cwd "%h"` sets the starting folder for new sessions, not the data folder.
 

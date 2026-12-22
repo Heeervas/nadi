@@ -519,3 +519,37 @@ export function formatAutoEquipTxt({
 
     return `${lines.join("\n").trimEnd()}\n`;
 }
+
+/** A tab Auto-equip cannot fill from this answer, as its preview shows it; null when it can. */
+export function tabWithoutPlan(core, tabId, answer, loadedSkills) {
+    const toolTab = tabId === "tools" || tabId === "extensions";
+
+    if (!answer) {
+        return tabId === "extensions"
+            ? { fill: { note: "Nothing to add." }, removals: [] }
+            : { error: "Unavailable." };
+    }
+
+    if (answer.status !== "answered") {
+        return { error: answer?.message ?? "Unavailable." };
+    }
+
+    if (tabId === "skills" && !loadedSkills?.draft) {
+        return { fill: { note: "Skills did not load." }, removals: [] };
+    }
+
+    if (toolTab && core.local.usesDefaults) {
+        return {
+            fill: {
+                note: "Default working tools is on. Turn it off in Advanced to pick individual tools.",
+            },
+            removals: [],
+        };
+    }
+
+    if (toolTab && core.catalogue === null) {
+        return { fill: { note: "Tool groups did not load." }, removals: [] };
+    }
+
+    return null;
+}

@@ -14,19 +14,6 @@ import {
     toError,
 } from "@earendil-works/pi-durable/env";
 import { Connection, RemoteExecutionEnv } from "@earendil-works/pi-env";
-import {
-    arr,
-    bool,
-    compile,
-    int,
-    lit,
-    nullable,
-    num,
-    obj,
-    type Static,
-    str,
-    union,
-} from "@earendil-works/pi-schema";
 import { type ChildProcess, spawn } from "node:child_process";
 import { accessSync, constants as fsConstants, lstatSync } from "node:fs";
 import { join, posix, win32 } from "node:path";
@@ -34,6 +21,19 @@ import { APP_ROOT, type ConfigStore } from "../../runtime/config.ts";
 import { HttpError } from "../../runtime/errors.ts";
 import { canonicalHostPath } from "../../runtime/paths.ts";
 import type { ComputerProbeTarget } from "../essentials.ts";
+import {
+    APP_RUNTIME,
+    APP_STATUS_MS,
+    APP_WATCHDOG_MS,
+    ComputerAppError,
+    type ComputerAppsBridge,
+    type ComputerAppSlot,
+    type ComputerAppsSnapshot,
+    type ComputerAppsState,
+    emptyAppSlots,
+    isComputerAppPort,
+    readAppPorts,
+} from "./computer-apps.ts";
 import { claimComputer, needsAttention } from "./computer-claim.ts";
 import {
     type BindEdit,
@@ -110,92 +110,14 @@ export const COMPUTER_ENV_ID = "noid:computer";
 /** Homebrew's prefix on Linux, outside the home: a volume of its own. */
 const BREW_HOME = "/home/linuxbrew";
 
-const APP_WATCHDOG_MS = 120_000;
-const APP_STATUS_MS = 10_000;
-const APP_FIRST_PORT = 12100;
-const APP_LAST_PORT = 12109;
-const APP_PORT_COUNT = APP_LAST_PORT - APP_FIRST_PORT + 1;
-const APP_RUNTIME = ["/usr/bin/python3", "-BI", "/opt/nadi/app-home/app_runtime.py"];
-const APP_PORT = int({ minimum: APP_FIRST_PORT, maximum: APP_LAST_PORT });
-const APP_SLOT = obj({
-    port: APP_PORT,
-    status: union([lit("open"), lit("closed")]),
-    registered: bool(),
-    enrolled: bool(),
-    title: str(),
-    project: nullable(str()),
-    purpose: nullable(str()),
-    lifecycle: nullable(str()),
-    deadline: nullable(num()),
-    dataPath: nullable(str()),
-    routes: arr(str(), { maxItems: 24 }),
-    internalUrl: str(),
-});
-const APP_STATUS = compile(
-    obj({ ports: arr(APP_SLOT, { minItems: APP_PORT_COUNT, maxItems: APP_PORT_COUNT }) }),
-);
-
-export type ComputerAppSlot = Static<typeof APP_SLOT>;
-export type ComputerAppsState =
-    "unconfigured" | "stopped" | "detached" | "image-outdated" | "ready";
-export type ComputerAppsSnapshot = {
-    state: ComputerAppsState;
-    appNetwork?: string;
-    checkedAt: number;
-    ports: ComputerAppSlot[];
+export {
+    ComputerAppError,
+    type ComputerAppsBridge,
+    type ComputerAppSlot,
+    type ComputerAppsSnapshot,
+    type ComputerAppsState,
+    isComputerAppPort,
 };
-
-export class ComputerAppError extends Error {
-    readonly code: "invalid-port" | "unavailable" | "not-enrolled" | "failed";
-
-    constructor(code: ComputerAppError["code"], message: string) {
-        super(message);
-        this.code = code;
-    }
-}
-
-export const isComputerAppPort = compile(APP_PORT).check;
-
-function appInternalUrl(port: number): string {
-    return `http://nadi-computer:${port}/`;
-}
-
-function emptyAppSlots(): ComputerAppSlot[] {
-    return Array.from({ length: APP_PORT_COUNT }, (_, index) => {
-        const port = APP_FIRST_PORT + index;
-
-        return {
-            port,
-            status: "closed",
-            registered: false,
-            enrolled: false,
-            title: `Service on ${port}`,
-            project: null,
-            purpose: null,
-            lifecycle: null,
-            deadline: null,
-            dataPath: null,
-            routes: [],
-            internalUrl: appInternalUrl(port),
-        };
-    });
-}
-
-function readAppPorts(stdout: string): ComputerAppSlot[] {
-    const result: unknown = JSON.parse(stdout);
-
-    if (
-        !APP_STATUS.check(result) ||
-        !result.ports.every(
-            ({ port, internalUrl }, index) =>
-                port === APP_FIRST_PORT + index && internalUrl === appInternalUrl(port),
-        )
-    ) {
-        throw new Error("The Computer returned invalid app status.");
-    }
-
-    return result.ports;
-}
 
 type WorkspaceImport = { key: string; slug: () => Promise<string | undefined> };
 type WorkspaceNotice = (level: "info" | "warning", message: string) => void;
@@ -2615,7 +2537,7 @@ export class Computer {
     async confirmNoCamofoxWriter(id: string) {
         const found = await this.#inspect(id);
 
-        if (found?.camofox && !(await camofoxWriterGone(this.#docker, id))) {
+        if (found?.running && found.camofox && !(await camofoxWriterGone(this.#docker, id))) {
             throw new HttpError(
                 409,
                 "An earlier Computer Camofox worker is still running. Its logins could not be checkpointed; the Computer was not stopped.",
@@ -3984,6 +3906,16 @@ export class Computer {
         return { state: "ready", appNetwork, checkedAt: this.#now(), ports };
     }
 
+    /** Wake explicitly from Apps, then give enrolled services an immediate guarded tick. */
+    async startApps(): Promise<void> {
+        if (!this.#appNetwork || this.#closed) {
+            throw new HttpError(503, "The Computer's app network is not available.");
+        }
+
+        await this.start();
+        await this.#watchApps(true);
+    }
+
     async restartApp(port: number): Promise<ComputerAppsSnapshot> {
         if (!isComputerAppPort(port)) {
             throw new ComputerAppError("invalid-port", "Choose an app port from 12100 to 12109.");
@@ -4058,7 +3990,7 @@ export class Computer {
         return current;
     }
 
-    async #watchApps(): Promise<void> {
+    async #watchApps(requested = false): Promise<void> {
         const now = this.#now();
 
         if (
@@ -4066,7 +3998,7 @@ export class Computer {
             this.#checkingAppWatch ||
             this.#closed ||
             this.#maintenance ||
-            now < this.#appWatchDue
+            (!requested && now < this.#appWatchDue)
         ) {
             return;
         }

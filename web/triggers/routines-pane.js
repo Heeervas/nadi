@@ -13,9 +13,11 @@ import { Face, faceOf } from "../faces/face.js";
 import { displaySessionTitle } from "../sessions/list/session-kind.js";
 import { SessionKindMark } from "../sessions/list/session-row-parts.js";
 import { sessionMark } from "../sessions/list/session-state.js";
+import { isRoutinePinned, togglePinnedRoutine } from "../sessions/list/sidebar-layout.js";
 import {
     actions,
     attempt,
+    editSidebar,
     navigate,
     notify,
     openCalendarPage,
@@ -192,24 +194,34 @@ function RunChatLinks({ chats, children, ...live }) {
         return children;
     }
 
+    const [latest, ...older] = chats;
+
     return html`<div class="routine-row-foot routine-row-runs" data-part="routine-run-chats" role="group" aria-label="Run chats">
         ${children}
-        <button
-            class="chip routine-runs-fold"
-            type="button"
-            aria-expanded=${expanded ? "true" : "false"}
-            aria-controls=${olderId}
-            onClick=${() => setExpanded(!expanded)}
-        >
-            ${chats.length} ${chats.length === 1 ? "run" : "runs"}<${Icon} name="chevron" size=${13} />
-        </button>
-        <div class="routine-older-runs" id=${olderId} hidden=${!expanded}>
-            ${chats.map(
-                (chat, i) => html`
-                ${i < 2 && html`<span class="routine-run-label muted">${i ? "Older runs" : "Latest run"}</span>`}
-                <${RunChatLink} key=${chat.sessionId} chat=${chat} ...${live} />`,
-            )}
+        ${
+            older.length > 0 &&
+            html`<button
+                class="chip routine-runs-fold"
+                type="button"
+                aria-expanded=${expanded ? "true" : "false"}
+                aria-controls=${olderId}
+                onClick=${() => setExpanded(!expanded)}
+            >
+                Older · ${older.length}<${Icon} name="chevron" size=${13} />
+            </button>`
+        }
+        <div class="routine-latest-run">
+            <${RunChatLink} key=${latest.sessionId} chat=${latest} ...${live} />
         </div>
+        ${
+            older.length > 0 &&
+            html`<div class="routine-older-runs" id=${olderId} hidden=${!expanded}>
+                ${older.map(
+                    (chat) =>
+                        html`<${RunChatLink} key=${chat.sessionId} chat=${chat} ...${live} />`,
+                )}
+            </div>`
+        }
     </div>`;
 }
 
@@ -316,6 +328,29 @@ export function RoutineRun({ row, title = row.title }) {
     return html`<${RunButton} title=${title} running=${running} onRun=${runNow} />`;
 }
 
+function RoutineSidebarPin({ row }) {
+    if (!row.routine || !row.botId) {
+        return null;
+    }
+
+    const key = `${row.sessionId}:${row.scheduleId}`;
+    const pinned = isRoutinePinned(store.state.sidebarLayout, key);
+    const label = pinned ? "Remove from bot sidebar" : "Show latest run in bot sidebar";
+
+    return html`<button
+        type="button"
+        class=${`icon-button routine-row-pin${pinned ? " pinned" : ""}`}
+        data-part="routine-sidebar-pin"
+        aria-pressed=${pinned}
+        title=${label}
+        aria-label=${label}
+        onClick=${() =>
+            editSidebar({ sidebarLayout: togglePinnedRoutine(store.state.sidebarLayout, key) })}
+    >
+        <${Icon} name="pin" size=${13} />
+    </button>`;
+}
+
 function CronRow({ row, active, sessionsById, sessions, flat }) {
     const rowSession = routineRowSession(row, sessionsById.get(row.sessionId));
     const title = displaySessionTitle(rowSession, row.title || "Routine");
@@ -350,7 +385,10 @@ function CronRow({ row, active, sessionsById, sessions, flat }) {
                 <${RoutineSpecs} row=${row} budgetText=${budgetText} />
                 ${row.program?.held && html`<span class="badge warn">Held · see Runs</span>`}
             </button>
-            ${canRun(row) && html`<${RoutineRun} row=${row} title=${title} />`}
+            <span class="routine-row-head-actions">
+                <${RoutineSidebarPin} row=${row} />
+                ${canRun(row) && html`<${RoutineRun} row=${row} title=${title} />`}
+            </span>
         </div>
         ${row.admissionError && html`<p class="error small" role="status">${row.admissionError}</p>`}
         <div class="routine-row-foot">

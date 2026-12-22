@@ -35,6 +35,9 @@ export const ownRequest = (userId: string, key: string) => `u:${userId}:${key}`;
 /** A message Nadi sends for a person: they did not write it, but Pi works for them on it. */
 export const requestFor = (userId: string, key: string) => `p:${userId}:${key}`;
 
+/** A delegation's brief in the chat it hands work to (`keyOf` in `delegation-provenance.ts`). */
+export const DELEGATION_REQUEST = /^p:[^:]+:(?:hook-relay-)?delegation-\d+$/;
+
 /** External webhook, watch, or multi-hop relay request IDs that never inherit internal owner authority. */
 export const EXTERNAL_EVENT_REQUEST = /^(?:p:[^:]+:)?(?:hook-relay-|hook-|rwatch-|watch-)/;
 

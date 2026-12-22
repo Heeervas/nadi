@@ -98,6 +98,15 @@ Models are the person's choice, never Pi's:
 
 Instructions, skills, and `AGENTS.md` cannot change this. Tell the person where the setting is instead.
 
+### Several bots at once
+
+**Settings → Bots & permissions → Bots** lists every active bot, Om included. Tick the bots to change, then pick a model, Thinking and Fast with the model chip in the bar, a Proactivity level beside it, or **Include Samskara automatically** and **Can delegate to** under **More**. Where the ticked bots differ, the control reads **Mixed** until you set it. A row's own model chip changes only that bot. Every change waits for the page's **Save**, which sends them together. Each bot is saved on its own, so a bot that fails keeps its change on the page with the reason, and the others are saved.
+
+- A model change also moves each bot's main chat to the new model. Its other open chats keep theirs until you reload them.
+- Fast sets the speed that new chats start with. **Use default model**, Thinking's **Use default** and **Use default speed** put the ticked bots back on the default, so they follow it when it changes. Om's speed, model and thinking belong to Om's own chat, which has no default: Om keeps its own, and with Om alone ticked these are not offered. Om's new chats start on Om's model; if that model is unavailable, they refuse and name it.
+- **Can delegate to** offers **Nobody**, **Selected** and **All**, as in **Edit bot → Delegation**. **Selected** edits the lists from here: a recipient is lit when every ticked bot has it and half lit when only some do, and a tap adds it to, or removes it from, every ticked bot (never a bot itself) while their other recipients stay. Tapping **Selected** changes nothing until you tap a recipient; a bot on **All** or **Nobody** then gets a list with that one. **All** or **Nobody** replaces a bot's chosen list.
+- A field a bot cannot take shows the reason on its row, and changes for several bots leave that bot out.
+
 ## Models per function
 
 Only the owner can save global defaults in **Settings → Models → Task models** (title, summary) and **Images** (vision); each page has one Save. Model fields take an exact `provider/modelId`; clear a field to use the bot's own model. Summary reasoning (compaction thinking) is optional and adjusts to what the chosen model supports. If the chosen summary (compaction) model cannot write a summary, Nadi uses the bot's model and notifies the owner. This does not change when compaction runs.

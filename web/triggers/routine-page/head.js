@@ -1,6 +1,7 @@
 // A routine page's head: the bot's face, the title, then one quiet line (Active, bot and repeat, the next time with
 // Skip and Run early, and why it waits or ended) and Run now, an extra run.
-import { navigate } from "../../sessions/stream/store.js";
+import { isRoutinePinned, togglePinnedRoutine } from "../../sessions/list/sidebar-layout.js";
+import { editSidebar, navigate, store } from "../../sessions/stream/store.js";
 import { formatWhen, html, Icon, Switch } from "../../shell/ui.js";
 import { AutomationHead } from "../automation-page.js";
 
@@ -54,18 +55,40 @@ function runButton(row, busy, running, onRun) {
     </button>`;
 }
 
+function routineSidebarPinButton(row) {
+    if (!row.botId) {
+        return null;
+    }
+
+    const key = `${row.sessionId}:${row.scheduleId}`;
+    const pinned = isRoutinePinned(store.state.sidebarLayout, key);
+
+    return html`<button
+        type="button"
+        class=${`button small routine-page-pin${pinned ? " on" : ""}`}
+        data-part="routine-page-sidebar-pin"
+        aria-pressed=${pinned}
+        onClick=${() =>
+            editSidebar({ sidebarLayout: togglePinnedRoutine(store.state.sidebarLayout, key) })}
+    >
+        <${Icon} name="pin" size=${13} />
+        <span>${pinned ? "In bot sidebar" : "Show in sidebar"}</span>
+    </button>`;
+}
+
 function headActions(row, busy, running, onRun) {
     const run = runButton(row, busy, running, onRun);
+    const pin = routineSidebarPinButton(row);
 
     if (row.perRun) {
-        return run;
+        return html`${run}${pin}`;
     }
 
     return html`${run}<button
         type="button"
         class="button small"
         onClick=${() => navigate(row.runIn?.sessionId ?? row.sessionId)}
-    >Open chat</button>`;
+    >Open chat</button>${pin}`;
 }
 
 export function RoutineHead({

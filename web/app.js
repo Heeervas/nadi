@@ -4,8 +4,36 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { AgentTile } from "./bots/agent-tile.js";
 import { folderColor } from "./bots/avatar.js";
 import { canGoBack, goBack, replaceAddress, startHistory, useBack } from "./shell/back.js";
+import {
+    CLOSED_SLICE,
+    filesCwd,
+    LAUNCHER_KEYS,
+    PANEL_KEYS,
+    PEOPLE_KEYS,
+    pick,
+    selectAppShell,
+    selectBadge,
+    selectChatTabs,
+    selectDrawer,
+    selectHome,
+    selectNotices,
+    selectOnboarding,
+    selectPeeks,
+    selectPlaced,
+    selectSessionBody,
+    selectSessionStrips,
+    selectSettings,
+    selectSheets,
+    selectSidebar,
+    selectSignIn,
+    selectStarterUpdates,
+    selectTopbar,
+    Slice,
+} from "./app-slices.js";
 import { BrowserButton, BrowserPanel } from "./browser/browser-panel.js";
 import { browserAvailable, setBrowserOpen, toggleBrowser } from "./browser/browser.js";
+import { PanelHost } from "./shell/panel-host.js";
+import { ShelfButton, ShelfPanel } from "./sessions/settings/shelf.js";
 import { PeopleButton, PeoplePanel } from "./sessions/transcript/chat.js";
 import { Composer, openingByAlt } from "./sessions/composer/composer.js";
 import { useChanges } from "./files/diff.js";
@@ -17,22 +45,15 @@ import {
     toggleFiles,
 } from "./files/files-panel.js";
 import { ExtensionPage } from "./extensions/extension-ui.js";
-import { startEdgeBack, startSwipes, useDragToClose } from "./shell/gestures.js";
-import { Splash } from "./bots/home.js";
+import { startEdgeBack, startSwipes } from "./shell/gestures.js";
+import { Notices } from "./shell/notices.js";
+import { Home } from "./bots/home.js";
 import { LookButton, LookPanel } from "./appearance/look-panel.js";
 import { registerWorker, updateBadge } from "./triggers/notify.js";
-import {
-    PEEK_WIDE,
-    PeekHost,
-    PeeksButton,
-    PeekStrip,
-    peekTiles,
-    peeksWanted,
-    togglePeeks,
-} from "./shell/peeks.js";
+import { PeekHost, PeeksButton, PeekStrip, peekTiles, togglePeeks } from "./shell/peeks.js";
 import { mainBot, toMainBot } from "./extensions/nadi.js";
 import { ProfileDraft } from "./sessions/composer/profile-draft.js";
-import { isSessionTarget, pageTarget, routeTarget } from "./sessions/target.js";
+import { isSessionTarget, pageTarget } from "./sessions/target.js";
 import { ChatTabs, MobileTopbarCarousel, useMobileCarousel } from "./sessions/tabs/tabs.js";
 import {
     canOpenBeside,
@@ -42,7 +63,6 @@ import {
     switchActivePaneTab,
     usePaneLayout,
 } from "./sessions/panes/panes.js";
-import { displayBotOf, profileAnchorOf } from "./sessions/list/session-kind.js";
 import { Face, faceOf } from "./faces/face.js";
 import {
     botDoing,
@@ -94,21 +114,19 @@ import {
     attempt,
     canSteer,
     dismiss,
-    dismissUpdate,
-    filesShown,
-    holdNotice,
     isCurrentWebBuild,
     navigate,
     notify,
     openSettings,
     openSheet,
-    panelsBeside,
-    peopleDocked,
+    setShelfOpen,
+    shallowEqual,
     scoped,
     start,
     store,
     storedJSON,
     storeJSON,
+    useStoreSelector,
     workspaceOrder,
 } from "./sessions/stream/store.js";
 import { prefs, setPrefs, startTheme } from "./appearance/theme.js";
@@ -280,20 +298,12 @@ function TopbarIdentity({
     </div>`;
 }
 
-function topbarIdentity(session, sessions) {
-    const botSession = profileAnchorOf(session, sessions);
-    const worker = session?.workerBot && displayBotOf(session, sessions).bot;
-
-    return { botSession, worker, botName: (worker ?? botSession?.bot)?.name?.trim() };
-}
-
 function Topbar() {
     const carousel = useMobileCarousel();
-    const { view, server, conversationId, sessions, missing } = store.state;
-    const openSession = sessions.find((session) => session.id === conversationId);
+    const [openSession, botSession, worker, botName, waiting, busySubagents, cwd, menuOpen] =
+        useStoreSelector((state) => selectTopbar(state, carousel), shallowEqual);
+    const { view, server, conversationId, missing } = store.state;
     const conversation = view.conversation;
-    const artifacts = view.artifacts?.length ?? 0;
-    const cwd = view.agent?.cwd ?? conversation?.cwd;
     const folder = String(cwd ?? "")
         .replace(/\/+$/, "")
         .split("/")
@@ -301,13 +311,6 @@ function Topbar() {
     const branch = headLabel(view.branch) || conversation?.worktree?.branch;
     const rawTitle = conversation?.title ?? openSession?.title;
     const fallbackTitle = missing ? "Not found" : "Loading…";
-    const busySubagents = (view.subagents ?? []).filter((agent) => agent.busy).length;
-    // Other sessions waiting for an approval, counted on the way back to them.
-    const waiting = store.state.sessions.filter(
-        (session) =>
-            session.waiting && !session.archived && session.id !== store.state.conversationId,
-    ).length;
-    const { botSession, worker, botName } = topbarIdentity(openSession, sessions);
     const title = botName || rawTitle || fallbackTitle;
     const sessionSub =
         botName &&
@@ -379,94 +382,19 @@ function Topbar() {
         <${LookButton} botSession=${botSession} />
         <${FilesButton} />
         <${BrowserButton} />
-        <button
-            class=${`icon-button badge-host ${artifacts > 0 ? "quiet-phone" : "quiet"}`}
-            aria-label="Artifacts"
-            title="Artifacts"
-            onClick=${() => openSheet({ type: "artifacts" })}
-        >
-            <${Icon} name="artifact" />
-            ${artifacts > 0 && html`<span class="badge">${artifacts}</span>`}
-        </button>
+        <${ShelfButton} roomId=${conversationId} />
         <${PeopleButton} />
         <button
             class="icon-button"
             aria-label="Menu"
             title="Menu"
             aria-haspopup="dialog"
-            aria-expanded=${store.state.sheet?.type === "menu"}
+            aria-expanded=${menuOpen}
             onClick=${() => openSheet({ type: "menu" })}
         >
             <${Icon} name="more" />
         </button>
     </header>`;
-}
-
-/**
- * A notice, as a small tile: a state square in its level's color, the message, and a countdown line until it goes. A
- * tap dismisses it, or does what it offers (a chevron says so); on a phone, a swipe up puts it away.
- */
-function Notice({ notice, leaving }) {
-    const ref = useRef(null);
-    const [pointed, setPointed] = useState(false);
-    const [focused, setFocused] = useState(false);
-    const held = (pointed || focused) && !leaving;
-
-    // Its countdown, and the line that shows it, wait while it is being read or reached for.
-    useEffect(() => holdNotice(notice.id, held), [held]);
-
-    useDragToClose(ref, {
-        dir: "up",
-        onClose: () => dismiss(notice.id),
-        enabled: BOTTOM_SHEETS.matches,
-        // It fades as it goes, not the stack behind it.
-        scrim: ref,
-    });
-
-    return html`<button
-        ref=${ref}
-        class=${`notice ${notice.level} ${notice.action ? "acts" : ""} ${held ? "held" : ""} ${leaving ? "leaving" : ""}`}
-        data-part="notice"
-        style=${`--life:${notice.life ?? 4500}ms`}
-        onPointerEnter=${() => setPointed(true)}
-        onPointerLeave=${() => setPointed(false)}
-        onFocus=${() => setFocused(true)}
-        onBlur=${() => setFocused(false)}
-        onClick=${() => {
-            dismiss(notice.id);
-            notice.action?.();
-        }}
-    >
-        <span class="notice-mark" aria-hidden="true"></span>
-        <span class="notice-text">${notice.message}</span>
-        <${Icon} name=${notice.action ? "chevron" : "close"} size=${14} />
-    </button>`;
-}
-
-/** Persistent non-blocking toast shown when a server restart brings a new `webBuild`. */
-function UpdateToast() {
-    return html`<div class="notice update-toast" data-part="update-toast">
-        <span class="notice-mark" aria-hidden="true"></span>
-        <button
-            type="button"
-            class="update-toast-action"
-            aria-label="Nadi updated — Refresh"
-            onClick=${() => location.reload()}
-        >
-            <span class="notice-text">Nadi updated</span>
-            <span class="update-toast-sep" aria-hidden="true">—</span>
-            <span class="update-toast-refresh">Refresh</span>
-        </button>
-        <button
-            type="button"
-            class="icon-button update-toast-dismiss"
-            aria-label="Dismiss update notice"
-            title="Dismiss"
-            onClick=${dismissUpdate}
-        >
-            <${Icon} name="close" size=${14} />
-        </button>
-    </div>`;
 }
 
 const LAST_SEEN_VERSION = "nadi:last-seen-version";
@@ -547,84 +475,41 @@ function checkStarterUpdates(state) {
     });
 }
 
-/** Notices: each slides in, counts down, and slides out when it goes. */
-function Notices() {
-    const { notices, updateAvailable } = store.state;
-    const [gone, setGone] = useState([]);
-    const before = useRef(notices);
-
-    useEffect(() => {
-        const removed = before.current.filter(
-            (notice) => !notices.some((each) => each.id === notice.id),
-        );
-
-        before.current = notices;
-
-        if (removed.length === 0) {
-            return;
-        }
-
-        setGone((list) => [...list, ...removed]);
-        setTimeout(
-            () => setGone((list) => list.filter((notice) => !removed.includes(notice))),
-            160,
-        );
-    }, [notices]);
-    const all = [
-        ...notices,
-        ...gone.filter((notice) => !notices.some((each) => each.id === notice.id)),
-    ].sort((a, b) => a.id - b.id);
-
-    if (all.length === 0 && !updateAvailable) {
-        return null;
-    }
-
-    return html`<div class="notices" data-part="notices" role="status" aria-live="polite">
-        ${updateAvailable && html`<${UpdateToast} />`}
-        ${all.map(
-            (notice) =>
-                html`<${Notice}
-                    key=${notice.id}
-                    notice=${notice}
-                    leaving=${!notices.includes(notice)}
-                />`,
-        )}
-    </div>`;
-}
-
 /** The launcher, kept on screen a moment after it closes so it can fade out. */
 function LauncherHost() {
     const [opening, setOpening] = useState({ n: 0, returnTo: document.activeElement });
-    const wasOpen = useRef(store.state.launcher);
+    const [launcher] = useStoreSelector(
+        (state) => (state.launcher ? pick(state, LAUNCHER_KEYS) : CLOSED_SLICE),
+        shallowEqual,
+    );
 
     // Observe logical openings before batched renders: even a close/reopen in one task gets a fresh launcher.
     // Issue #62, reported by @arunsathiya: a retained, inert launcher must not reopen without its input focused.
     useLayoutEffect(
         () =>
-            store.subscribe((state) => {
-                const next = state.launcher;
+            store.select(
+                (state) => state.launcher,
+                (next, prev) => {
+                    if (next && next !== prev) {
+                        const target = document.activeElement;
 
-                if (next && next !== wasOpen.current) {
-                    const target = document.activeElement;
-
-                    setOpening((previous) => ({
-                        n: previous.n + 1,
-                        beside: next === "beside",
-                        returnTo:
-                            target === document.body || target?.closest(".launcher-overlay")
-                                ? previous.returnTo
-                                : target,
-                    }));
-                }
-
-                wasOpen.current = next;
-            }),
+                        setOpening((previous) => ({
+                            n: previous.n + 1,
+                            beside: next === "beside",
+                            returnTo:
+                                target === document.body || target?.closest(".launcher-overlay")
+                                    ? previous.returnTo
+                                    : target,
+                        }));
+                    }
+                },
+            ),
         [],
     );
 
-    const [open, leaving] = usePresence(store.state.launcher ? opening : null, 150);
+    const [open, leaving] = usePresence(launcher ? opening : null, 150);
 
-    useBack(Boolean(store.state.launcher), () => store.set({ launcher: false }));
+    useBack(Boolean(launcher), () => store.set({ launcher: false }));
 
     return open
         ? html`<${Launcher}
@@ -641,6 +526,10 @@ function LauncherHost() {
  * tile takes its place.
  */
 function PeopleHost({ shown, replaced }) {
+    useStoreSelector(
+        (s) => (shown ? [...pick(s, PEOPLE_KEYS), s.view.conversation] : CLOSED_SLICE),
+        shallowEqual,
+    );
     const [kept, leaving] = usePresence(shown || null, 180);
 
     if (kept === null || (leaving && replaced)) {
@@ -648,55 +537,6 @@ function PeopleHost({ shown, replaced }) {
     }
 
     return html`<${PeoplePanel} leaving=${leaving} />`;
-}
-
-/**
- * The Browser panel or the Files tile. Where it covers the conversation it is a screen pushed over it, kept a moment
- * after it closes so it can slide away; beside the conversation it goes at once.
- */
-function PanelHost({ shown, panel }) {
-    const [kept, leaving] = usePresence(shown || null, 240);
-    const covering = shown && !panelsBeside();
-
-    // Over the conversation, keys go to the panel (a dialog then, with Tab kept in it), unless something in it already
-    // took them; when it goes, they go back to what had them before, unless something else took them meanwhile.
-    useLayoutEffect(() => {
-        if (!covering) {
-            return undefined;
-        }
-
-        const opener = document.activeElement;
-        const box = document.querySelector(
-            ".layout > :is(.files-tile, .browser, .look-panel):not(.leaving)",
-        );
-
-        if (box && !box.contains(opener)) {
-            box.focus({ preventScroll: true });
-        }
-
-        return () => {
-            const active = document.activeElement;
-
-            // Not into a text field on touch screens, where its keyboard would pop up.
-            if (
-                (active === null || active === document.body || box?.contains(active)) &&
-                opener?.isConnected &&
-                !box?.contains(opener) &&
-                !(
-                    matchMedia("(pointer: coarse)").matches &&
-                    opener.matches("input, textarea, [contenteditable]")
-                )
-            ) {
-                opener.focus({ preventScroll: true });
-            }
-        };
-    }, [covering]);
-
-    if (kept === null || (leaving && panelsBeside())) {
-        return null;
-    }
-
-    return html`<${panel} leaving=${leaving} />`;
 }
 
 function SessionComposer({ state, scratch }) {
@@ -707,7 +547,9 @@ function SessionComposer({ state, scratch }) {
     return html`${scratch}<${Composer} />`;
 }
 
-function SessionBody({ state, panes }) {
+function SessionBody({ panes }) {
+    useStoreSelector(selectSessionBody, shallowEqual);
+    const state = store.state;
     const id = state.conversationId;
     const scratch =
         state.view.conversation &&
@@ -722,121 +564,94 @@ function SessionBody({ state, panes }) {
     <//>`;
 }
 
-function SessionShell({ state, panes, peeking, tiles, peekColumn }) {
+function SessionShell({ panes, peeking, peekColumn }) {
     const singleChat = !panes.rootNode && isSessionTarget(panes.active);
 
-    return html`${singleChat && html`<${Topbar} /><${ChatTabs} />`}
+    return html`${singleChat && html`<${Topbar} /><${Slice} select=${selectChatTabs} as=${ChatTabs} />`}
         ${
             peeking &&
-            tiles.length > 0 &&
             !peekColumn &&
-            html`<${PeekStrip} tiles=${tiles} agentTile=${AgentTile} />`
+            html`<${Slice}
+                select=${selectPeeks}
+                render=${(_slice, state) => {
+                    const tiles = peekTiles(state);
+
+                    return tiles.length > 0
+                        ? html`<${PeekStrip} tiles=${tiles} agentTile=${AgentTile} />`
+                        : null;
+                }}
+            />`
         }
-        <${GroupRoomStrip} />
-        ${singleChat && html`<${LinkedSessions} />`}
-        <${SessionBody} state=${state} panes=${panes} />`;
+        <${Slice}
+            select=${selectSessionStrips}
+            render=${() => html`<${GroupRoomStrip} />${singleChat && html`<${LinkedSessions} />`}`}
+        />
+        <${SessionBody} panes=${panes} />`;
+}
+
+function PanelSlice({ kind, shown, panel, replaced, extra }) {
+    useStoreSelector(
+        (s) => (shown ? [...pick(s, PANEL_KEYS[kind]), extra?.(s)] : CLOSED_SLICE),
+        shallowEqual,
+    );
+
+    return html`<${PanelHost} shown=${shown} panel=${panel} replaced=${replaced} />`;
+}
+
+function ToolPanels({ conversationId, lookKind, lookId, panels, people }) {
+    const { browsing, filing, looking, shelving, toolPanel } = panels;
+
+    return html`
+        <${PanelSlice} key=${`browser:${conversationId}`} kind="browser" shown=${browsing} panel=${BrowserPanel} />
+        <${PanelSlice} key=${`files:${conversationId}`} kind="files" shown=${filing} panel=${FilesPanel} extra=${filesCwd} />
+        <${PanelSlice} key=${`shelf:${conversationId}`} kind="shelf" shown=${shelving} panel=${ShelfPanel} replaced=${toolPanel || people} />
+        <${PanelSlice} key=${`look:${lookKind}:${lookId}`} kind="look" shown=${looking} panel=${LookPanel} />
+        ${conversationId !== null && html`<${PeopleHost} shown=${people} replaced=${toolPanel} />`}
+    `;
 }
 
 function App() {
-    const state = store.state;
-    const placed = state.me ? replacementPane(state) : null;
-    const panes = usePaneLayout(state);
+    const shell = useStoreSelector(selectAppShell, shallowEqual);
+    const panes = usePaneLayout(store.state);
 
-    useEffect(() => {
-        document.title = state.view.conversation?.title
-            ? `${state.view.conversation.title} · Nadi`
-            : "Nadi";
-    }, [state.view.conversation?.title]);
-
-    if (state.me === undefined) {
-        return html`
-            <${Boot} caption=${bootCaption(state)} /><${Notices} />
-        `;
+    if (shell.meState !== "signed-in") {
+        return shell.meState === "boot"
+            ? html`<${Boot} caption=${shell.caption} /><${Slice} select=${selectNotices} as=${Notices} />`
+            : html`<${Slice} select=${selectSignIn} as=${SignIn} /><${Slice} select=${selectNotices} as=${Notices} />`;
     }
 
-    if (state.me === null) {
-        return html`<${SignIn} /><${Notices} />`;
-    }
-
-    const { conversationId, profileDraft } = state;
-    const inConversation = conversationId !== null;
-    const rail = prefs().sidebar === "rail";
-    // A draft takes the same pane, but mounts neither the transcript nor the session composer.
-    const draft = !placed && profileDraft;
-    const session = !placed && routeTarget(state) !== null;
-    const multiPane = session && panes.rootNode;
-    const home = !placed && !session && !draft;
-    const browsing =
-        inConversation && !placed && state.browserOpen && browserAvailable() && !state.missing;
-    const filing = !placed && filesShown(state);
-    const looking = !placed && state.lookPanel !== null && !browsing && !filing;
-    const people = !placed && !browsing && !filing && !looking && peopleDocked(state);
-    const peeking = !placed && peeksWanted(state);
-    const tiles = peeking ? peekTiles(state) : [];
-    // The column takes the place beside the conversation when Browser, Files, Look and People leave it free; otherwise a strip,
-    // which only shows when there are tiles.
-    const peekColumn = peeking && PEEK_WIDE.matches && !browsing && !filing && !looking && !people;
+    const { placedKind, conversationId, draftAnchor, route, rail, peeking, peekColumn } = shell;
+    const placed = placedKind !== null;
+    const session = route !== null;
+    const home = !placed && !session && draftAnchor === null;
 
     return html`<div
-        class=${`layout ${home ? "home" : ""} ${multiPane ? "multi-pane" : ""} ${browsing ? "browsing" : ""} ${browsing && state.browserPage ? "browser-page" : ""} ${filing ? "filing" : ""} ${looking ? "looking" : ""}`}
+        class=${`layout ${home ? "home" : ""} ${session && panes.rootNode ? "multi-pane" : ""} ${shell.browsing ? "browsing" : ""} ${shell.browserPage ? "browser-page" : ""} ${shell.filing ? "filing" : ""} ${shell.looking ? "looking" : ""} ${shell.shelving ? "shelving" : ""}`}
         data-part="app"
     >
         <aside class="sidebar window" data-part="sidebar">
             <div class="sidebar-clip">
-                <${RailNav} foldable=${true} folded=${rail} />
-                ${!rail && html`<${SessionList} />`}
+                <${Slice}
+                    select=${selectSidebar}
+                    render=${() => html`<${RailNav} foldable=${true} folded=${rail} />${!rail && html`<${SessionList} />`}`}
+                />
             </div>
             ${!rail && html`<${ResizeHandle} />`}
         </aside>
         <div class=${`pane window ${placed ? "boarded" : ""}`} data-part="pane">
-            ${placed}
-            ${draft && html`<${ProfileDraft} key=${draft.anchor} view=${draft} />`}
-            ${
-                session &&
-                html`<${SessionShell}
-                    state=${state}
-                    panes=${panes}
-                    peeking=${peeking}
-                    tiles=${tiles}
-                    peekColumn=${peekColumn}
-                />`
-            }
-            ${
-                home &&
-                html`<div class="home-list" data-part="home-list">
-                    <${RailNav} />
-                    <${SessionList} />
-                </div>
-                <${Splash} />`
-            }
+            ${placed && html`<${Slice} select=${selectPlaced} render=${(_s, s) => replacementPane(s)} />`}
+            ${draftAnchor !== null && html`<${Slice} select=${selectSessionBody} render=${(_s, s) => s.profileDraft && html`<${ProfileDraft} key=${s.profileDraft.anchor} view=${s.profileDraft} />`} />`}
+            ${session && html`<${SessionShell} panes=${panes} peeking=${peeking} peekColumn=${peekColumn} />`}
+            ${home && html`<div class="home-list" data-part="home-list"><${Slice} select=${selectSidebar} render=${() => html`<${RailNav} /><${SessionList} />`} /></div><${Slice} select=${selectHome} as=${Home} />`}
         </div>
-        ${
-            inConversation &&
-            html`<${PeekHost}
-                shown=${peekColumn}
-                tiles=${tiles}
-                replaced=${browsing || filing || looking || people}
-                agentTile=${AgentTile}
-            />`
-        }
-        <${PanelHost}
-            key=${`browser:${state.conversationId}`}
-            shown=${browsing}
-            panel=${BrowserPanel}
-        />
-        <${PanelHost} key=${`files:${state.conversationId}`} shown=${filing} panel=${FilesPanel} />
-        <${PanelHost}
-            key=${`look:${state.lookPanel?.kind ?? ""}:${state.lookPanel?.id ?? ""}`}
-            shown=${looking}
-            panel=${LookPanel}
-        />
-        ${inConversation && html`<${PeopleHost} shown=${people} replaced=${browsing || filing || looking} />`}
-        <${Drawer} />
-        ${state.settings && html`<${Settings} />`}
-        <${Sheets} />
-        ${isUnrestrictedOwner(state.me) && state.onboarding?.open && html`<${OnboardingHost} />`}
+        ${conversationId !== null && html`<${Slice} select=${(s) => (peekColumn ? selectPeeks(s) : CLOSED_SLICE)} render=${(_s, s) => html`<${PeekHost} shown=${peekColumn} tiles=${peekColumn ? peekTiles(s) : []} replaced=${shell.toolPanel || shell.people} agentTile=${AgentTile} />`} />`}
+        <${ToolPanels} conversationId=${conversationId} lookKind=${shell.lookKind} lookId=${shell.lookId} panels=${shell} people=${shell.people} />
+        <${Slice} select=${selectDrawer} as=${Drawer} />
+        ${shell.hasSettings && html`<${Slice} select=${selectSettings} as=${Settings} />`}
+        <${Slice} select=${selectSheets} as=${Sheets} />
+        ${shell.onboardingOpen && html`<${Slice} select=${selectOnboarding} as=${OnboardingHost} />`}
         <${LauncherHost} />
-        <${Notices} />
+        <${Slice} select=${selectNotices} as=${Notices} />
     </div>`;
 }
 
@@ -854,11 +669,16 @@ function focusWindow(event) {
         return;
     }
 
-    // By the window's part name, as themes know it: `sidebar`, `peeks`, `people-panel`, `browser-panel`, `files-panel`, `look-panel`.
     const name =
-        ["sidebar", "peeks", "people-panel", "browser-panel", "files-panel", "look-panel"].find(
-            (each) => win.matches(`[data-part~="${each}"]`),
-        ) ?? "pane";
+        [
+            "sidebar",
+            "peeks",
+            "people-panel",
+            "browser-panel",
+            "files-panel",
+            "look-panel",
+            "shelf-panel",
+        ].find((each) => win.matches(`[data-part~="${each}"]`)) ?? "pane";
 
     if (document.documentElement.dataset.focus !== name) {
         document.documentElement.dataset.focus = name;
@@ -1071,26 +891,12 @@ addEventListener("keydown", function onWindowKeydown(event) {
         }
     }
 
-    // Esc closes the Files tile or the Browser panel where it covers the conversation, as back does. What is inside
-    // takes it first: a file open over the tree, the page in the panel, a field.
-    const cover =
+    if (
         event.key === "Escape" &&
         !event.defaultPrevented &&
-        !store.state.sheet &&
-        !store.state.launcher &&
-        !store.state.drawer &&
-        document.querySelector(
-            '.layout > [aria-modal="true"]:is(.files-tile, .browser):not(.leaving)',
-        );
-
-    if (cover) {
+        closePanelOnEscape(store.state, event.target)
+    ) {
         event.preventDefault();
-
-        if (cover.classList.contains("files-tile")) {
-            setFilesOpen(false);
-        } else {
-            setBrowserOpen(false);
-        }
 
         return;
     }
@@ -1118,6 +924,47 @@ addEventListener("keydown", function onWindowKeydown(event) {
         openSheet({ type: "shortcuts" });
     }
 });
+
+// A widget or field may already have taken Escape. Docked Shelf only closes when Escape comes from inside it
+// so double-Escape in the composer still stops Pi.
+function closePanelOnEscape(state, target) {
+    if (
+        state.sheet ||
+        state.launcher ||
+        state.drawer ||
+        state.settings ||
+        state.onboarding?.open ||
+        state.auth
+    ) {
+        return false;
+    }
+
+    const panel = document.querySelector(
+        ".layout > :is(.shelf-tile, .files-tile[aria-modal], .browser[aria-modal]):not(.leaving)",
+    );
+
+    if (!panel) {
+        return false;
+    }
+
+    if (panel.classList.contains("shelf-tile")) {
+        const covering =
+            panel.hasAttribute("aria-modal") || Boolean(panel.closest(".layout.multi-pane"));
+
+        if (!covering && !panel.contains(target)) {
+            return false;
+        }
+
+        setShelfOpen(false);
+    } else if (panel.classList.contains("files-tile")) {
+        setFilesOpen(false);
+    } else {
+        setBrowserOpen(false);
+    }
+
+    return true;
+}
+
 let escapeArmed = null;
 const ESCAPE_TWICE_MS = 1500;
 
@@ -1131,11 +978,14 @@ function clearEscape() {
     }
 }
 
-store.subscribe(({ conversationId }) => {
-    if (escapeArmed && escapeArmed.id !== conversationId) {
-        clearEscape();
-    }
-});
+store.select(
+    (state) => state.conversationId,
+    (conversationId) => {
+        if (escapeArmed && escapeArmed.id !== conversationId) {
+            clearEscape();
+        }
+    },
+);
 
 /** Consume the old arm, even if its chat or deadline no longer matches. */
 function takeEscape(id) {
@@ -1222,9 +1072,8 @@ startEdgeBack();
 startSwipes((where) => {
     const { conversationId, profileDraft, view, missing } = store.state;
 
-    // The subagents board or an extension's page in the conversation's place (or the home screen's): right goes back,
-    // as its × does.
-    if (where === "board") {
+    // The covering panels, the subagents board and extension pages only swipe back.
+    if (where === "back") {
         return { right: { path: iconPath("back"), label: "Back", run: goBack } };
     }
 
@@ -1242,10 +1091,6 @@ startSwipes((where) => {
         return {};
     }
 
-    if (where === "files") {
-        return { right: { path: iconPath("back"), label: "Back", run: goBack } };
-    }
-
     // Back to the list, or to the session before when that is where back goes.
     const toList = !canGoBack() || history.state?.pocket?.back === 1;
 
@@ -1261,12 +1106,6 @@ startSwipes((where) => {
         up: () => openSheet({ type: "places" }),
     };
 });
-
-function bootCaption({ connection, notices }) {
-    return connection === "closed" || notices.some((notice) => notice.level === "error")
-        ? "waiting for the server"
-        : "starting";
-}
 
 const closeRunning = () => store.set({ board: false, boardAgents: null });
 
@@ -1373,20 +1212,15 @@ function replacementPane(state) {
     return null;
 }
 
+function syncDocumentTitle(title) {
+    document.title = title ? `${title} · Nadi` : "Nadi";
+}
+
+syncDocumentTitle(store.state.view.conversation?.title);
+store.select((state) => state.view.conversation?.title, syncDocumentTitle);
+
 const root = document.getElementById("app");
-let queued = false;
 
-store.subscribe(() => {
-    if (queued) {
-        return;
-    }
-
-    queued = true;
-    queueMicrotask(() => {
-        queued = false;
-        render(html`<${App} />`, root);
-    });
-});
 render(html`<${App} />`, root);
 
 // A notification's link can ask for the chat (`/s/12?chat=1`) or a Group (`/?group=<id>`).
@@ -1399,9 +1233,13 @@ if (startupParams.has("chat")) {
 
 // The worker shows notifications and receives what other apps share; it needs a secure page (https or localhost).
 registerWorker();
-store.subscribe(updateBadge);
+store.select(selectBadge, (_slice, _prev, state) => updateBadge(state), shallowEqual);
 initOnboarding();
-store.subscribe(checkStarterUpdates);
+store.select(
+    selectStarterUpdates,
+    (_slice, _prev, state) => checkStarterUpdates(state),
+    shallowEqual,
+);
 start();
 // Something shared from another app: the service worker kept it, and redirected here to choose where it goes.
 const shared = new URLSearchParams(location.search).get("share");

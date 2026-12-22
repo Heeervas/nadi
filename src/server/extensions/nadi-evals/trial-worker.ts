@@ -34,6 +34,7 @@ import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import type { ConversationEnvOptions, NadiHost } from "../../extension-runtime/host.ts";
 import { isolatedOutputCapProblem } from "../../models/providers/models.ts";
 import { saveSpeed } from "../../models/providers/request-speed.ts";
+import { CLAUDE_CLI_PROVIDER } from "../../nadi/function-models/claude-cli.ts";
 import { formatDuration } from "../../nadi/tools/resource-signals.ts";
 import { SubagentsDoc } from "../../storage/docs.ts";
 import { saveEvidence, type TrialTraceTurn } from "./artifacts.ts";
@@ -355,7 +356,9 @@ class TrialBudget {
     }
 
     admit([model, context, options]: ChatRequest, signal: AbortSignal) {
-        const capProblem = isolatedOutputCapProblem(model);
+        const isClaudeCli =
+            model.provider === CLAUDE_CLI_PROVIDER || model.api === CLAUDE_CLI_PROVIDER;
+        const capProblem = !isClaudeCli && isolatedOutputCapProblem(model);
 
         if (capProblem) {
             throw new Error(capProblem);
@@ -369,6 +372,11 @@ class TrialBudget {
         const minimum = thinking ? 2048 : model.api.endsWith("responses") ? 16 : 1;
 
         return this.#acquire(input, minimum, signal, (available) => {
+            if (isClaudeCli) {
+                // No output clamp: hold the remaining room until the CLI reports usage.
+                return { maxTokens: undefined, model, settle: this.#reserve(input, available) };
+            }
+
             const share = Math.max(minimum, Math.floor(available / this.sessions.size));
             const maxTokens = Math.min(share, options?.maxTokens ?? Infinity, model.maxTokens - 1);
             // Adaptive thinking honors maxTokens; legacy clamps answer + thinking to the model ceiling.
@@ -400,28 +408,20 @@ export function installTrialBudget(models: Pick<Models, "streamSimple">) {
             return stream(model, input, opts);
         }
 
-        const signal = opts?.signal ? AbortSignal.any([budget.signal, opts.signal]) : budget.signal;
-        let settle: ((usage?: Usage) => void) | undefined;
+        const { maxTokens: _requested, signal: caller, ...rest } = opts ?? {};
+        const signal = caller ? AbortSignal.any([budget.signal, caller]) : budget.signal;
+        const base = { ...rest, signal, deferred: false, maxRetries: 0 };
+        let admitted: Awaited<ReturnType<TrialBudget["admit"]>>;
 
-        return lazyStream(
-            model,
-            async () => {
-                const admitted = await budget.admit([model, input, opts], signal);
+        const start = async () => {
+            admitted = await budget.admit([model, input, opts], signal);
+            signal.throwIfAborted();
+            const { model: target, maxTokens } = admitted!;
 
-                settle = admitted?.settle;
-                signal.throwIfAborted();
+            return stream(target, input, maxTokens === undefined ? base : { ...base, maxTokens });
+        };
 
-                return stream(admitted!.model, input, {
-                    ...opts,
-                    signal,
-                    maxTokens: admitted!.maxTokens,
-                    deferred: false,
-                    maxRetries: 0,
-                });
-            },
-            { onResult: (result) => settle?.(result?.usage) },
-            signal,
-        );
+        return lazyStream(model, start, { onResult: (r) => admitted?.settle(r?.usage) }, signal);
     };
 }
 

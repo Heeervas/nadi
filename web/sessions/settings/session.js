@@ -1,8 +1,8 @@
 // A session's actions from its row in the session list, for touch screens, which cannot hover to show them.
 import { archiveAction, pinAction, renameAction, unreadAction } from "../list/session-actions.js";
-import { finishedUnseen, markSeen } from "../list/seen.js";
+import { isSessionUnread, markSessionRead } from "../list/session-state.js";
 import { selectFromList } from "../list/sessions.js";
-import { closeSheet, isUnread, setUnread, store } from "../stream/store.js";
+import { closeSheet, store } from "../stream/store.js";
 import { html, Icon, Sheet } from "../../shell/ui.js";
 
 /** One row in `SessionSheet`: keeps the label in the first element's text for screen readers and tests. */
@@ -38,16 +38,12 @@ export function SessionSheet({ id }) {
     };
 
     const pin = pinAction(session, { mode: "global" });
-    const unseen = !session.archived && finishedUnseen(session, store.state);
     const unread =
-        unseen && !isUnread(id)
+        !session.archived && isSessionUnread(session, store.state)
             ? {
                   icon: "check",
                   label: "Mark read",
-                  run: () => {
-                      markSeen(id);
-                      setUnread(id, false);
-                  },
+                  run: () => markSessionRead(session),
               }
             : unreadAction(session);
     const rename = renameAction(session);

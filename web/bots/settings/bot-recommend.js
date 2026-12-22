@@ -5,6 +5,7 @@
 // a mode switch, an applied template, or the start of a Save, reload or close drops it before any setter runs.
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ChipPick, InfoTip, SubSheet } from "../../shell/controls.js";
+import { downloadGeneratedFile } from "../../shell/downloads.js";
 import { api, store } from "../../sessions/stream/store.js";
 import { html, Icon } from "../../shell/ui.js";
 import {
@@ -19,6 +20,7 @@ import {
     removableMcp,
     removableSkills,
     removableTools,
+    tabWithoutPlan,
 } from "./recommend-fill.js";
 
 const TABS = new Set(["skills", "tools", "mcp"]);
@@ -884,19 +886,6 @@ function AutoEquipPillarPanel({
     </div>`;
 }
 
-function downloadTextFile(filename, text) {
-    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-
-    link.href = url;
-    link.download = filename;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 function AutoEquipSheet({ plan, model, botName, onApply, onClose }) {
     const [picked, setPicked] = useState({ mcp: [], skills: [], extensions: [], tools: [] });
     const firstActive =
@@ -956,7 +945,7 @@ function AutoEquipSheet({ plan, model, botName, onApply, onClose }) {
             summaryStat: pillarSummaryStat,
         });
 
-        downloadTextFile(autoEquipFilename(botName), text);
+        downloadGeneratedFile({ filename: autoEquipFilename(botName), content: text });
     };
 
     return html`<${SubSheet}
@@ -1054,6 +1043,7 @@ export function BotAutoEquip({ id, botName, core }) {
     const [undoSnap, setUndoSnap] = useState(null);
     const token = useRef(0);
     const liveDrafts = useRef(null);
+    const started = useRef(false);
     const epoch = useEpoch(core);
 
     liveDrafts.current = draftSnapshot(core, core.skillsState);
@@ -1170,39 +1160,10 @@ export function BotAutoEquip({ id, botName, core }) {
 
             for (const { id: tabId } of EQUIP_TABS) {
                 const answer = result[tabId];
+                const unplanned = tabWithoutPlan(core, tabId, answer, loadedSkills);
 
-                if (!answer) {
-                    if (tabId === "extensions") {
-                        tabs[tabId] = { fill: { note: "Nothing to add." }, removals: [] };
-                        continue;
-                    }
-
-                    tabs[tabId] = { error: "Unavailable." };
-                    continue;
-                }
-
-                if (answer.status !== "answered") {
-                    tabs[tabId] = { error: answer?.message ?? "Unavailable." };
-                    continue;
-                }
-
-                if (tabId === "skills" && !loadedSkills?.draft) {
-                    tabs[tabId] = { fill: { note: "Skills did not load." }, removals: [] };
-                    continue;
-                }
-
-                if ((tabId === "tools" || tabId === "extensions") && core.local.usesDefaults) {
-                    tabs[tabId] = {
-                        fill: {
-                            note: "Default working tools is on. Turn it off in Advanced to pick individual tools.",
-                        },
-                        removals: [],
-                    };
-                    continue;
-                }
-
-                if ((tabId === "tools" || tabId === "extensions") && core.catalogue === null) {
-                    tabs[tabId] = { fill: { note: "Tool groups did not load." }, removals: [] };
+                if (unplanned) {
+                    tabs[tabId] = unplanned;
                     continue;
                 }
 
@@ -1240,6 +1201,14 @@ export function BotAutoEquip({ id, botName, core }) {
             }
         }
     };
+
+    // Settings → Bots opens the sheet with `autoEquip`: run once, as soon as Auto-equip can.
+    useEffect(() => {
+        if (store.state.sheet?.autoEquip === true && off === undefined && !started.current) {
+            started.current = true;
+            void run();
+        }
+    }, [off]);
 
     const applyPlan = (pickedRemovals) => {
         if (!plan) {

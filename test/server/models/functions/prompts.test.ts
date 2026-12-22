@@ -276,6 +276,29 @@ test("eval prompt uses the trial identity and its own copy of project context", 
     assert.equal(forbidden.mock.callCount(), 0);
 });
 
+test("a split prompt waits for the shared folder once, in the section that names it", async () => {
+    let waits = 0;
+    const cwd = "/home/nadi/bots/fern";
+    const { sections } = createPrompt({
+        sharedPromptCache: () => true,
+        cwdOf: () => cwd,
+        onHost: () => false,
+        botOf: () => ({ name: "Fern", role: "Study trees" }),
+        computerSharedFolder: async () => (waits++, "/shared/fixture"),
+    } as unknown as NadiHost);
+    const input = {
+        conversationId: 1,
+        agent: { sections: [{ key: "guidelines" }], model: { provider: "openai-codex" } },
+        env: { cwd },
+    } as unknown as PromptInput;
+    const render = (key: string) => sections!.find((s) => s.key === key)!.render(input, context);
+
+    assert.doesNotMatch((await render("preamble"))!, /shared/);
+    assert.equal(waits, 0);
+    assert.match((await render("workplace"))!, /\/shared\/fixture/);
+    assert.equal(waits, 1);
+});
+
 for (const [target, cwd] of [
     ["host", "/fixture"],
     ["computer", "/home/nadi/fixture"],

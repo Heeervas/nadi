@@ -148,6 +148,9 @@ test("a quiet run is a successful run with no push, unread mark or chat link, al
     await until(() => chatIsArchived(app.sessionMeta(quietChat)), "empty run chat archived");
     assert.equal(app.endedAt(quietChat), undefined, "no unread mark");
     assert.ok(app.isEmptyRoutineHome(home), "its home stays an empty container");
+    offset += 61_000;
+    app.harness.resume();
+    await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(sent.length, 0, "no push");
 
     // Positive control: a run with something to say still notifies and links its chat.
@@ -156,6 +159,8 @@ test("a quiet run is a successful run with no push, unread mark or chat link, al
 
     assert.deepEqual([loud.status, loud.quiet], ["done", undefined]);
     assert.ok(loud.chat !== undefined && loud.chat !== Number(quietChat));
+    offset += 61_000;
+    app.harness.resume();
     await until(() => sent.length === 1, "loud push");
     assert.match(sent[0]!.body, /Two new mails\./);
     assert.ok(app.endedAt(loud.chat as unknown as ConversationId) !== undefined);

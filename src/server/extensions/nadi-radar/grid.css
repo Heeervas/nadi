@@ -1,0 +1,95 @@
+.radar-tile {
+    min-width: 0;
+}
+[data-part="radar-drag-handle"] {
+    cursor: grab;
+    touch-action: none;
+}
+[data-part="radar-drag-handle"] svg {
+    stroke-width: 2.5;
+}
+.radar-grid-tools {
+    display: inline-flex;
+}
+.radar-widget[data-expanded="true"] :is(.radar-grid-tools, .radar-move),
+.radar-tile:has(.radar-widget[data-expanded="true"]) [data-part="radar-resize-handle"] {
+    display: none;
+}
+.radar-grid .radar-widget-bar {
+    gap: 0;
+}
+.radar-grid .radar-when {
+    flex: 1 1 4ch;
+}
+@media (width < 960px) {
+    .radar-grid-tools,
+    [data-part="radar-resize-handle"],
+    .radar-resize-preview {
+        display: none;
+    }
+}
+@media (min-width: 960px) {
+    .radar-grid {
+        /* Each edge owns half the 12px gutter, never the iframe's hit area. */
+        margin-inline: 6px;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        grid-auto-rows: minmax(72px, auto);
+    }
+    .radar-tile {
+        position: relative;
+        align-self: start;
+        grid-column: var(--column);
+        grid-row: var(--row);
+    }
+    .radar-grid .radar-move {
+        display: none;
+    }
+    [data-part="radar-resize-btn"] svg {
+        transform: rotate(90deg);
+    }
+    [data-part="radar-resize-handle"] {
+        position: absolute;
+        inset-block: 0;
+        right: 0;
+        width: 6px;
+        transform: translateX(100%);
+        cursor: ew-resize;
+        touch-action: none;
+    }
+    [data-part="radar-resize-handle"][data-edge="left"] {
+        left: 0;
+        right: auto;
+        transform: translateX(-100%);
+    }
+    [data-part="radar-resize-handle"]::after {
+        content: "";
+        position: absolute;
+        inset: 8px 2px auto;
+        height: var(--ib-row);
+        border-radius: var(--r-pill);
+        background: var(--hair-2);
+    }
+    @media (hover: hover) and (pointer: fine) {
+        [data-part="radar-resize-handle"]:hover::after {
+            background: var(--accent);
+        }
+    }
+    .radar-resize-preview {
+        pointer-events: none;
+        z-index: 1;
+        outline: 2px dashed var(--accent);
+        outline-offset: -2px;
+        border-radius: var(--r-card);
+        background: var(--accent-soft);
+    }
+    [data-radar-cell] {
+        z-index: 1;
+        border: 1px dashed var(--accent-line);
+        border-radius: var(--r-card);
+        cursor: grabbing;
+    }
+    [data-radar-cell].on {
+        background: var(--accent-soft);
+        outline: 2px solid var(--accent);
+    }
+}

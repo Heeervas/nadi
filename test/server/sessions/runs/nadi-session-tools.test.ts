@@ -455,7 +455,13 @@ test("explicit reads do not identify excluded sessions or prime actions even on 
     }
 
     await call({ session, query: "Niebla" }, true);
-    await call({ session, mode: "search", query: "Niebla" }, true);
+    const rejected = await call({ session, mode: "search", query: "Niebla" }, true);
+    const allowed = /Expected fields: ([\w, ]+)/.exec(rejected)?.[1];
+    const { tools } = await (await app.conversation(mainSessionId)).agent(context);
+    const reader = tools.find(({ name }) => name === "session_read")!;
+
+    assert.ok(allowed);
+    assert.ok(reader.description.includes(`"search":${JSON.stringify(allowed.split(", "))}`));
     await call({ session, mode: "read", entryId: 1, entries: 1 }, true);
     await assert.rejects(app.sessionTools.stop(mainSessionId, session), /Check .* first/);
 });

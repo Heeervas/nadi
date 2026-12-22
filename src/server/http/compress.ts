@@ -1,7 +1,8 @@
 /**
  * Compression of what the server sends, as each browser accepts it (`Accept-Encoding`): brotli, else gzip. A whole
- * answer is compressed at once (`compressed`, used by `send`); an event stream goes through one compressor for its whole
- * life, flushed after each event, so each event reaches the tab at once and later ones refer back to earlier ones.
+ * answer is compressed at once (`compressed`, or `compressFile` when large, used by `send`); an event stream goes
+ * through one compressor for its whole life, flushed after each event, so each event reaches the tab at once and later
+ * ones refer back to earlier ones.
  */
 import type { IncomingMessage } from "node:http";
 import {
@@ -72,16 +73,20 @@ export function compressed(body: Buffer | string, encoding: Encoding): Buffer {
         : gzipSync(body, { level: 6 });
 }
 
-/** A file's bytes, compressed off the main thread, to keep. */
-export function compressFile(body: Buffer, encoding: Encoding): Promise<Buffer> {
+/** Compressed off the main thread: a file's bytes to keep, or (`kept` false) an answer as `compressed` makes it. */
+export function compressFile(
+    body: Buffer | string,
+    encoding: Encoding,
+    kept = true,
+): Promise<Buffer> {
     return new Promise((resolve, reject) => {
         const done = (error: Error | null, result: Buffer) =>
             error === null ? resolve(result) : reject(error);
 
         if (encoding === "br") {
-            brotliCompress(body, brotli(6, body.length), done);
+            brotliCompress(body, brotli(kept ? 6 : 4, Buffer.byteLength(body)), done);
         } else {
-            gzip(body, { level: 9 }, done);
+            gzip(body, { level: kept ? 9 : 6 }, done);
         }
     });
 }

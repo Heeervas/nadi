@@ -11,6 +11,7 @@ import {
     readBrowserPreference,
     store,
 } from "../sessions/stream/store.js";
+import { onWake, stamped, unchanged } from "../sessions/stream/wake.js";
 
 const KEY = "nadi.appearance";
 const CACHE = "nadi.themeCache";
@@ -894,7 +895,7 @@ async function checkDesktop({ animate = true } = {}) {
     checking = true;
 
     try {
-        const { theme } = await api("theme");
+        const { theme } = await stamped("themes", () => api("theme"));
         const before = store.state.desktopTheme;
 
         if ((theme?.stamp ?? null) === (before?.stamp ?? null)) {
@@ -934,8 +935,7 @@ export function startTheme() {
     reduceQuery.addEventListener?.("change", apply);
     lightQuery.addEventListener?.("change", apply);
     onSafeModeEnd(apply);
-    // The server's list of theme folders came or changed (a theme's new version, or one that went), or the owner's
-    // default did.
+    // The server's list of theme folders came or changed, or the owner's default did.
     let list = store.state.themeList;
     let fallback = JSON.stringify(ownerDefault());
     let synced = JSON.stringify(serverUiPrefs());
@@ -974,8 +974,8 @@ export function startTheme() {
     const look = () =>
         document.visibilityState === "visible" && prefs().theme === "desktop" && checkDesktop();
 
-    document.addEventListener("visibilitychange", look);
-    addEventListener("focus", look);
+    onWake("themes", look);
+    addEventListener("focus", () => unchanged("themes") || look());
     // A server without an Omarchy desktop answers null: no need to keep asking every few seconds.
     setInterval(() => store.state.desktopTheme !== null && look(), DESKTOP_EVERY_MS);
     // Once signed in: the route needs a person.

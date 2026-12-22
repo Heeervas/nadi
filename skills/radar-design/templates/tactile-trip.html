@@ -1,0 +1,738 @@
+<!--
+    radar-design template: tactile-trip
+    Boarding pass: legs as tabs, locator to copy, a pre-trip checklist.
+    A complete Radar HTML widget: publish it as the card's HTML artifact, with your values in the card's `data`.
+    Offline (inline CSS and JS only); colour only from the --nadi-* variables, with fallbacks.
+-->
+<style>
+    .rw {
+        --w-bg: var(--nadi-bg, #141414);
+        --w-panel: var(--nadi-panel, #1b1b1a);
+        --w-fg: var(--nadi-fg, #ecebe6);
+        --w-mu: var(--nadi-muted, #9b9a95);
+        --w-ac: var(--nadi-accent, #ecebe6);
+        --w-hr: var(--nadi-hair, rgba(140, 140, 135, 0.22));
+        --w-ok: var(--nadi-ok, #4a9a55);
+        --w-warn: var(--nadi-warn, #b07d16);
+        --w-err: var(--nadi-err, #cf4f45);
+        --w-hr2: color-mix(in srgb, var(--w-fg) 22%, transparent);
+        --w-tint: color-mix(in srgb, var(--w-fg) 6%, transparent);
+        --w-tint2: color-mix(in srgb, var(--w-fg) 12%, transparent);
+        --w-sans:
+            ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+            sans-serif;
+        --w-serif:
+            "Iowan Old Style", "Palatino Linotype", Palatino, Charter, "Source Serif 4",
+            "Noto Serif", Georgia, serif;
+        --w-mono:
+            ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono",
+            monospace;
+        --w-p: 0%;
+        display: block;
+        box-sizing: border-box;
+        max-width: 560px;
+        margin: 0 auto;
+        color: var(--w-fg);
+        font: 400 14px/1.45 var(--w-sans);
+        font-variant-numeric: tabular-nums;
+        text-align: left;
+        -webkit-text-size-adjust: 100%;
+    }
+    .rw *,
+    .rw *::before,
+    .rw *::after {
+        box-sizing: border-box;
+    }
+    .rw h3,
+    .rw p,
+    .rw ul,
+    .rw ol,
+    .rw li,
+    .rw dl,
+    .rw dt,
+    .rw dd,
+    .rw figure,
+    .rw figcaption,
+    .rw pre,
+    .rw blockquote {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        font: inherit;
+    }
+    .rw button {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: none;
+        color: inherit;
+        font: inherit;
+        text-align: inherit;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+    }
+    .rw input[type="checkbox"] {
+        margin: 0;
+        flex: none;
+        cursor: pointer;
+    }
+    .rw button:focus-visible,
+    .rw input:focus-visible {
+        outline: 2px solid var(--w-ac);
+        outline-offset: 2px;
+    }
+    .rw [hidden] {
+        display: none !important;
+    }
+    .rw svg {
+        display: block;
+        overflow: visible;
+    }
+    .rw .loc {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 4px 10px;
+    }
+    .rw .facts {
+        display: grid;
+        grid-template-columns: repeat(4, auto);
+        justify-content: space-between;
+        gap: 8px;
+    }
+    .rw .fact {
+        display: grid;
+        gap: 1px;
+        min-width: 0;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+        .rw button {
+            transition:
+                background-color 120ms,
+                color 120ms,
+                border-color 120ms,
+                transform 120ms;
+        }
+    }
+    .rw-tactile {
+        position: relative;
+        display: grid;
+        gap: 12px;
+        padding: 16px 16px 14px;
+        border: 1px solid var(--w-hr2);
+        border-radius: 14px;
+        background: var(--w-panel);
+        box-shadow:
+            0 1px 0 var(--w-tint2) inset,
+            0 10px 22px -16px rgba(0, 0, 0, 0.55);
+    }
+    .rw-tactile .hd {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 10px;
+    }
+    .rw-tactile .hd > :first-child {
+        min-width: 0;
+    }
+    .rw-tactile .kick,
+    .rw-tactile .lbl {
+        font: 600 10px/1.3 var(--w-mono);
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: var(--w-mu);
+    }
+    .rw-tactile .ttl {
+        font-size: 15.5px;
+        font-weight: 650;
+        line-height: 1.28;
+    }
+    .rw-tactile .seg {
+        display: inline-flex;
+        flex: none;
+        justify-self: start;
+        padding: 3px;
+        border: 1px solid var(--w-hr2);
+        border-radius: 999px;
+        background: var(--w-bg);
+        box-shadow: 0 2px 4px -2px rgba(0, 0, 0, 0.5) inset;
+    }
+    .rw-tactile .seg button {
+        min-height: 28px;
+        padding: 3px 12px;
+        border-radius: 999px;
+        color: var(--w-mu);
+        font-size: 12px;
+        font-weight: 600;
+    }
+    .rw-tactile .seg [aria-selected="true"] {
+        background: var(--w-panel);
+        color: var(--w-fg);
+        box-shadow:
+            0 0 0 1px var(--w-hr2),
+            0 2px 4px -1px rgba(0, 0, 0, 0.45);
+    }
+    .rw-tactile .panel {
+        display: grid;
+        gap: 10px;
+    }
+    .rw-tactile .strip {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 4px 12px;
+        font: 500 11.5px/1.3 var(--w-mono);
+        color: var(--w-mu);
+    }
+    .rw-tactile .tear {
+        position: relative;
+        height: 0;
+        margin: 2px -16px;
+        border-top: 2px dashed var(--w-hr2);
+    }
+    .rw-tactile .tear::before,
+    .rw-tactile .tear::after {
+        content: "";
+        position: absolute;
+        top: -9px;
+        width: 8px;
+        height: 16px;
+        border: 1px solid var(--w-hr2);
+        background: var(--w-bg);
+    }
+    .rw-tactile .tear::before {
+        left: -1px;
+        border-left: 0;
+        border-radius: 0 8px 8px 0;
+    }
+    .rw-tactile .tear::after {
+        right: -1px;
+        border-right: 0;
+        border-radius: 8px 0 0 8px;
+    }
+    .rw-tactile .done {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+    }
+    .rw-tactile .done {
+        justify-content: space-between;
+        font-size: 13px;
+    }
+    .rw-tactile .btn {
+        min-height: 36px;
+        padding: 6px 14px;
+        border: 1px solid var(--w-hr2);
+        border-bottom-width: 3px;
+        border-radius: 9px;
+        background: var(--w-panel);
+        font-size: 13px;
+        font-weight: 620;
+    }
+    .rw-tactile .btn:active {
+        transform: translateY(2px);
+        border-bottom-width: 1px;
+        margin-bottom: 2px;
+    }
+    .rw-tactile .btn.txt {
+        min-height: 28px;
+        padding: 3px 8px;
+        border-color: transparent;
+        background: none;
+        color: var(--w-mu);
+    }
+    .rw-tactile .more {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+        min-height: 32px;
+        padding: 5px 10px;
+        border: 1px dashed var(--w-hr2);
+        border-radius: 8px;
+        color: var(--w-mu);
+        font-size: 12.5px;
+        font-weight: 560;
+    }
+    .rw-tactile .more::after {
+        content: "＋";
+        font-size: 12px;
+    }
+    .rw-tactile .more[aria-expanded="true"]::after {
+        content: "－";
+    }
+    .rw-tactile .more:hover {
+        color: var(--w-fg);
+    }
+    .rw-tactile .region {
+        display: grid;
+        gap: 8px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: var(--w-bg);
+        box-shadow: 0 3px 6px -3px rgba(0, 0, 0, 0.5) inset;
+        font-size: 12.5px;
+    }
+    .rw-tactile .chk {
+        display: flex;
+        gap: 10px;
+        align-items: flex-start;
+        padding: 6px 0;
+        border-bottom: 1px solid var(--w-hr);
+        font-size: 13px;
+        cursor: pointer;
+    }
+    .rw-tactile .chk input {
+        appearance: none;
+        -webkit-appearance: none;
+        width: 18px;
+        height: 18px;
+        margin-top: 1px;
+        border: 1.5px solid var(--w-mu);
+        border-radius: 50%;
+        background: var(--w-bg);
+        box-shadow: 0 2px 3px -1px rgba(0, 0, 0, 0.5) inset;
+    }
+    .rw-tactile .chk input:checked {
+        border-color: var(--w-ok);
+        background: radial-gradient(circle, var(--w-ok) 0 45%, transparent 50%);
+    }
+    .rw-tactile .chk input:checked + span {
+        color: var(--w-mu);
+    }
+    .rw-tactile .route {
+        display: grid;
+        grid-template-columns: auto 1fr auto;
+        gap: 10px;
+        align-items: center;
+    }
+    .rw-tactile .port {
+        display: grid;
+    }
+    .rw-tactile .port:last-child {
+        text-align: right;
+    }
+    .rw-tactile .port b {
+        font: 700 28px/1.05 var(--w-mono);
+        letter-spacing: -0.02em;
+    }
+    .rw-tactile .port span {
+        font: 500 11.5px/1.3 var(--w-mono);
+        color: var(--w-mu);
+    }
+    .rw-tactile .route .line {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font: 500 11px/1 var(--w-mono);
+        color: var(--w-mu);
+        white-space: nowrap;
+    }
+    .rw-tactile .route .line::before,
+    .rw-tactile .route .line::after {
+        content: "";
+        flex: 1;
+        border-top: 1px dashed var(--w-hr2);
+    }
+    .rw-tactile .fact b {
+        font: 700 13.5px/1.3 var(--w-mono);
+    }
+    .rw-tactile .mono {
+        font-family: var(--w-mono);
+        font-size: 13px;
+        letter-spacing: 0.06em;
+    }
+    .rw-tactile .stub {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+    }
+    .rw-tactile .barcode {
+        flex: 1;
+        max-width: 150px;
+        height: 30px;
+        background: repeating-linear-gradient(
+            90deg,
+            var(--w-fg) 0 2px,
+            transparent 2px 3px,
+            var(--w-fg) 3px 4px,
+            transparent 4px 7px,
+            var(--w-fg) 7px 10px,
+            transparent 10px 12px
+        );
+        opacity: 0.75;
+    }
+    .rw-tactile .item {
+        border: 1px solid var(--w-hr);
+        border-radius: 8px;
+        background: var(--w-bg);
+    }
+    .rw-tactile .item + .item {
+        margin-top: 6px;
+    }
+    .rw-tactile .item .more {
+        align-items: flex-start;
+        border: 0;
+        padding: 8px 10px;
+        color: var(--w-fg);
+        font-size: 13px;
+        line-height: 1.35;
+    }
+    .rw-tactile .item .region {
+        margin: 0 6px 6px;
+        background: var(--w-panel);
+        box-shadow: none;
+    }
+</style>
+<section class="rw rw-tactile c-trip" data-widget></section>
+<script>
+    /*
+     * DATA: the card's `data` (window.NADI_WIDGET_DATA), or this sample when there is none.
+     *   carrier     small line over the title
+     *   title
+     *   legs[]      one tab each: { id, label, date, duration, from, to, facts[] }
+     *     from, to  { time, code, place }
+     *     facts[]   up to four: { label, value }
+     *   locator?    the copyable code on the stub: { label, value }
+     *   checklist?  a folded list with its count: { label, items[]: { id, label, done } }
+     */
+    const SAMPLE = {
+        carrier: "Lusair · tarjeta de embarque",
+        title: "Madrid → Lisboa",
+        legs: [
+            {
+                id: "out",
+                label: "Ida",
+                date: "jue 14 ene",
+                duration: "1 h 20",
+                from: { time: "07:35", code: "MAD", place: "Madrid · T2" },
+                to: { time: "07:55", code: "LIS", place: "Lisboa · T1" },
+                facts: [
+                    { label: "Vuelo", value: "LU 1013" },
+                    { label: "Embarque", value: "06:55" },
+                    { label: "Puerta", value: "D64" },
+                    { label: "Asiento", value: "14C" },
+                ],
+            },
+            {
+                id: "back",
+                label: "Vuelta",
+                date: "sáb 16 ene",
+                duration: "1 h 15",
+                from: { time: "19:10", code: "LIS", place: "Lisboa · T1" },
+                to: { time: "21:25", code: "MAD", place: "Madrid · T2" },
+                facts: [
+                    { label: "Vuelo", value: "LU 1024" },
+                    { label: "Embarque", value: "18:30" },
+                    { label: "Puerta", value: "por asignar" },
+                    { label: "Asiento", value: "9A" },
+                ],
+            },
+        ],
+        locator: { label: "Localizador", value: "K7QF2M" },
+        checklist: {
+            label: "Antes de salir",
+            items: [
+                { id: "checkin", label: "Check-in online", done: true },
+                { id: "id", label: "DNI en la cartera", done: false },
+                { id: "taxi", label: "Taxi reservado para las 05:45", done: false },
+            ],
+        },
+    };
+    let DATA = window.NADI_WIDGET_DATA ?? SAMPLE;
+
+    /* Fixed words of the controls. */
+    const LABELS = {
+        copy: "Copiar",
+        copied: "Copiado",
+        copyFailed: "No se pudo copiar",
+        undo: "Deshacer",
+    };
+
+    /* ─── Markup: every value is escaped; change the layout here ─── */
+
+    const esc = (value) =>
+        String(value ?? "").replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
+
+    const tabs = (group, options) =>
+        `<div class="seg" role="tablist" data-tabs="${group}">` +
+        options
+            .map(
+                (option, index) =>
+                    `<button type="button" role="tab" data-tab="${esc(option.id)}" aria-selected="${index === 0}">${option.dot ? `<i class="dot ${option.dot}"></i>` : ""}${esc(option.label)}</button>`,
+            )
+            .join("") +
+        `</div>`;
+
+    const panel = (group, id, isFirst, html) =>
+        `<div class="panel" role="tabpanel" data-panel="${group}:${esc(id)}"${isFirst ? "" : " hidden"}>${html}</div>`;
+
+    const more = (id, labelHtml) =>
+        `<button type="button" class="more" data-toggle="${esc(id)}" aria-expanded="false"><span>${labelHtml}</span></button>`;
+
+    const region = (id, html) =>
+        `<div class="region" data-region="${esc(id)}" hidden>${html}</div>`;
+
+    const check = (item) =>
+        `<label class="chk"><input type="checkbox" data-check="${esc(item.id)}"${item.done ? " checked" : ""}><span>${esc(item.label)}</span></label>`;
+
+    const port = (stop) =>
+        `<div class="port"><b>${esc(stop?.time)}</b><span>${esc(stop?.code)} · ${esc(stop?.place)}</span></div>`;
+
+    function legView(leg) {
+        const facts = (leg.facts ?? [])
+            .map(
+                (fact) =>
+                    `<div class="fact"><span class="lbl">${esc(fact.label)}</span><b>${esc(fact.value)}</b></div>`,
+            )
+            .join("");
+
+        return (
+            `<div class="route">${port(leg.from)}<div class="line"><span>${esc(leg.duration)}</span></div>${port(leg.to)}</div>` +
+            `<div class="facts">${facts}</div>` +
+            `<div class="strip"><span>${esc(leg.date)}</span></div>`
+        );
+    }
+
+    function stubView(locator) {
+        if (!locator) {
+            return "";
+        }
+
+        return (
+            `<div class="tear"></div><div class="stub"><div class="loc"><span class="lbl">${esc(locator.label)}</span>` +
+            `<b class="mono" data-copy-src="locator">${esc(locator.value)}</b>` +
+            `<button type="button" class="btn txt" data-copy="locator">${esc(LABELS.copy)}</button></div>` +
+            `<div class="barcode" aria-hidden="true"></div></div>`
+        );
+    }
+
+    function checklistView(checklist) {
+        if (!checklist) {
+            return "";
+        }
+
+        return (
+            more("checklist", `${esc(checklist.label)} · <span data-progress="count"></span>`) +
+            region(
+                "checklist",
+                `<div class="list">${(checklist.items ?? []).map(check).join("")}</div>`,
+            )
+        );
+    }
+
+    function view(data) {
+        const legs = data.legs ?? [];
+        const picker = legs.length > 1 ? tabs("leg", legs) : "";
+
+        return (
+            `<div class="hd"><div><p class="kick">${esc(data.carrier)}</p><h3 class="ttl">${esc(data.title)}</h3></div>${picker}</div>` +
+            legs.map((leg, index) => panel("leg", leg.id, index === 0, legView(leg))).join("") +
+            stubView(data.locator) +
+            checklistView(data.checklist)
+        );
+    }
+
+    /*
+     * Behaviour, the same in every radar-design template. It reads data-* attributes under the card:
+     *   data-tabs="g" > data-tab="id"     shows data-panel="g:id"
+     *   data-toggle="id"                  opens and closes data-region="id"
+     *   data-copy="id"                    copies the text of data-copy-src="id"
+     *   data-check="id" (checkbox)        counts into data-progress="count" and the --w-p width
+     *   data-outcome="x" [data-propose]   shows data-when="x", and proposes the text for the chat
+     * What the owner picked (tab, open sections, ticks, outcome) is saved with nadiWidget.saveState and survives new data.
+     */
+    (function () {
+        const root = document.querySelector("[data-widget]");
+        const api = window.nadiWidget || null;
+        const saved = (api && api.getState()) || {};
+        const state = {
+            tabs: Object.assign({}, saved.tabs),
+            open: Object.assign({}, saved.open),
+            checks: Object.assign({}, saved.checks),
+            outcome: saved.outcome || "pending",
+        };
+        const all = (selector) => Array.from(root.querySelectorAll(selector));
+
+        function save() {
+            if (api) {
+                api.saveState(state);
+            }
+        }
+
+        function selectTab(group, id) {
+            const panels = all("[data-panel]").filter((panel) =>
+                panel.dataset.panel.startsWith(`${group}:`),
+            );
+
+            if (!panels.some((panel) => panel.dataset.panel === `${group}:${id}`)) {
+                return;
+            }
+
+            panels.forEach((panel) => {
+                panel.hidden = panel.dataset.panel !== `${group}:${id}`;
+            });
+            all("[data-tab]")
+                .filter((tab) => tab.closest("[data-tabs]").dataset.tabs === group)
+                .forEach((tab) => {
+                    tab.setAttribute("aria-selected", String(tab.dataset.tab === id));
+                });
+            state.tabs[group] = id;
+        }
+
+        function setOpen(id, isOpen) {
+            all("[data-toggle]")
+                .filter((button) => button.dataset.toggle === id)
+                .forEach((button) => {
+                    button.setAttribute("aria-expanded", String(isOpen));
+                });
+            all("[data-region]")
+                .filter((region) => region.dataset.region === id)
+                .forEach((region) => {
+                    region.hidden = !isOpen;
+                });
+            state.open[id] = isOpen;
+        }
+
+        function showProgress() {
+            const boxes = all("[data-check]");
+
+            if (boxes.length === 0) {
+                return;
+            }
+
+            const done = boxes.filter((box) => box.checked).length;
+
+            root.style.setProperty("--w-p", `${Math.round((done / boxes.length) * 100)}%`);
+            all('[data-progress="count"]').forEach((node) => {
+                node.textContent = `${done}/${boxes.length}`;
+            });
+        }
+
+        function setOutcome(value) {
+            const known = all("[data-when]").some((node) => node.dataset.when === value);
+
+            state.outcome = known ? value : "pending";
+            all("[data-when]").forEach((node) => {
+                node.hidden = node.dataset.when !== state.outcome;
+            });
+        }
+
+        function copyWithSelection(text) {
+            const area = document.createElement("textarea");
+            let copied = false;
+
+            area.value = text;
+            area.setAttribute("readonly", "");
+            area.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+            root.appendChild(area);
+            area.select();
+
+            try {
+                copied = document.execCommand("copy");
+            } catch (error) {
+                copied = false;
+            }
+
+            area.remove();
+
+            return copied;
+        }
+
+        function copyText(text) {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                return navigator.clipboard.writeText(text).then(
+                    () => true,
+                    () => copyWithSelection(text),
+                );
+            }
+
+            return Promise.resolve(copyWithSelection(text));
+        }
+
+        function copyFrom(button) {
+            const source = all("[data-copy-src]").find(
+                (node) => node.dataset.copySrc === button.dataset.copy,
+            );
+            const label = button.textContent;
+
+            if (!source || button.dataset.busy) {
+                return;
+            }
+
+            button.dataset.busy = "1";
+            copyText(source.textContent).then((copied) => {
+                button.textContent = copied ? LABELS.copied : LABELS.copyFailed;
+                setTimeout(() => {
+                    button.textContent = label;
+                    delete button.dataset.busy;
+                }, 1400);
+            });
+        }
+
+        /** Draws the card from the data, then puts back what the owner had picked. */
+        function draw() {
+            root.innerHTML = view(DATA);
+            Object.keys(state.tabs).forEach((group) => selectTab(group, state.tabs[group]));
+            Object.keys(state.open).forEach((id) => setOpen(id, state.open[id] === true));
+            all("[data-check]").forEach((box) => {
+                if (typeof state.checks[box.dataset.check] === "boolean") {
+                    box.checked = state.checks[box.dataset.check];
+                }
+            });
+            setOutcome(state.outcome);
+            showProgress();
+        }
+
+        root.addEventListener("click", (event) => {
+            const target = event.target.closest(
+                "[data-tab], [data-toggle], [data-copy], [data-outcome]",
+            );
+
+            if (!target || !root.contains(target)) {
+                return;
+            }
+
+            if (target.dataset.tab) {
+                selectTab(target.closest("[data-tabs]").dataset.tabs, target.dataset.tab);
+            } else if (target.dataset.toggle) {
+                setOpen(target.dataset.toggle, target.getAttribute("aria-expanded") !== "true");
+            } else if (target.dataset.copy) {
+                copyFrom(target);
+
+                return;
+            } else {
+                if (target.dataset.propose && api) {
+                    api.proposeAction(target.dataset.propose);
+                }
+
+                setOutcome(target.dataset.outcome);
+            }
+
+            save();
+        });
+
+        root.addEventListener("change", (event) => {
+            const box = event.target;
+
+            if (!box.dataset || !box.dataset.check) {
+                return;
+            }
+
+            state.checks[box.dataset.check] = box.checked;
+            showProgress();
+            save();
+        });
+
+        addEventListener("nadi-widget-data", (event) => {
+            DATA = event.detail ?? SAMPLE;
+            draw();
+        });
+
+        draw();
+    })();
+</script>

@@ -50,6 +50,13 @@ test("loadPredefinedPrompts loads built-ins, honors user overrides, and blocks s
         assert.equal(trim.bot, "main", "legacy role is read but not echoed");
         assert.ok(audit, "non-overridden built-in remains available");
         assert.equal(audit.source, "builtin");
+        const upgrade16 = loaded.find((p) => p.id === "upgrade-0.16");
+        const upgrade17 = loaded.find((p) => p.id === "upgrade-0.17");
+
+        assert.deepEqual(upgrade16?.surfaces, ["updates"]);
+        assert.equal(upgrade16?.bot, "main");
+        assert.deepEqual(upgrade17?.surfaces, ["updates"]);
+        assert.equal(upgrade17?.bot, "main");
         assert.ok(plain, "plain Pi markdown prompt loads without custom frontmatter");
         assert.equal(plain.label, "Custom plain");
         assert.equal(

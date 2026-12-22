@@ -11,6 +11,7 @@ import { closeSync, existsSync, lstatSync, openSync, readSync, realpathSync } fr
 import { basename, dirname, isAbsolute, join } from "node:path";
 import type { BotToolPolicy, ToolSelection } from "../tools/policy-types.ts";
 import { isFreshToolPolicy, storedDelegates } from "../tools/tool-policy.ts";
+import { agentInputs, TemplateSync } from "../tools/template-sync.ts";
 import { parseSkillsField, skillSelection, skillSettingsView } from "../skills/skill-policy.ts";
 import {
     skillCategory,
@@ -77,7 +78,6 @@ import {
     agentFileName,
     agentFileModel,
     agentFilePolicy,
-    agentFilesSignature,
     agentFolders,
     agentFoldersStatKey,
     agentFrontmatter,
@@ -188,6 +188,8 @@ export type BotProfile = {
     fileGone?: true;
     /** Wake routes the owner held when moving the bot to Host (`bot-move.ts`); moving back clears them. */
     paused?: BotPause;
+    /** Proactivity (`botProactivityLevel` in `triggers/attention.ts`): no `pulse` is Off; `shadow` is old and ignored. */
+    proactivity?: import("../../triggers/attention-doc.ts").BotProactivity;
 };
 
 /** Routines are `<session>/<schedule id>`; hooks are `hookPauseKey` of their id, so the profile holds no address. */
@@ -800,7 +802,7 @@ const AGENT_FILES_TARGET_TTL_MS = 5_000;
 
 export class Bots {
     readonly #app: NadiApp;
-    /** The agent files as last synced (`agentFilesSignature`): none of them changed while it is the same. */
+    /** The agent files as last synced (`agentInputs`): none of them changed while it is the same. */
     #synced: string | undefined;
     #agentFilesCache?: {
         scopeKey: string;
@@ -811,6 +813,7 @@ export class Bots {
         loaded: ReturnType<typeof loadAgentFiles> & { reserved: Set<string> };
     };
     readonly delegations: Delegations;
+    readonly #templates: TemplateSync;
     /** Agent files no bot could be made from, by path, so each is told about once. */
     /** Current owner-only warnings by file, including those waiting for the first owner tab. */
     readonly #agentFileWarnings = new Map<
@@ -822,6 +825,7 @@ export class Bots {
     constructor(app: NadiApp) {
         this.#app = app;
         this.delegations = new Delegations(app);
+        this.#templates = new TemplateSync(app);
     }
 
     /** The bots, with their sessions; archived ones only when asked. */
@@ -2239,17 +2243,7 @@ export class Bots {
         this.#warnAgentFile(file.path, `No bot from ${file.path}: ${why}`);
     }
 
-    async #syncAgentFiles(): Promise<void> {
-        const folders = this.agentFolders();
-        const available = this.#app.models
-            .getAvailableSnapshot()
-            .map(({ provider, id }) => [
-                provider,
-                id,
-                this.#app.providers.needsSignIn(provider) !== undefined,
-            ]);
-        const signature = `${agentFilesSignature(folders)}\n${JSON.stringify(available)}`;
-
+    async #syncAgentFiles(signature: string): Promise<void> {
         if (signature === this.#synced) {
             return;
         }
@@ -3057,8 +3051,12 @@ export class Bots {
     }
 
     async #syncFilesAndTemplates() {
-        await this.#syncAgentFiles();
-        await this.#app.toolPolicies.syncTemplates();
+        const inputs = agentInputs(this.#app);
+        // Never synced, or `resyncAgentFiles` asked.
+        const force = this.#synced === undefined;
+
+        await this.#syncAgentFiles(inputs);
+        await this.#templates.run(inputs, force);
     }
 }
 

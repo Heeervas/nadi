@@ -25,7 +25,7 @@ A complete, condensed map of what Nadi ships today, verified against the codebas
 
 ## 3. Skills and prompt engineering
 
-- **Built-in skills (9 bundled on Host and Computer).** `om`, `agent-team-orchestration`, `workspace-organization`, `skill-optimizer`, `systematic-debugging`, `code-review-and-change-brief`, `source-backed-research`, `channel-copywriting` and `web-monitoring`.
+- **Built-in skills (10 bundled on Host and Computer).** `om`, `agent-team-orchestration`, `workspace-organization`, `skill-optimizer`, `systematic-debugging`, `code-review-and-change-brief`, `source-backed-research`, `channel-copywriting`, `web-monitoring` and `radar-design`.
 - **Multi-root skill discovery.** Resolves `SKILL.md` packages from project, Pi, shared, extra global/per-bot folders and built-in `/opt/nadi-skills/` with project trust controls, per-bot allow/exclude lists, and prompt preloading (`warm-trunk`) with token-budget previews.
 - **Skill curation and organization.** Recommend skills for a bot as an unsaved draft, classify and organize skill libraries into category folders with previewed Git commits and one-click undo, or **teach by demonstration** by recording Computer desktop steps and screenshots into a reusable skill (secrets stripped).
 

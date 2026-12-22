@@ -13,7 +13,7 @@ import type { NadiApp } from "../../app.ts";
 import type { User } from "../../runtime/config.ts";
 import { SessionsDoc, type SessionMeta } from "../../storage/docs.ts";
 import { NOTE_ENTRY } from "../records/entry-format.ts";
-import { DelegationsDoc } from "../../nadi/bots/coordination/delegations.ts";
+import { DelegationsDoc } from "../../nadi/bots/coordination/delegation-provenance.ts";
 import { HttpError } from "../../runtime/errors.ts";
 import { defang } from "../runs/fence.ts";
 import { requireSettledScratchHelpers } from "./scratch.ts";

@@ -7,10 +7,11 @@ import { requireUnscopedToolOwner } from "../nadi/tools/tool-policy.ts";
 import { randomUUID } from "node:crypto";
 import { createWriteStream, readdirSync, rmSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { homedir, networkInterfaces } from "node:os";
+import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import QRCode from "qrcode";
+import { sharedCards } from "../extensions/nadi-radar/layout.ts";
 import { MAX_PEEKS } from "../app.ts";
 import {
     type Auth,
@@ -25,7 +26,8 @@ import {
 } from "../access/auth.ts";
 import type { User } from "../runtime/config.ts";
 import { HttpError } from "../runtime/errors.ts";
-import { TRANSCRIPTION_KEYS, TTS_KEYS } from "../nadi/function-models/function-models.ts";
+import { SETTINGS_FUNCTION_MODEL_KEYS } from "../nadi/function-models/function-models.ts";
+import { lanAddresses } from "../runtime/net.ts";
 import { desktopTheme, wallpaperFile } from "../runtime/omarchy.ts";
 import { runningBoard, runningNow } from "../sessions/runs/running.ts";
 import { serveImage } from "./assets.ts";
@@ -43,12 +45,24 @@ import {
     json,
     readJson,
 } from "./io.ts";
-import { pushRoutes } from "./push-routes.ts";
+import { botProactivity, SECTION_ROUTES, withBulkSettings } from "./push-routes.ts";
+import { pauseRoutes } from "./pause-routes.ts";
+import { isUserSyncRoute, userSyncRoute } from "../work/files/user-ui-state.ts";
 import { type UpdateHost, Updates } from "../nadi/updates.ts";
 
 /** What the owner does in a Group's room (`NadiApp.openVisibility`): read it and talk to its bot; the Group does the rest. */
 const GROUP_ROOM_ROUTES: Record<string, ReadonlySet<string>> = {
-    GET: new Set(["history", "entry", "image", "file", "files", "prompts", "context", "view"]),
+    GET: new Set([
+        "history",
+        "entry",
+        "image",
+        "file",
+        "files",
+        "prompts",
+        "context",
+        "view",
+        "shared-cards",
+    ]),
     POST: new Set([
         "submit",
         "abort",
@@ -61,11 +75,28 @@ const GROUP_ROOM_ROUTES: Record<string, ReadonlySet<string>> = {
     ]),
 };
 
-function lanAddresses(): string[] {
-    return Object.values(networkInterfaces())
-        .flat()
-        .filter((net) => net !== undefined && net.family === "IPv4" && !net.internal)
-        .map((net) => net!.address);
+async function openConversationRoute(route: ApiRequest, parts: string[], port: number) {
+    const { app, request, response, user } = route;
+    const method = request.method ?? "GET";
+    const [, second, third, fourth] = parts;
+    const id = conversationId(second!);
+    const visibility = app.openVisibility(id);
+
+    app.requireSee(user, id, visibility);
+
+    if (visibility.groupRoom && GROUP_ROOM_ROUTES[method]?.has(third ?? "") !== true) {
+        throw new HttpError(403, "This is a Group's room: manage it from its Group.");
+    }
+
+    if (method === "GET" && third === "shared-cards" && fourth === undefined) {
+        return json(response, 200, await sharedCards(route, id));
+    }
+
+    if (third === "browser") {
+        return guardedBrowserRoutes(route, id, fourth, port);
+    }
+
+    return conversationRoutes(route, id, parts);
 }
 
 export function createApi(options: HttpOptions & UpdateHost, auth: Auth) {
@@ -244,17 +275,15 @@ export function createApi(options: HttpOptions & UpdateHost, auth: Auth) {
         }
 
         if (first === "visibility" && method === "POST") {
-            const body = await readJson<{ tab?: unknown; visible?: unknown; groupId?: unknown }>(
-                request,
-            );
+            const body = await readJson<Record<string, unknown>>(request);
+            const tab = String(body.tab ?? "");
+            const group = body.groupId;
             const groupId =
-                body.groupId === null
-                    ? null
-                    : typeof body.groupId === "string" && /^[\w-]{1,64}$/.test(body.groupId)
-                      ? body.groupId
-                      : undefined;
+                group === null || (typeof group === "string" && /^[\w-]{1,64}$/.test(group))
+                    ? group
+                    : undefined;
 
-            app.setVisible(user, String(body.tab ?? ""), body.visible !== false, groupId);
+            app.setVisible(user, tab, body.visible !== false, groupId, body.active === true);
 
             return json(response, 200, { ok: true });
         }
@@ -409,8 +438,8 @@ export function createApi(options: HttpOptions & UpdateHost, auth: Auth) {
             return json(response, 200, { ok: true });
         }
 
-        if (first === "push") {
-            return pushRoutes(route, second);
+        if (Object.hasOwn(SECTION_ROUTES, String(first))) {
+            return SECTION_ROUTES[first as keyof typeof SECTION_ROUTES](route, second);
         }
 
         // The Omarchy desktop's theme, for the app's "Follow desktop" look: colors say nothing about the sessions here, so
@@ -614,20 +643,7 @@ export function createApi(options: HttpOptions & UpdateHost, auth: Auth) {
         }
 
         if (first === "c" && second !== undefined) {
-            const id = conversationId(second);
-            const visibility = app.openVisibility(id);
-
-            app.requireSee(user, id, visibility);
-
-            if (visibility.groupRoom && GROUP_ROOM_ROUTES[method]?.has(third ?? "") !== true) {
-                throw new HttpError(403, "This is a Group's room: manage it from its Group.");
-            }
-
-            if (third === "browser") {
-                return guardedBrowserRoutes(route, id, fourth, options.listen.port);
-            }
-
-            return conversationRoutes(route, id, parts);
+            return openConversationRoute(route, parts, options.listen.port);
         }
 
         // a Secret box's value, on a route of its own: never in an approval's answer, a log or a reply.
@@ -1162,8 +1178,8 @@ async function groupMemberRoutes(
 async function extraApiRoutes(route: ApiRequest, parts: string[]) {
     const path = `${route.request.method} ${parts.join("/")}`;
 
-    if (["POST seen", "POST sidebar-layout"].includes(path)) {
-        return sidebarLayoutRoute(route, path);
+    if (isUserSyncRoute(path)) {
+        return userSyncRoute(route, path);
     }
 
     if (parts.length === 2 && parts[0] === "secrets" && parts[1] === "env-names") {
@@ -1201,27 +1217,6 @@ async function extraApiRoutes(route: ApiRequest, parts: string[]) {
     }
 
     return externalHistoryRoutes(route, parts);
-}
-
-async function sidebarLayoutRoute({ app, request, response, user }: ApiRequest, path: string) {
-    if (path === "POST seen") {
-        const body = await readJson<Record<string, unknown>>(request, 512 * 1024);
-
-        return json(response, 200, await app.userAttention.update(user, body));
-    }
-
-    const body = await readJson<Record<string, unknown>>(
-        request,
-        app.sidebarLayout.requestBytes,
-    ).catch((error: unknown) => {
-        if (error instanceof HttpError && error.status === 413) {
-            throw new HttpError(400, "Sidebar layout is too large.");
-        }
-
-        throw error;
-    });
-
-    return json(response, 200, await app.sidebarLayout.set(user, body));
 }
 
 async function botEnvNamesRoute({ app, request, response, user }: ApiRequest) {
@@ -1288,21 +1283,11 @@ async function updateSettings({ app, request, response, user }: ApiRequest) {
         approvalRule: (value: unknown) => app.setApprovalRule(user, value),
         defaultModel: (value: unknown) => app.setDefaultModel(user, value),
         titleModel: (value: unknown) => app.setTitleModel(user, value),
-        compactionModel: (value: unknown) => app.setFunctionModel(user, "compactionModel", value),
-        compactionThinking: (value: unknown) =>
-            app.setFunctionModel(user, "compactionThinking", value),
-        visionModel: (value: unknown) => app.setFunctionModel(user, "visionModel", value),
-        visionMode: (value: unknown) => app.setFunctionModel(user, "visionMode", value),
-        visionTimeoutSec: (value: unknown) => app.setFunctionModel(user, "visionTimeoutSec", value),
-        visionFallback: (value: unknown) => app.setFunctionModel(user, "visionFallback", value),
-        classifyModel: (value: unknown) => app.setFunctionModel(user, "classifyModel", value),
-        imageModel: (value: unknown) => app.setFunctionModel(user, "imageModel", value),
-        localClassifierEnabled: (value: unknown) =>
-            app.setFunctionModel(user, "localClassifierEnabled", value),
+        // Every function model the owner sets: the one list `settings-service.ts` also checks batches against.
         ...Object.fromEntries(
-            [...TRANSCRIPTION_KEYS, ...TTS_KEYS].map((key) => [
+            [...SETTINGS_FUNCTION_MODEL_KEYS].map((key) => [
                 key,
-                (value: unknown) => app.setFunctionModel(user, key, value),
+                (value: unknown) => app.setFunctionModel(user, key as never, value),
             ]),
         ),
         noidCompactAt: (value: unknown) => app.setMainBotCompactAt(user, value),
@@ -1617,7 +1602,7 @@ const domainApi = new Map<string | undefined, typeof botRoutes>([
             (await import("./onboarding-routes.ts")).onboardingRoutes(route, parts),
     ],
     ["watch", watchRoute],
-    ["bots", botRoutes],
+    ["bots", withBulkSettings(botRoutes)],
     ["bot-packs", botPackRoutes],
     ["tool-groups", toolGroupRoutes],
     ["tool-templates", toolTemplateRoutes],
@@ -1639,6 +1624,7 @@ const domainApi = new Map<string | undefined, typeof botRoutes>([
         async (route, parts, method) =>
             (await import("./tts-route.ts")).ttsRoutes(route, parts, method),
     ],
+    ["system", pauseRoutes],
 ]);
 
 async function toolGroupRoutes(
@@ -1964,6 +1950,7 @@ const botSettingsApi = new Map<string | undefined, typeof botModelSettings>([
     ["tools", botToolSettings],
     ["model", botModelSettings],
     ["skills", botSkillSettings],
+    ["proactivity", botProactivity],
 ]);
 
 async function botPackRoutes(

@@ -472,7 +472,7 @@ const readParameters = obj({
     archived: opt(oneOf(["exclude", "include", "only"], { description: "List: default exclude" })),
     since: opt(num({ description: "List: updated at or after (Unix ms)" })),
     until: opt(num({ description: "List: updated at or before (Unix ms)" })),
-    session: opt(num({ description: "Session id (required unless searching)" })),
+    session: opt(num({ description: "Session id (omit for list or search; required otherwise)" })),
     entries: opt(num({ description: "Current: newest entries (default 40)" })),
     answerFrom: opt(num({ description: "Current: resume the last answer from its cut note" })),
     query: opt(str({ description: "Search: every word must match", maxLength: 512 })),
@@ -502,8 +502,8 @@ const readParameters = obj({
 function sessionReader(host: NadiHost) {
     return defineTool({
         name: "session_read",
-        description:
-            "With session alone, read current state, approvals, schedules and messages before acting. For history, mode search + query finds user and assistant messages in other readable sessions (including archived) since last reset. Follow nextCursor even on empty pages until null; not chronological. Compare at (Unix ms). Use mode read with session=sessionId and entryId for original text; cite both IDs. Neither mode counts as a current check. For this chat use chat_search. Session history (only in your own chat, on a message the owner wrote): mode list finds chats you may read (filters, nextCursor); page reads one from its start or end; head_tail shows its first and last messages; search/read with scope history search and read them. History reads begin after the chat's last reset and never manage a session.",
+        description: `With session alone, read current state, approvals, schedules and messages before acting. For history, mode search + query finds user and assistant messages in other readable sessions (including archived) since last reset. Follow nextCursor even on empty pages until null; not chronological. Compare at (Unix ms). Use mode read with session=sessionId and entryId for original text; cite both IDs. Neither mode counts as a current check. For this chat use chat_search. Session history (only in your own chat, on a message the owner wrote): mode list finds chats you may read (filters, nextCursor); page reads one from its start or end; head_tail shows its first and last messages; search/read with scope history search and read them. History reads begin after the chat's last reset and never manage a session.
+Allowed keys by mode ("current" means omit mode). Omit keys from other modes. ${JSON.stringify(readFields)}`,
         parameters: readParameters,
         prepareArguments(input) {
             if (input && typeof input === "object" && "mode" in input && input.mode === null) {

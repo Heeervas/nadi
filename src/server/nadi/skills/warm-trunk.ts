@@ -91,46 +91,76 @@ function stillMatches(skill: Candidate, source: string): string | undefined {
     return undefined;
 }
 
-async function checkCandidate(
-    env: ExecutionEnv | undefined,
-    name: string,
-    candidate: Candidate | undefined,
+/** How many SKILL.md files are read, or held waiting for their turn, at once. */
+const READ_AHEAD = 4;
+const UNREADABLE = "Unreadable or invalid SKILL.md";
+
+/** A file's bytes, `undefined` when it is over the budget it was read with, or `"failed"`. */
+type EarlyRead = Uint8Array | undefined | "failed";
+
+/** What a skill's early read comes to, against the budget the skills before it left. */
+function checkRead(
+    candidate: Candidate,
+    bytes: EarlyRead,
     budget: { remaining: number; max: number },
     ctx: Context,
-): Promise<PreloadRead | string> {
-    if (env === undefined) {
-        return "Skill catalogue unavailable";
+): PreloadRead | string {
+    if (bytes === "failed") {
+        ctx.abortSignal?.throwIfAborted();
+
+        return UNREADABLE;
     }
 
-    if (candidate === undefined) {
-        return "Skill not found in catalogue";
-    }
-
-    if (candidate.disableModelInvocation) {
-        return "Disabled for model invocation";
+    if (bytes === undefined || bytes.length > budget.remaining) {
+        return `Exceeds ${budget.max / 1024} KiB preload budget`;
     }
 
     try {
-        const bytes = await readCandidate(env, candidate, budget.remaining, ctx);
-
-        if (!bytes) {
-            return `Exceeds ${budget.max / 1024} KiB preload budget`;
-        }
-
         const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
         const description = stillMatches(candidate, source);
 
         if (description !== undefined) {
-            return {
-                source,
-                skill: { name, description, filePath: candidate.filePath, bytes: bytes.length },
-            };
+            const { name, filePath } = candidate;
+
+            return { source, skill: { name, description, filePath, bytes: bytes.length } };
         }
     } catch {
         ctx.abortSignal?.throwIfAborted();
     }
 
-    return "Unreadable or invalid SKILL.md";
+    return UNREADABLE;
+}
+
+/**
+ * Each planned file's bytes, in the order planned; a plan that is a refusal reads nothing. `left` only shrinks, so an
+ * early read's cap never cuts a file that still fits at its turn. Leaving early waits for every opened file to close.
+ */
+async function* readInOrder(
+    env: ExecutionEnv | undefined,
+    plans: readonly (Candidate | string)[],
+    left: () => number,
+    ctx: Context,
+) {
+    const ahead: Promise<EarlyRead>[] = [];
+    let next = 0;
+
+    try {
+        while (next < plans.length || ahead.length > 0) {
+            while (ahead.length < READ_AHEAD && next < plans.length) {
+                const plan = plans[next++]!;
+
+                ahead.push(
+                    env === undefined || typeof plan === "string"
+                        ? Promise.resolve(undefined)
+                        : readCandidate(env, plan, left(), ctx).catch(() => "failed" as const),
+                );
+            }
+
+            yield await ahead.shift()!;
+        }
+    } finally {
+        await Promise.all(ahead);
+    }
 }
 
 /** Shared by the editor and the all-or-none skill package preloader. */
@@ -150,22 +180,37 @@ async function scanPreloads(
     const byName = new Map(candidates.map((skill) => [skill.name, skill]));
     let totalBytes = 0;
 
-    for (const [index, name] of names.entries()) {
-        let read: PreloadRead | string;
-
+    // The skill to read for each name, or why there is none.
+    const plans = names.map((name, index) => {
         if (index >= maxSkills) {
-            read = `Exceeds ${maxSkills}-skill preload limit`;
-        } else if (!fitsSkillList([name], allowedNames)) {
-            read = "Not in skills list";
-        } else {
-            read = await checkCandidate(
-                env,
-                name,
-                byName.get(name),
-                { remaining: maxBytes - totalBytes, max: maxBytes },
-                ctx,
-            );
+            return `Exceeds ${maxSkills}-skill preload limit`;
         }
+
+        if (!fitsSkillList([name], allowedNames)) {
+            return "Not in skills list";
+        }
+
+        if (env === undefined) {
+            return "Skill catalogue unavailable";
+        }
+
+        const candidate = byName.get(name);
+
+        return candidate?.disableModelInvocation
+            ? "Disabled for model invocation"
+            : (candidate ?? "Skill not found in catalogue");
+    });
+
+    const left = () => maxBytes - totalBytes;
+    let index = 0;
+
+    for await (const bytes of readInOrder(env, plans, left, ctx)) {
+        const plan = plans[index]!;
+        const name = names[index++]!;
+        const read =
+            typeof plan === "string"
+                ? plan
+                : checkRead(plan, bytes, { remaining: left(), max: maxBytes }, ctx);
 
         if (typeof read === "string") {
             failed.push({ name, reason: read });

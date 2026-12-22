@@ -46,7 +46,7 @@ const FINAL_PAYLOAD = Symbol("cache-keeper-final-payload");
 type ObservedOptions = SimpleStreamOptions & { [FINAL_PAYLOAD]?: (payload: unknown) => void };
 
 /** Hash the JSON sent to the provider. Only provider output-cap fields may differ on a warm. */
-function payloadHash(payload: unknown): string {
+export function payloadHash(json: string): string {
     const caps = new Set(
         [
             ["max_tokens"],
@@ -80,9 +80,8 @@ function payloadHash(payload: unknown): string {
         return value;
     };
 
-    // Match wire JSON semantics (undefined fields, toJSON), without retaining another prompt copy.
     return createHash("sha256")
-        .update(JSON.stringify(canonical(JSON.parse(JSON.stringify(payload)))))
+        .update(JSON.stringify(canonical(JSON.parse(json))))
         .digest("hex");
 }
 
@@ -299,15 +298,16 @@ export class CacheKeeper {
             isReplayable(model, options) &&
             delay !== undefined &&
             delay < MAX_AGE_MS;
-        let fingerprint: string | undefined;
+        // The payload as wire JSON (undefined fields, toJSON), kept only until the answer: hashing it is for a tool wait.
+        let sent: string | undefined;
         const observed: ObservedOptions = {
             ...options,
             [FINAL_PAYLOAD]: (payload) => {
                 try {
-                    fingerprint = payloadHash(payload);
+                    sent = JSON.stringify(payload);
                 } catch {
                     // A payload we cannot compare can serve the real request, but must never be warmed.
-                    fingerprint = undefined;
+                    sent = undefined;
                 }
             },
         };
@@ -328,12 +328,16 @@ export class CacheKeeper {
         );
         void stream.result().then(
             (message) => {
+                const payload = sent;
+
+                sent = undefined;
+
                 if (this.#requests.get(key) !== request) {
                     return;
                 }
 
                 this.#requests.delete(key);
-                this.#onSettled(key, model, context, options, message, fingerprint);
+                this.#onSettled(key, model, context, options, message, payload);
             },
             () => {
                 if (this.#requests.get(key) === request) {
@@ -351,14 +355,10 @@ export class CacheKeeper {
         context: TranscriptContext,
         options: SimpleStreamOptions | undefined,
         message: AssistantMessage,
-        fingerprint: string | undefined,
+        payload: string | undefined,
     ): void {
         // Only a request that ended in a tool call is followed by another one soon.
-        if (
-            message.stopReason !== "toolUse" ||
-            options === undefined ||
-            fingerprint === undefined
-        ) {
+        if (message.stopReason !== "toolUse" || options === undefined || payload === undefined) {
             return;
         }
 
@@ -388,7 +388,7 @@ export class CacheKeeper {
             options,
             promptTokens,
             ttlMs,
-            payloadHash: fingerprint,
+            payloadHash: payloadHash(payload),
             endedAt: now,
             dueAt: now + delay,
             warms: 0,
@@ -527,7 +527,7 @@ export class CacheKeeper {
                 let matches = false;
 
                 try {
-                    matches = payloadHash(payload) === entry.payloadHash;
+                    matches = payloadHash(JSON.stringify(payload)) === entry.payloadHash;
                 } catch {
                     // Fail closed when the shaped payload no longer has a comparable JSON representation.
                 }

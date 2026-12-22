@@ -54,6 +54,11 @@ test("the fresh image ships the advertised commands without renaming the stored 
     );
 
     assert.match(dockerfile, /^COPY --chmod=755 nadi-browser \/usr\/local\/bin\/nadi-browser$/m);
+    assert.match(dockerfile, /^COPY --chmod=755 desktop-tree\.py \/opt\/nadi\/desktop-tree\.py$/m);
+    assert.match(dockerfile, /^\s+at-spi2-core \\$/m);
+    assert.match(dockerfile, /^\s+python3-pyatspi \\$/m);
+    assert.match(dockerfile, /^\s+libatk-adaptor \\$/m);
+    assert.match(dockerfile, /^\s+x11-utils \\$/m);
     assert.match(dockerfile, /^COPY --chmod=755 nadi-packages\.py \/opt\/nadi\/nadi-packages$/m);
     assert.match(dockerfile, /^COPY --chown=0:0 app-skills\/ \/opt\/nadi-app-skills\/$/m);
     assert.match(dockerfile, /^COPY --chown=0:0 nadi-skills\/ \/opt\/nadi-skills\/$/m);
@@ -73,6 +78,7 @@ test("the fresh image bundles the built-in om skill and its references into /opt
     const names = new Set(plan.files.map(({ name }) => name));
 
     assert.match(omSkill, /^name: om$/m);
+    assert.ok(names.has("desktop-tree.py"), "planImage includes desktop-tree.py");
     assert.ok(names.has("nadi-skills/om/SKILL.md"));
     assert.ok(names.has("nadi-skills/om/references/bots-and-orchestration.md"));
     assert.ok(names.has("nadi-skills/om/references/bot-staffing.md"));
@@ -91,6 +97,7 @@ test("the fresh image bundles the built-in om skill and its references into /opt
         "source-backed-research",
         "channel-copywriting",
         "web-monitoring",
+        "radar-design",
     ]) {
         assert.ok(names.has(`nadi-skills/${skill}/SKILL.md`), `expected bundled skill ${skill}`);
     }

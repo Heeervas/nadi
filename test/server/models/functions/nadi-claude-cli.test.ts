@@ -29,6 +29,7 @@ import {
     render,
     stopClaudeCli,
 } from "../../../../src/server/nadi/function-models/claude-cli.ts";
+import { stdoutLines } from "../../../../src/server/nadi/function-models/claude-cli-stream.ts";
 
 const fake = join(import.meta.dirname, "..", "..", "..", "fixtures", "fake-claude.sh");
 const records = join(root, "fake-claude");
@@ -511,6 +512,8 @@ function conversations(
     return {
         getModel,
         saved: (id: string) => existsSync(join(saved, "a-folder", `${id}.jsonl`)),
+        stream: (messages: unknown[], signal?: AbortSignal) =>
+            provider.streamSimple(sonnet, { messages } as never, signal ? { signal } : {}),
         ask: (
             messages: unknown[],
             sessionId: string | undefined,
@@ -755,6 +758,116 @@ test("every run logs usage, new-session reasons, partial stopped runs and adviso
     );
     assert.ok(log.every((line) => !/secret-leak|secret-stop|from-bash/.test(line)));
     stopClaudeCli();
+});
+
+test("Claude Code's output is parsed a line at a time, however it is cut", () => {
+    const seen: unknown[] = [];
+    const out = stdoutLines((line) => seen.push(line.type));
+
+    for (const chunk of ['{"ty', 'pe":"a"', '}\n\nno json\nnull\n{"type":"b"}\n{"type":', '"c"}']) {
+        out.push(chunk);
+    }
+
+    assert.deepEqual(seen, ["a", "b"], "each line once it ends; what is no JSON object is skipped");
+    out.end();
+    assert.deepEqual(
+        out.printed.map((line) => line.type),
+        ["a", "b", "c"],
+        "a last line without an end still counts",
+    );
+    assert.equal(out.raw(), '{"type":"a"}\n\nno json\nnull\n{"type":"b"}\n{"type":"c"}');
+});
+
+type Streamed = ReturnType<ReturnType<typeof conversations>["stream"]>;
+
+/** All a stream said, and the text its deltas add up to; `each` hears every event as it comes. */
+async function drain(stream: Streamed, each: (type: string) => void = () => {}) {
+    const types: string[] = [];
+    let text = "";
+
+    for await (const event of stream) {
+        types.push(event.type);
+        text += event.type === "text_delta" ? event.delta : "";
+        each(event.type);
+    }
+
+    return { types, text, final: await stream.result() };
+}
+
+const asked = (text: string) => [
+    {
+        role: "system",
+        content: "",
+        toolsAdded: [{ name: "bash", description: "Run", parameters: { type: "object" } }],
+        timestamp: 0,
+    },
+    { role: "user", content: text, timestamp: 1 },
+];
+
+test("the answer's text streams before claude exits, once, and never what Claude Code refused", async () => {
+    const { stream } = conversations();
+    const mayExit = join(records, "may-exit");
+    const exited = join(records, "exited");
+    let exitedFirst = true;
+
+    rmSync(mayExit, { force: true });
+    rmSync(exited, { force: true });
+
+    const { types, text, final } = await drain(stream(asked("in pieces")), (type) => {
+        if (type === "text_delta") {
+            exitedFirst = existsSync(exited);
+            writeFileSync(mayExit, "");
+        }
+    });
+
+    rmSync(mayExit);
+    assert.equal(exitedFirst, false, "the fake was still waiting to be let go");
+    assert.equal(text, "wörld\nend ", "whole, with nothing of the refused answer or its preamble");
+    assert.deepEqual(
+        types.filter((type) => !type.startsWith("toolcall")),
+        ["start", "text_start", "text_delta", "text_end", "done"],
+    );
+    assert.equal(final.stopReason, "toolUse");
+    assert.deepEqual(
+        final.content.map((block) => (block.type === "text" ? block.text : block.type)),
+        [text, "toolCall"],
+    );
+    assert.equal(final.usage.totalTokens, 55, "Claude's real usage still reaches the last message");
+});
+
+test("streamed text holds no call or JSON wrapper, and a failed or stopped run streams none", async () => {
+    const { stream } = conversations();
+    const stop = new AbortController();
+    const [direct, wrapper, failed, stopped] = await Promise.all([
+        drain(stream(asked("run it as your own"))),
+        drain(stream(asked("wrapper path structured"))),
+        drain(stream(asked("fail please"))),
+        drain(stream(asked("slow"), stop.signal)),
+        new Promise((resolve) => setTimeout(resolve, 300)).then(() => stop.abort()),
+    ]);
+
+    assert.equal(direct.text, "Checking.", "the text beside the call that was taken, once");
+    assert.deepEqual(
+        direct.final.content.map((block) => block.type),
+        ["text", "toolCall"],
+    );
+    assert.equal(wrapper.text, "", "calls alone say nothing");
+    assert.equal(wrapper.final.stopReason, "toolUse");
+    assert.deepEqual([failed.text, failed.types], ["", ["start", "error"]]);
+    assert.match(failed.final.errorMessage ?? "", /usage limit is reached/);
+    assert.deepEqual([stopped.text, stopped.types.at(-1)], ["", "error"]);
+    assert.equal(stopped.final.stopReason, "aborted");
+
+    // Stopped after its text went out, while claude is still to exit: it ends as any stopped run.
+    const late = new AbortController();
+    const cut = await drain(stream(asked("in pieces"), late.signal), (type) => {
+        if (type === "text_delta") {
+            late.abort();
+        }
+    });
+
+    assert.deepEqual(cut.types, ["start", "text_start", "text_delta", "error"]);
+    assert.equal(cut.final.stopReason, "aborted");
 });
 
 test("a submitted delta joins adjacent text into one block while keeping images apart", async () => {

@@ -54,6 +54,10 @@ const MAX_WATCHES = 20;
 /** Things told in one message, and messages one watch sends in an hour: the rest come later. */
 const MAX_ITEMS = 10;
 const MAX_PER_HOUR = 12;
+
+/** The sends that still count against it: older ones are dropped. */
+export const sentWithinHour = (sent: readonly number[] | undefined, now: number) =>
+    (sent ?? []).filter((at) => now - at < 3_600_000);
 /** How often a watch looks; soon again when more is waiting; after a look that failed, longer each time. */
 const POLL_MS = 3 * 60_000;
 const SOON_MS = 30_000;
@@ -672,7 +676,7 @@ export class RepoWatches {
         }
 
         const now = app.now();
-        const recent = (this.#sent.get(id) ?? []).filter((at) => now - at < 3_600_000);
+        const recent = sentWithinHour(this.#sent.get(id), now);
 
         if (items.length === 0 || recent.length >= MAX_PER_HOUR) {
             return this.#again(id, runtime, this.timing.poll, context);
@@ -773,7 +777,9 @@ export class RepoWatches {
                 );
             }
 
-            this.#sent.set(id, [...(this.#sent.get(id) ?? []), app.now()]);
+            const at = app.now();
+
+            this.#sent.set(id, [...sentWithinHour(this.#sent.get(id), at), at]);
         }
 
         await runtime.commit(async (tx) => {

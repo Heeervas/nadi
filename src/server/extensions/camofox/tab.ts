@@ -30,6 +30,7 @@ type RecordState = {
     canGoBack: boolean;
     canGoForward: boolean;
     logSeq: number;
+    dialogSeq?: number;
     logs: LogEntry[];
     downloads: PageDownload[];
     auth?: HttpAuth;
@@ -94,6 +95,7 @@ export class CamofoxTab implements BrowserTab {
         downloads: [],
     };
     #viewport: Viewport;
+    #dialogSeq = 0;
     #closed = false;
     readonly #admission?: AbortSignal;
     #frame: Promise<Shot> | undefined;
@@ -154,6 +156,9 @@ export class CamofoxTab implements BrowserTab {
     get logSeq() {
         return this.#record.logSeq;
     }
+    get dialogSeq() {
+        return this.#dialogSeq;
+    }
     get viewport() {
         return this.#viewport;
     }
@@ -177,7 +182,9 @@ export class CamofoxTab implements BrowserTab {
 
         if (this.computerDownloads) {
             // Don't discard a tab on a refused checkpoint. Retry while the original profile is still live.
-            await this.#client.call(`/nadi/flush/${encodeURIComponent(this.#key)}`);
+            await this.#client.call(`/nadi/flush/${encodeURIComponent(this.#key)}`, {
+                timeoutMs: 20_000,
+            });
             await this.#client.call(
                 `/tabs/group/${encodeURIComponent(this.#group)}?userId=${encodeURIComponent(this.#key)}`,
                 { method: "DELETE" },
@@ -206,6 +213,12 @@ export class CamofoxTab implements BrowserTab {
         }
 
         this.#record = record;
+        const logDialog = record.logs.reduce(
+            (max, entry) => (entry.level === "dialog" && entry.seq > max ? entry.seq : max),
+            0,
+        );
+
+        this.#dialogSeq = Math.max(this.#dialogSeq, record.dialogSeq ?? 0, logDialog);
 
         if (record.url !== previous.url) {
             this.#update({ url: record.url });
@@ -327,8 +340,12 @@ export class CamofoxTab implements BrowserTab {
     }
     snapshot(
         maxChars = limitRow("browserSnapshotChars").default,
+        options: { timeoutMs?: number; signal?: AbortSignal } = {},
     ): ReturnType<BrowserTab["snapshot"]> {
-        return this.#action("snapshot", { maxChars });
+        return this.#action("snapshot", { maxChars }, options);
+    }
+    async refreshState(options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<void> {
+        await this.#action("status", {}, options);
     }
     screenshot(options: { fullPage?: boolean } = {}): Promise<Shot> {
         return this.#action("screenshot", options);

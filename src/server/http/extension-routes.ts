@@ -245,6 +245,11 @@ export async function extensionRoute(input: ApiRequest, parts: string[]): Promis
             user: { id: current.id, name: current.name, role: current.role },
             signal,
             context: scope.context,
+            // Internal owner routes can check a destination named in the body at commit time.
+            canOpen:
+                route.access === "owner"
+                    ? (room: ConversationId) => app.canOpen(scope.current(), room)
+                    : undefined,
             snapshot: scope.snapshot,
             commit: scope.commit,
             ...bound,

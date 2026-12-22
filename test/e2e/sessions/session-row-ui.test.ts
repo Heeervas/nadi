@@ -427,8 +427,15 @@ test(
 
         await fresh();
         await until(
-            async () => (await shown()).kids === 2,
-            "the linked sessions under their parent",
+            async () => (await shown()).expanded === "false" && (await shown()).kids === 0,
+            "linked sessions start folded by default under their parent",
+        );
+        const initial = await shown();
+
+        assert.equal(
+            initial.numbered,
+            Math.min(9, initial.rows),
+            "default-folded linked sessions do not consume workspace numbers",
         );
 
         // Hovering a linked parent reveals actions inline on row 1 without wrapping to a second line.
@@ -451,17 +458,19 @@ test(
         assert.equal(hoverHeight, restHeight, "linked parent row stays single-line on hover");
         await page.hover({ x: 1, y: 1 });
 
-        // Folded: gone from the list, and from the numbers Alt+1…9 use, with nothing else changing.
+        // Unfolding reveals them in the list and numbers; refolding hides them again.
         await click(`${row(parent)} .session-fold`);
-        await until(async () => (await shown()).kids === 0, "the fold hides them");
-        const folded = await shown();
+        await until(async () => (await shown()).kids === 2, "unfolding shows them");
+        const expanded = await shown();
 
-        assert.equal(folded.expanded, "false");
+        assert.equal(expanded.expanded, "true");
         assert.equal(
-            folded.numbered,
-            Math.min(9, folded.rows),
+            expanded.numbered,
+            Math.min(9, expanded.rows),
             "the numbers follow the rows that show",
         );
+        await click(`${row(parent)} .session-fold`);
+        await until(async () => (await shown()).kids === 0, "refolding hides them again");
 
         // Open one of them: its parent's fold opens, and its button is off.
         await page.navigate(`${base}/s/${kids[0]}`);
@@ -473,11 +482,68 @@ test(
             true,
         );
 
-        // Back home, the fold is as it was, and unfolding shows them.
+        // Back home, the fold returns to default folded, and unfolding shows them.
         await fresh();
         await until(async () => (await shown()).kids === 0, "folded again away from it");
         await click(`${row(parent)} .session-fold`);
         await until(async () => (await shown()).kids === 2, "unfolded");
+    },
+);
+
+test(
+    "orphan idle delegations stay hidden from Recent and workspaceOrder while sessionOrder keeps them",
+    real,
+    async () => {
+        const goneParent = await newSession(app);
+        const orphan = await newSession(app);
+
+        await fresh();
+        const headerCount = () =>
+            inPage<string>(
+                `return JSON.stringify(document.querySelector('[data-part="session-list-title"] .sessions-count')?.textContent?.trim() ?? "")`,
+            );
+        const before = await headerCount();
+
+        await app.harness.commit(async (tx) => {
+            const items = (await tx.doc(SessionsDoc)).items;
+
+            items[String(goneParent)]!.archived = true;
+            items[String(orphan)]!.linkedFrom = { id: Number(goneParent) };
+        }, BACKGROUND_CONTEXT);
+        await until(
+            () =>
+                inPage<boolean>(`
+                    const { store } = await import("/sessions/stream/store.js");
+                    return JSON.stringify(store.state.sessions.some((s) => s.id === ${orphan} && s.linkedFrom?.id === ${goneParent}));
+                `),
+            "orphan delegation reached browser",
+        );
+        const check = await inPage<{
+            dom: boolean;
+            ws: boolean;
+            search: boolean;
+            botsInWs: boolean;
+        }>(
+            `
+            const { store, workspaceOrder, sessionOrder } = await import("/sessions/stream/store.js");
+            const wsIds = new Set(workspaceOrder().map((s) => s.id));
+            return JSON.stringify({
+                dom: document.querySelector(${JSON.stringify(row(orphan))}) !== null,
+                ws: wsIds.has(${orphan}),
+                search: sessionOrder().some((s) => s.id === ${orphan}),
+                botsInWs: store.state.sessions
+                    .filter((s) => !s.archived && s.bot !== undefined)
+                    .every((s) => wsIds.has(s.id)),
+            });
+        `,
+        );
+
+        assert.deepEqual(check, { dom: false, ws: false, search: true, botsInWs: true });
+        assert.notEqual(
+            await headerCount(),
+            before,
+            "archiving parent updates SESSIONS N without counting orphan",
+        );
     },
 );
 

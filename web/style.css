@@ -835,6 +835,7 @@ kbd {
     .layout > .pane {
         min-width: 360px;
     }
+    .layout.shelving > .shelf-tile,
     .layout.filing > .files-tile,
     .layout.browsing > .browser {
         flex-shrink: 1;
@@ -890,7 +891,8 @@ kbd {
     .home-list > .sessions.pane-bots > .bots {
         grid-row: 5;
     }
-    .home-list > .sessions.pane-routines > .routines-pane {
+    .home-list > .sessions.pane-routines > .routines-pane,
+    .home-list > .sessions.pane-vitals > .vitals-pane {
         grid-row: 5;
     }
     .home-list > .sessions > .session-items {
@@ -908,7 +910,7 @@ kbd {
     }
 }
 
-.splash {
+.home-stage {
     display: none;
 }
 
@@ -919,7 +921,7 @@ kbd {
     .layout.home .home-list {
         display: none;
     }
-    .splash {
+    .home-stage {
         display: flex;
     }
     .topbar > .icon-button:first-child {
@@ -958,11 +960,12 @@ kbd {
     }
     :root[data-tiling="on"][data-focus="sidebar"] .sidebar,
     :root[data-tiling="on"][data-focus="browser-panel"] .browser,
+    :root[data-tiling="on"][data-focus="shelf-panel"] .shelf-tile,
     :root[data-tiling="on"][data-focus="files-panel"] .files-tile,
     :root[data-tiling="on"][data-focus="people-panel"] .people,
     :root[data-tiling="on"]:not([data-focus="sidebar"]):not([data-focus="browser-panel"]):not(
             [data-focus="files-panel"]
-        ):not([data-focus="people-panel"]):not([data-focus="peeks"])
+        ):not([data-focus="shelf-panel"]):not([data-focus="people-panel"]):not([data-focus="peeks"])
         .pane {
         border-color: var(--window-border-active);
         box-shadow: var(--window-ring);
@@ -4359,6 +4362,15 @@ pre.diff .del {
     color: var(--text);
 }
 
+/* Only some of several bots have it (Settings → Bots → More). */
+.chip.pick.mixed {
+    border-color: var(--accent-line);
+}
+
+.chip.pick.mixed > .chip-check {
+    opacity: 0.45;
+}
+
 .chip.pick.warn {
     border-color: var(--warn-line);
 }
@@ -4784,9 +4796,21 @@ fieldset.bot-sheet-fieldset {
     outline-offset: -1px;
 }
 
-.bot-model-trigger .icon {
+.bot-model-trigger > .icon {
     flex: none;
     color: #8a8a85;
+}
+
+.bot-model-trigger-meta {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+}
+
+.bot-model-trigger-meta .model-level {
+    color: var(--muted);
 }
 
 .bot-model-trigger-text {
@@ -6721,6 +6745,10 @@ fieldset.bot-sheet-fieldset {
     transition: background-color var(--t-hover) var(--ease-out);
 }
 
+.rail-brand.on {
+    color: var(--accent);
+}
+
 @media (hover: hover) {
     button.rail-brand:hover {
         background: var(--hover);
@@ -7259,11 +7287,61 @@ fieldset.bot-sheet-fieldset {
 .sidebar-head {
     display: flex;
     align-items: center;
+    gap: 8px;
     flex: none;
     height: calc(var(--head-h) + env(safe-area-inset-top));
     margin: 0 -12px 10px;
     padding: env(safe-area-inset-top) 16px 0;
     border-bottom: 1px solid var(--hair);
+}
+
+.sidebar-radar {
+    position: relative;
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 34px;
+    height: 32px;
+    border-radius: 8px;
+    color: var(--muted);
+    transition:
+        background-color var(--t-hover) var(--ease-out),
+        color var(--t-hover) var(--ease-out);
+}
+
+.sidebar-radar.on {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+@media (hover: hover) {
+    .sidebar-radar:not(.on):hover {
+        background: var(--hover);
+        color: var(--text);
+    }
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+    .sidebar-radar {
+        min-width: 44px;
+        min-height: 44px;
+    }
+}
+
+.sidebar-radar-badge {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    display: grid;
+    place-items: center;
+    border-radius: var(--r-pill);
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+    font: 600 10px / 1 var(--mono);
+    font-variant-numeric: tabular-nums;
 }
 
 /* The head starts the list, in the sidebar and the drawer, so its line meets the rail's. */
@@ -8787,202 +8865,57 @@ div.group-head {
     }
 }
 
-/* ─── The home screen on wide screens: a fastfetch for Nadi ─── */
+/* ─── Desktop Home stage (Radar or clean fallback when off) ─── */
 
-/* One centered column, 640px at most. */
-.splash {
+.home-stage,
+.home-fallback {
     flex: 1;
     min-height: 0;
-    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+.home-stage {
+    flex-direction: column;
+    overflow: hidden;
+}
+.home-fallback {
+    display: flex;
     align-items: center;
     justify-content: safe center;
-    flex-direction: column;
-    gap: 28px;
-    padding: 40px;
+    overflow-y: auto;
+    padding: 40px 24px;
 }
-
-.splash > * {
-    width: min(640px, 100%);
-    flex: none;
-}
-
-.fetch {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 36px;
-}
-
-/* The icon in pixels (`LOGO`), each a pair of full blocks: at this size the rows touch, as Pi's logo does. It blinks
- * three times as it comes, as a terminal's cursor does, then stays. */
-.fetch-logo {
-    margin: 0;
-    font: 26px / 1.15 var(--mono);
-    color: var(--brand);
-    /* Closes the hairline seams a font leaves between neighboring blocks. */
-    -webkit-text-stroke: 0.75px currentColor;
-    user-select: none;
-    animation:
-        popin 0.6s var(--ease-out) backwards,
-        cursor-blink 1.06s steps(1, end) 0.6s 3;
-}
-
-@keyframes cursor-blink {
-    50% {
-        opacity: 0;
-    }
-}
-
-.fetch-info {
-    flex: 1;
-    min-width: 260px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-}
-
-.fetch-info > * {
-    animation: rise-in 0.42s var(--ease-out) backwards;
-    animation-delay: calc(var(--i, 0) * 45ms + 120ms);
-}
-
-.fetch-title {
-    margin-bottom: 8px;
-    font: 600 15px var(--mono);
-    color: var(--text);
-}
-
-.fetch-title b {
-    color: var(--accent);
-}
-
-.fetch-row {
+.home-fallback-card {
     display: grid;
-    grid-template-columns: 84px minmax(0, 1fr);
-    gap: 12px;
-    margin: 0;
-    font-size: 13.5px;
-    line-height: 1.75;
+    gap: 14px;
+    width: min(460px, 100%);
+    padding: 24px;
+    border: 1px solid var(--hair);
+    border-radius: var(--r-card);
+    background: var(--card);
 }
-
-.fetch-row dt {
-    color: var(--muted);
-}
-
-.fetch-row dd {
+.home-fallback-title {
     margin: 0;
+    font: 600 18px / 1.25 var(--sans);
     color: var(--text);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
 }
-
-.fetch-colors {
-    display: flex;
-    gap: 6px;
-    margin-top: 10px;
+.home-fallback-card p {
+    margin: 0;
 }
-
-.fetch-colors span {
-    width: 16px;
-    height: 16px;
-    border-radius: var(--r-tag);
-    transition: transform var(--t-in) var(--ease-out);
-}
-
-@media (hover: hover) {
-    .fetch-colors span:hover {
-        transform: translateY(-3px);
-    }
-}
-
-/* New session, the launcher, and Appearance: 38px buttons, set in full here. */
-.splash-actions {
+.home-fallback-actions {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    animation: rise-in 0.5s var(--ease-out) 0.45s backwards;
 }
-
-/* The shared button roles (design.md); only the gap for the key's name is the splash's own. */
-.splash-actions .button {
+.home-fallback-actions .button {
     gap: 8px;
 }
-
-/* The key's name, in mono beside the label. */
-.splash-actions .button kbd {
+.home-fallback-actions .button kbd {
     min-width: 0;
     height: auto;
     padding: 0;
     border: 0;
     background: none;
     font: 400 11px var(--mono);
-    color: var(--faint);
-    opacity: 1;
-}
-
-.splash-actions .button.primary kbd {
-    color: inherit;
-    opacity: 0.7;
-}
-
-/* Jump back in: a row per recent session, numbered as Alt+1…9 number them. */
-.splash-recent {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    animation: rise-in 0.5s var(--ease-out) 0.55s backwards;
-}
-
-.splash-heading {
-    padding: 0 4px 6px;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--muted);
-}
-
-.splash-row {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    height: 40px;
-    padding: 0 12px;
-    border-radius: var(--r-control);
-    text-align: left;
-    transition: background-color var(--t-hover) var(--ease-out);
-}
-
-@media (hover: hover) {
-    .splash-row:hover {
-        background: var(--hover);
-    }
-}
-
-.splash-key {
-    flex: none;
-    width: 20px;
-    height: 20px;
-    display: grid;
-    place-items: center;
-    border: 1px solid var(--hair-2);
-    border-radius: calc(var(--r-tag) + 1px);
-    font: 11px / 1 var(--mono);
-    color: var(--muted);
-}
-
-.splash-title {
-    flex: 1;
-    min-width: 0;
-    font-size: 14px;
-    color: var(--text);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.splash-meta {
-    flex: none;
-    font: 11.5px var(--mono);
     color: var(--faint);
 }
 
@@ -9846,6 +9779,21 @@ input[type="checkbox"]:checked::before {
     opacity: 1;
 }
 
+/* Select all while only some rows are ticked: a dash on the accent fill. */
+input[type="checkbox"]:indeterminate {
+    border-color: var(--accent-fill);
+    background: var(--accent-fill);
+}
+
+input[type="checkbox"]:indeterminate::before {
+    width: 8px;
+    height: 0;
+    margin-top: 0;
+    border-width: 0 0 1.5px;
+    transform: none;
+    opacity: 1;
+}
+
 input[type="checkbox"]:disabled {
     opacity: 0.5;
     cursor: default;
@@ -9993,6 +9941,201 @@ input[type="checkbox"]:disabled {
 .segmented button.on {
     background: var(--raised);
     color: var(--text);
+}
+
+/* A section head or setting title led by its icon (Notifications sections, Proactivity). */
+.icon-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.proactivity-levels button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.bot-proactivity-model {
+    margin-top: 4px;
+}
+
+/* Settings → Bots (design.md, Bots page): a sticky selection bar of fixed height, then one row per bot. */
+.bots-bar {
+    container: bots-bar / inline-size;
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+        "all more"
+        "controls controls";
+    align-items: center;
+    gap: 6px 12px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--hair);
+    background: var(--bg);
+}
+
+.bots-bar-all {
+    grid-area: all;
+}
+
+.bots-bar > .button {
+    grid-area: more;
+}
+
+.bots-count {
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.bots-bar-controls {
+    grid-area: controls;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+}
+
+.bots-bar-controls .proactivity-levels {
+    flex: none;
+    flex-wrap: nowrap;
+}
+
+.bots-bar-controls .proactivity-levels button {
+    min-height: calc(var(--control-h-sm) - 6px);
+}
+
+.bots-list {
+    container: bots-list / inline-size;
+    display: grid;
+}
+
+.bots-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+        "who actions"
+        "settings settings";
+    align-items: center;
+    gap: 4px 12px;
+    padding: 10px 0;
+}
+
+.bots-row + .bots-row {
+    border-top: 1px solid var(--hair);
+}
+
+.bots-row-who {
+    grid-area: who;
+}
+
+.bots-row-name {
+    display: grid;
+    min-width: 0;
+}
+
+.bots-row-name strong {
+    color: var(--text);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.bots-line {
+    font-size: 11.5px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.bots-row-settings {
+    grid-area: settings;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.bots-row-level {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+}
+
+.bots-row-actions {
+    grid-area: actions;
+    display: flex;
+    gap: 2px;
+}
+
+.bots-row-actions .icon-button {
+    width: var(--ib-row);
+    height: var(--ib-row);
+}
+
+/* A chip and a segmented share a line, so they share one height. */
+.bots-bar-controls .model-chip,
+.bots-row-settings .model-chip {
+    justify-self: start;
+    min-width: 0;
+    max-width: 100%;
+    height: var(--control-h-sm);
+}
+
+@container bots-bar (min-width: 600px) {
+    .bots-bar {
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        grid-template-areas: "all controls more";
+    }
+
+    .bots-bar-controls {
+        justify-content: flex-start;
+        gap: 12px;
+    }
+}
+
+@container bots-bar (max-width: 599px) {
+    .proactivity-word {
+        display: none;
+    }
+}
+
+@container bots-list (min-width: 600px) {
+    .bots-row {
+        grid-template-columns: minmax(0, 1fr) auto auto;
+        grid-template-areas: "who settings actions";
+    }
+
+    .bots-row-settings {
+        grid-template-columns: 200px 5.5em;
+    }
+}
+
+/* A switch whose ticked bots differ (More): "Mixed" after its words until it is set. */
+.bots-mixed .switch-line-text::after {
+    content: "Mixed";
+    color: var(--muted);
+    font-size: 12px;
+}
+
+/* Noise filter: short fields sit in the line of their words ("22:00 to 08:00"), not as full-width bars. */
+.noise-filter input {
+    width: 7.5em;
+    margin-block: 2px;
+}
+
+.noise-filter input[data-setting="dailyCap"] {
+    width: 4.5em;
+    text-align: center;
+}
+
+.icon-title > .icon {
+    flex: none;
 }
 
 /*
@@ -10714,55 +10857,24 @@ input[type="checkbox"]:disabled {
     border-bottom: 1px solid var(--hair);
 }
 
-.artifact-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
+/* The tab row stays put while cards, artifacts, pins and notes scroll. */
+.shelf-tile > .tabs {
+    flex: none;
+    margin: 0;
 }
 
-.artifact-card {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    overflow: hidden;
-    border: 1px solid var(--hair);
-    border-radius: var(--r-window);
-    text-align: left;
+.shelf-panel > * {
+    flex-shrink: 0;
 }
 
-@media (hover: hover) {
-    .artifact-card:hover {
-        border-color: var(--accent-line);
-    }
-}
-
-.artifact-cover {
-    height: 120px;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    align-items: center;
-    gap: 8px;
-    background: var(--card);
-    color: var(--faint);
-    font: 11px var(--mono);
-}
-
-.artifact-info {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    width: 100%;
-    padding: 10px 12px;
-    overflow-wrap: anywhere;
-}
-
-.artifact-name {
-    color: var(--text);
-    font-size: 13.5px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+.shelf-panel {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 16px max(16px, env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom))
+        max(16px, env(safe-area-inset-left));
+    background: var(--panel);
 }
 
 .message-actions > .group-title {
@@ -14360,7 +14472,7 @@ textarea.notes {
 
 @media (pointer: coarse) {
     .search-keys,
-    .splash-actions kbd,
+    .home-fallback-actions kbd,
     .launcher-item .hint kbd {
         display: none;
     }
@@ -14423,6 +14535,7 @@ textarea.notes {
     border-bottom: 1px solid var(--hair);
 }
 
+.shelf-tile .panel-tabs h2,
 .people-head h2 {
     margin: 0;
     color: var(--text);
@@ -16007,6 +16120,7 @@ textarea.notes {
 /* ─── Files tile ───────────────────────────────────────────── */
 
 /* Phones and narrow windows: over the conversation, as the Browser panel is. Wide screens: a window beside it. */
+.shelf-tile,
 .files-tile {
     position: fixed;
     inset: 0;
@@ -16023,7 +16137,7 @@ textarea.notes {
 
 /* Over the conversation, below 1100px: no frame of its own. */
 @media (max-width: 1099px) {
-    :root[data-tiling="on"] .files-tile.window {
+    :root[data-tiling="on"] :is(.files-tile, .shelf-tile).window {
         border: 0;
         border-radius: 0;
         box-shadow: none;
@@ -16031,16 +16145,23 @@ textarea.notes {
 }
 
 @media (min-width: 1100px) {
+    .layout.shelving .shelf-tile,
     .layout.filing .files-tile {
         position: relative;
         inset: auto;
         z-index: auto;
-        flex: 0 0 var(--files-w, 44%);
         max-width: calc(100% - 440px);
         height: 100dvh;
         border-left: 1px solid var(--hair);
         animation-delay: 90ms;
     }
+    .layout.filing .files-tile {
+        flex: 0 0 var(--files-w, 44%);
+    }
+    .layout.shelving .shelf-tile {
+        flex-basis: var(--shelf-w, clamp(380px, 38vw, 540px));
+    }
+    :root[data-tiling="on"] .layout.shelving .shelf-tile,
     :root[data-tiling="on"] .layout.filing .files-tile {
         height: auto;
     }
@@ -18458,7 +18579,7 @@ textarea.notes {
 }
 
 /* Focus lands on the whole tile or panel where it covers the conversation: no ring around the screen. */
-.layout > :is(.files-tile, .browser):focus-visible {
+.layout > :is(.files-tile, .shelf-tile, .browser):focus-visible {
     outline: none;
 }
 
@@ -18468,10 +18589,12 @@ textarea.notes {
  */
 @media (max-width: 1099px) {
     /* Past the tiled windows' pop-in, which would otherwise win. */
+    :root .layout > .shelf-tile.window,
     :root .layout > .files-tile.window,
     :root .layout > .browser.window {
         animation: push-in 0.36s var(--ease-out);
     }
+    :root .layout > .shelf-tile.window.leaving,
     :root .layout > .files-tile.window.leaving,
     :root .layout > .browser.window.leaving {
         animation: push-out 0.24s var(--ease-in-out) forwards;
@@ -24651,9 +24774,13 @@ pre.gallery-code {
     width: 100%;
     gap: 4px;
 }
+.routine-latest-run,
 .routine-older-runs {
     flex-basis: 100%;
     min-width: 0;
+}
+.routine-latest-run > .routine-run-link {
+    border-top: 1px solid var(--hair);
 }
 .routine-row-specs:empty {
     display: none;
@@ -27524,6 +27651,98 @@ pre.gallery-code {
     color: var(--muted);
 }
 
+.download-toast {
+    align-items: center;
+    padding: 10px 8px 10px 14px;
+    gap: 8px;
+}
+
+.download-toast::after {
+    display: none;
+}
+
+.download-toast .notice-mark {
+    margin-top: 0;
+}
+
+.download-toast-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.download-toast-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+}
+
+.download-toast-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.download-toast-pct,
+.download-toast-meta {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--muted);
+}
+
+.download-toast-pct {
+    flex: none;
+    font-variant-numeric: tabular-nums;
+}
+
+.download-toast-bar {
+    position: relative;
+    height: 3px;
+    margin-top: 2px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--level) 18%, transparent);
+    overflow: hidden;
+}
+
+.download-toast-bar > span {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--level);
+    transition: width 0.1s linear;
+}
+
+.download-toast-bar.indeterminate > span {
+    width: 38%;
+    animation: download-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes download-slide {
+    0% {
+        transform: translateX(-100%);
+    }
+
+    100% {
+        transform: translateX(300%);
+    }
+}
+
+.download-toast-cta {
+    flex: none;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
 /* ─── Bot Workspace Portada & Bot Flight ─────────────────────── */
 
 .bw-portada {
@@ -27751,6 +27970,18 @@ pre.gallery-code {
 
     .bw-card.is-infinite:hover {
         background: color-mix(in srgb, var(--accent) 9%, var(--card));
+    }
+
+    .bw-card.bw-vitals-bar[data-navigable="true"]:hover {
+        background: color-mix(in srgb, var(--accent) 9%, var(--card));
+        border-color: var(--accent-line);
+        border-left-color: var(--accent);
+    }
+
+    .bw-card.bw-vitals-bar[data-navigable="false"]:hover {
+        background: var(--bw-resting-gradient);
+        border-color: var(--accent-line);
+        border-left-color: var(--accent);
     }
 }
 
@@ -29286,11 +29517,12 @@ pre.gallery-code {
     padding: 11px 12px;
     border-color: var(--accent-line);
     border-left: 3px solid var(--accent);
-    background: linear-gradient(
+    --bw-resting-gradient: linear-gradient(
         135deg,
         color-mix(in srgb, var(--accent) 10%, var(--card)),
         var(--card) 68%
     );
+    background: var(--bw-resting-gradient);
 }
 
 .bw-infinite-head {
@@ -29353,6 +29585,78 @@ pre.gallery-code {
 .bw-infinite-empty {
     color: var(--muted);
     font-size: 12px;
+}
+
+.bw-vitals-bar {
+    flex-direction: row;
+    align-items: center;
+    padding: 6px 12px;
+    min-height: 40px;
+}
+
+.bw-vitals-bar[data-navigable="false"] {
+    cursor: default;
+}
+
+.bw-vitals-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+}
+
+.bw-vitals-lead {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.bw-vitals-glyph {
+    flex: none;
+    color: var(--accent);
+}
+
+.bw-vitals-label {
+    font-weight: 600;
+    font-size: 12.5px;
+    color: var(--text);
+    white-space: nowrap;
+}
+
+.bw-vitals-bar .vitals-pill {
+    font-size: 10.5px;
+    line-height: 15px;
+    padding: 0 5px;
+}
+
+.bw-vitals-middle {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.bw-vitals-actions {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: auto;
+}
+
+.bw-vitals-btn {
+    width: 28px;
+    height: 28px;
+    color: var(--muted);
+}
+
+.bw-vitals-btn.pinned {
+    color: var(--accent);
 }
 
 .bw-pinned-rail {
@@ -31032,6 +31336,7 @@ body:has(.scratch-sheet) .overlay:is([data-for="sheet"], .pop-overlay) {
 
 @media (min-width: 1100px) {
     /* In multi-pane mode, right-hand tools float over the right edge so splits keep their width. */
+    .layout.multi-pane.shelving > .shelf-tile,
     .layout.multi-pane.filing > .files-tile,
     .layout.multi-pane.browsing:not(.browser-page) > .browser,
     .layout.multi-pane.looking > .look-panel,
@@ -31047,6 +31352,10 @@ body:has(.scratch-sheet) .overlay:is([data-for="sheet"], .pop-overlay) {
         border: 1px solid var(--line);
         border-radius: var(--r-sheet);
         box-shadow: var(--shadow);
+    }
+
+    .layout.multi-pane.shelving > .shelf-tile {
+        width: var(--shelf-w, clamp(380px, 38vw, 540px));
     }
 
     .layout.multi-pane.filing > .files-tile {
@@ -31198,4 +31507,132 @@ body:has(.scratch-sheet) .overlay:is([data-for="sheet"], .pop-overlay) {
     inset: 2px 2px auto 2px;
     height: 32px;
     border-radius: var(--r-control);
+}
+
+/* Vitals: full-height owner-only sidebar pane (4th tab in PaneTabs). */
+.vitals-pane {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+}
+
+.section-fold > .icon.vitals-icon {
+    transform: none;
+    color: var(--accent);
+}
+
+.vitals-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-bottom: 8px;
+}
+
+.vitals-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 4px;
+    border-radius: var(--r-row);
+}
+
+.vitals-row-main,
+.vitals-row-head,
+.vitals-row-meta {
+    min-width: 0;
+}
+
+.vitals-row-meta {
+    flex-wrap: wrap;
+}
+
+.vitals-row-head,
+.vitals-row-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.vitals-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+    font-weight: 600;
+}
+
+.vitals-pill {
+    flex: none;
+    padding: 0 6px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-pill);
+    font-size: 11px;
+    line-height: 18px;
+    color: var(--muted);
+}
+
+.vitals-summary {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--muted);
+}
+
+.vitals-actions {
+    display: flex;
+    gap: 2px;
+}
+
+.vitals-action {
+    width: var(--ib-row);
+    height: var(--ib-row);
+    color: var(--muted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .vitals-action:not(:disabled):hover {
+        color: var(--text);
+    }
+}
+
+.vitals-action.pinned,
+.bw-row-btn.pinned,
+.routine-row-pin.pinned {
+    color: var(--accent);
+}
+
+.routine-row-head-actions {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.routine-row-pin {
+    width: var(--ib-row);
+    height: var(--ib-row);
+}
+
+.routine-page-pin.on {
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.sidebar-pulse-icon {
+    flex: none;
+    color: var(--accent);
+}
+
+.sidebar-pulse-row .profile-chat-main:disabled {
+    cursor: default;
+    opacity: 0.72;
 }

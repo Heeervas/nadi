@@ -72,6 +72,7 @@ test("every bundled tool has a picker group or a documented exception", async (t
         "nadi-feedback.ts",
         "nadi-image.ts",
         "nadi-mcp.ts",
+        "nadi-radar.ts",
         "nadi-samskara.ts",
         "nadi-skill-organize.ts",
         "nadi-tools-ui.ts",

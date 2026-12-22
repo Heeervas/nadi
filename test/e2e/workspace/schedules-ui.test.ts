@@ -154,6 +154,20 @@ test("the Schedules sheet says how often a repeat skipped its time", real, async
         ),
         /Skipped 2 times, last .*: its last message still waits in the queue/,
     );
+    await app.harness.commit(async (tx) => {
+        const item = (await tx.doc(ScheduleDoc, id)).items[repeat.id]!;
+
+        item.skipped = 3;
+        item.skipReason = "this session reached its $1.00 spend limit";
+    }, context);
+    await until(
+        () =>
+            inPage<boolean>(`
+            const line = document.querySelector('[data-part="schedule-skipped"]').textContent;
+            return JSON.stringify(line.includes("Skipped 3 times") && line.includes("$1.00 spend limit"));
+        `),
+        "the latest spend skip to replace the queue reason",
+    );
 });
 
 test(

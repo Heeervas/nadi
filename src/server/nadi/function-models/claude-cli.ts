@@ -16,7 +16,9 @@
  * Claude often calls Nadi's tools as if they were its
  * own, which Claude Code refuses ("No such tool available"): such calls are taken as the answer, as if Claude had given
  * them in its JSON (`directCalls`). Built on pi-ai's scripted provider, which
- * streams a whole answer once it is there. `NADI_CLAUDE_CLI` (legacy fallback `NOID_CLAUDE_CLI`) names
+ * streams a whole answer once `claude` has exited; its text goes out before that, as soon as Claude Code prints the
+ * result (`earlyText`). Never sooner: with a JSON schema Claude Code may refuse an answer and ask again, so text seen
+ * before the result can be text that is dropped. `NADI_CLAUDE_CLI` (legacy fallback `NOID_CLAUDE_CLI`) names
  * the executable or `off`; with neither set, use `claude` on PATH.
  */
 import { type ChildProcess, spawn } from "node:child_process";
@@ -34,9 +36,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
-    createAssistantMessageEventStream,
     type AssistantMessage,
-    type AssistantMessageEventStream,
     type Message,
     type Model,
     type SimpleStreamOptions,
@@ -51,6 +51,7 @@ import {
     fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
 import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
+import { forward, type PrintedLine, type Slot, stdoutLines } from "./claude-cli-stream.ts";
 
 export const CLAUDE_CLI_PROVIDER = "claude-code";
 
@@ -1084,7 +1085,7 @@ type Used = {
     advisor?: UsageCounts;
     /** Usage came from a stopped run's assistant events, or no result arrived before the stop. */
     partial?: true;
-    limit?: { status?: string; isUsingOverage?: boolean };
+    limit?: PrintedLine["rate_limit_info"];
 };
 
 /** What `ask` resolves with: Claude Code's result, or how it ended without one. */
@@ -1152,14 +1153,6 @@ function addAdvisorIterations(into: Required<UsageCounts>, iterations: unknown):
 
     return found;
 }
-
-type PrintedLine = {
-    type?: string;
-    message?: { id?: unknown; usage?: unknown };
-    usage?: unknown;
-    modelUsage?: unknown;
-    rate_limit_info?: Used["limit"];
-};
 
 function usageTotal(counts: UsageCounts): number {
     return (
@@ -1335,6 +1328,13 @@ function usageLine(model: string, sent: Sent | undefined, asked: Asked): string 
     return [`Claude Code ${model} (${label}): ${body}`, ...advisor, ...limit].join(", ");
 }
 
+/** The text of a printed result, which is final: what `answerOf` will say once `claude` exits. */
+function earlyText(result: PrintedLine): string | undefined {
+    const text = answerOf(result as Asked).content.find((block) => block.type === "text");
+
+    return text?.type === "text" ? text.text : undefined;
+}
+
 /** Prepare the per-run folder, isolated TMPDIR, prompt file, CLI flags and child environment. */
 function prepareRun(
     model: string,
@@ -1386,14 +1386,15 @@ function prepareRun(
 
 /**
  * Ask `claude -p` once; resolves with its final result. Stopping the run (`signal`) stops it. On a kept session
- * (`sent`) it begins or resumes that session in the session's folder; without one it keeps nothing.
+ * (`sent`) it begins or resumes that session in the session's folder; without one it keeps nothing. `onText` gets the
+ * answer's text once the result is printed, before `claude` exits.
  */
 function ask(
     binary: string,
     model: string,
     effort: string | undefined,
     rendered: ReturnType<typeof render>,
-    signal: AbortSignal | undefined,
+    { signal, onText }: { signal?: AbortSignal; onText?: (text: string) => void },
     sent?: Sent,
 ): Promise<Asked> {
     if (signal?.aborted === true) {
@@ -1414,12 +1415,9 @@ function ask(
                 detached: true,
             },
         );
-        let out = "";
         let err = "";
         let timedOut = false;
-        /** What it printed so far, a line each, and the harness's tools Claude called as its own, once seen. */
-        const events: StreamEvent[] = [];
-        let partial = "";
+        /** The harness's tools Claude called as its own, once seen. */
         let direct: ReturnType<typeof directCalls>;
         let checkpoint: DirectCheckpoint | undefined;
         let killer: NodeJS.Timeout | undefined;
@@ -1434,42 +1432,39 @@ function ask(
             stop();
         }, TIMEOUT_MS);
 
-        running.add(child);
-        signal?.addEventListener("abort", stop);
-        child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-            out += chunk;
-
-            if (direct !== undefined || timedOut) {
+        const out = stdoutLines((line) => {
+            // Lines after this still count for usage, but say nothing of the answer.
+            if (direct !== undefined || timedOut || signal?.aborted === true) {
                 return;
             }
 
-            const lines = (partial + chunk).split("\n");
+            if (line.type === "result") {
+                const text = earlyText(line);
 
-            partial = lines.pop() ?? "";
-
-            for (const line of lines) {
-                try {
-                    events.push(JSON.parse(line) as StreamEvent);
-                } catch {
-                    continue;
+                if (text !== undefined) {
+                    onText?.(text);
                 }
 
-                // Calls Claude Code refused are the answer: nothing it says after them is needed.
-                direct ??= directCalls(events, rendered.tools);
+                return;
+            }
 
-                if (direct !== undefined) {
-                    checkpoint = directCallCheckpoint(events);
-                    stop();
+            // Calls Claude Code refused are the answer: nothing it says after them is needed.
+            direct = directCalls(out.printed, rendered.tools);
 
-                    return;
-                }
+            if (direct !== undefined) {
+                checkpoint = directCallCheckpoint(out.printed);
+                stop();
             }
         });
+
+        running.add(child);
+        signal?.addEventListener("abort", stop);
+        child.stdout.setEncoding("utf8").on("data", out.push);
         child.stderr
             .setEncoding("utf8")
             .on("data", (chunk: string) => (err = (err + chunk).slice(-2000)));
         child.on("error", (error) => {
-            out = "";
+            out.clear();
             err = error.message;
         });
         child.on("close", () => {
@@ -1482,15 +1477,11 @@ function ask(
                 rmSync(home, { recursive: true, force: true });
             }
 
-            // Parse every JSON line printed so far, even when Nadi stopped `claude` early: assistant events carry
+            // Every JSON line printed so far counts, even when Nadi stopped `claude` early: assistant events carry
             // partial usage, advisor iterations and rate-limit state before the final result arrives.
-            const printed = out.split("\n").flatMap((line) => {
-                try {
-                    return [JSON.parse(line) as PrintedLine];
-                } catch {
-                    return [];
-                }
-            });
+            out.end();
+
+            const { printed } = out;
             const result = printed.findLast((line) => line.type === "result") as Asked | undefined;
 
             if (signal?.aborted === true) {
@@ -1531,7 +1522,7 @@ function ask(
                 result === undefined
                     ? {
                           is_error: true,
-                          result: err.trim() || out.trim() || "no answer",
+                          result: err.trim() || out.raw().trim() || "no answer",
                           ...used,
                           ...unanswered,
                       }
@@ -1573,59 +1564,6 @@ export async function claudeBinary(
     });
 }
 
-/** Forward a faux stream, replacing its estimated usage with Claude's real usage when one arrived. */
-function forwardWithUsage(
-    model: Model<string>,
-    inner: AssistantMessageEventStream,
-    slot: { usage?: Usage },
-): AssistantMessageEventStream {
-    const outer = createAssistantMessageEventStream();
-    const patch = (message: AssistantMessage): AssistantMessage =>
-        slot.usage === undefined ? message : { ...message, usage: slot.usage };
-
-    void (async () => {
-        try {
-            for await (const event of inner) {
-                if (event.type === "done") {
-                    outer.push({ ...event, message: patch(event.message) });
-                } else if (event.type === "error") {
-                    outer.push({ ...event, error: patch(event.error) });
-                } else if ("partial" in event) {
-                    outer.push({ ...event, partial: patch(event.partial) });
-                } else {
-                    outer.push(event);
-                }
-            }
-
-            outer.end(patch(await inner.result()));
-        } catch (error) {
-            const message: AssistantMessage = {
-                role: "assistant",
-                content: [],
-                api: model.api,
-                provider: model.provider,
-                model: model.id,
-                usage: slot.usage ?? {
-                    input: 0,
-                    output: 0,
-                    cacheRead: 0,
-                    cacheWrite: 0,
-                    totalTokens: 0,
-                    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-                },
-                stopReason: "error",
-                errorMessage: String(error),
-                timestamp: Date.now(),
-            };
-
-            outer.push({ type: "error", reason: "error", error: message });
-            outer.end(message);
-        }
-    })();
-
-    return outer;
-}
-
 /**
  * The provider: Claude models through `binary`. `log` gets each request's real usage, a line each; `saved` is where
  * Claude Code saves its sessions; `windowLimit` reads the owner's `claudeCodeWindow` limit (0 = automatic);
@@ -1639,7 +1577,7 @@ export function claudeCliProvider(
     onWindowChange?: () => void,
 ) {
     const reportedWindows = new Map<string, number>();
-    const pendingUsage = new WeakMap<object, { usage?: Usage }>();
+    const pendingSlots = new WeakMap<object, Slot>();
 
     const effectiveWindow = (modelId: string): number => {
         const configured = windowLimit?.() ?? 0;
@@ -1706,7 +1644,10 @@ export function claudeCliProvider(
             key === undefined || meta === undefined
                 ? undefined
                 : sessionFor(key, meta, rendered, saved);
-        let result = await ask(binary, model.id, effort, rendered, options?.signal, sent);
+        const slot = options === undefined ? undefined : pendingSlots.get(options);
+        const listener = { signal: options?.signal, onText: slot?.onText };
+        const run = () => ask(binary, model.id, effort, rendered, listener, sent);
+        let result = await run();
 
         // A session that could not be resumed (what Claude Code saved for it is gone) asked Claude nothing: log that
         // attempt and ask once more, on a new session.
@@ -1719,7 +1660,7 @@ export function claudeCliProvider(
             log?.(usageLine(model.id, sent, result));
             forget(key);
             sent = sessionFor(key, meta, rendered, saved, undefined, "lost by Claude Code");
-            result = await ask(binary, model.id, effort, rendered, options?.signal, sent);
+            result = await run();
         }
 
         if (
@@ -1734,8 +1675,6 @@ export function claudeCliProvider(
                 onWindowChange?.();
             }
         }
-
-        const slot = options === undefined ? undefined : pendingUsage.get(options);
 
         if (slot !== undefined && result.contextUsage !== undefined) {
             slot.usage = result.contextUsage;
@@ -1781,32 +1720,28 @@ export function claudeCliProvider(
     const baseStreamSimple = provider.provider.streamSimple;
 
     const tag = <O extends object | undefined>(options: O) => {
-        const slot: { usage?: Usage } = {};
+        const slot: Slot = {};
         const tagged = { ...options } as NonNullable<O>;
 
-        pendingUsage.set(tagged, slot);
+        pendingSlots.set(tagged, slot);
 
         return { slot, tagged };
     };
 
     provider.setResponses(Array.from({ length: QUEUED }, () => respond));
     // The faux provider is named by its id; Providers shows this name. Wrap stream methods so Claude's real usage
-    // replaces faux's character estimate whenever Claude Code reported one.
+    // replaces faux's character estimate whenever Claude Code reported one, and its text goes out early.
     Object.assign(provider.provider, {
         name: "Claude Code",
         stream: ((requestModel, context, options) => {
             const { slot, tagged } = tag(options);
 
-            return forwardWithUsage(requestModel, baseStream(requestModel, context, tagged), slot);
+            return forward(requestModel, baseStream(requestModel, context, tagged), slot);
         }) as typeof baseStream,
         streamSimple: ((requestModel, context, options) => {
             const { slot, tagged } = tag(options);
 
-            return forwardWithUsage(
-                requestModel,
-                baseStreamSimple(requestModel, context, tagged),
-                slot,
-            );
+            return forward(requestModel, baseStreamSimple(requestModel, context, tagged), slot);
         }) as typeof baseStreamSimple,
     });
 

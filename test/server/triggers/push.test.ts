@@ -7,7 +7,7 @@ import {
     randomBytes,
     verify,
 } from "node:crypto";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -101,6 +101,9 @@ function browser(): { keys: PushKeys; privateKey: Buffer } {
         privateKey: ecdh.getPrivateKey(),
     };
 }
+
+/** A fake app's view: nobody watching. */
+const unwatched = { watching: () => false };
 
 test("encryptPayload matches the RFC 8291 example byte for byte", () => {
     const body = encryptPayload(
@@ -388,7 +391,7 @@ test("the this-device test cannot be rescued by another device or send to an uno
         access: { url: "https://noid.example.test" },
         config: { userById: () => ({ id: "u1" }) },
         canSee: () => true,
-        watching: () => false,
+        ...unwatched,
     };
     const server = createServer((request, response) => {
         void pushRoutes(
@@ -485,7 +488,7 @@ test("Group push notifications route to /?group=<id>, stay open-only for cards, 
             userById: (id: string) => (id === ownerUser.id ? ownerUser : undefined),
         },
         canSee: (_user: typeof ownerUser, id: number) => id === 17,
-        watching: () => false,
+        ...unwatched,
         watchingGroup: (userId: string, groupId: string) =>
             userId === ownerUser.id && activeGroup === groupId,
         rootOf: (id: number) => id,
@@ -591,4 +594,34 @@ test("Group push notifications route to /?group=<id>, stay open-only for cards, 
         undefined,
         "private Host approval is open-only too",
     );
+});
+
+test("push prefs: subagent pushes are off by default and old stored prefs keep their meaning", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "nadi-push-prefs-"));
+    const file = join(directory, "push.json");
+
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    new PushStore(directory).subscriptions("u1");
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+
+    // Prefs stored before the new switches: `done: false` also covered routine results and failures.
+    saved.prefs = { old: { done: false }, fresh: {} };
+    writeFileSync(file, JSON.stringify(saved));
+    const store = new PushStore(directory);
+    const off = { subagent: false, routine: false, failure: false };
+
+    assert.deepEqual(store.prefs("old"), { ...store.prefs("fresh"), done: false, ...off });
+    assert.equal(store.prefs("fresh").subagent, false);
+    assert.equal(store.prefs("fresh").failure, true);
+    // Turning only Replies off under the new switches leaves routines and failures on, also after a reopen.
+    store.setPrefs("fresh", { done: false, bogus: true, subagent: "yes" });
+    assert.deepEqual(new PushStore(directory).prefs("fresh"), {
+        done: false,
+        approval: true,
+        chat: true,
+        mention: true,
+        subagent: false,
+        routine: true,
+        failure: true,
+    });
 });

@@ -366,12 +366,16 @@ export class McpManager {
     }
 
     /** Observation pins never infer read access from an operation's name. */
-    async programRead(tool: string, ctx: Context, write = false) {
+    #readCatalogDocs(ctx: Context, tx?: Tx) {
         const h = this.#options.harness();
-        const [settings, catalog] = await Promise.all([
-            h.snapshot(McpServersDoc, ctx),
-            h.snapshot(McpCatalogDoc, ctx),
-        ]);
+
+        return tx !== undefined
+            ? Promise.all([tx.doc(McpServersDoc), tx.doc(McpCatalogDoc)])
+            : Promise.all([h.snapshot(McpServersDoc, ctx), h.snapshot(McpCatalogDoc, ctx)]);
+    }
+
+    async programRead(tool: string, ctx: Context, write = false, tx?: Tx) {
+        const [settings, catalog] = await this.#readCatalogDocs(ctx, tx);
         const target = this.#targets.get(tool);
 
         if (!this.isEnabled() || !target || target.unavailable) {

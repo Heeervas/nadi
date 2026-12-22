@@ -26,6 +26,9 @@ export function copyImageRecipe(destination: string) {
 
             mkdirSync(dirname(path), { recursive: true });
             writeFileSync(path, bytes, { mode });
+        } else if (name.startsWith("src/")) {
+            mkdirSync(dirname(join(destination, name)), { recursive: true });
+            writeFileSync(join(destination, name), bytes, { mode });
         }
     }
 

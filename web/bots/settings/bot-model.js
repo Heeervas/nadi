@@ -5,6 +5,7 @@ import {
     modelKey,
     ModelPickerList,
     ModelScopeToggle,
+    THINKING_ORDER,
     useModelPicker,
 } from "../../models/model-picker.js";
 import { ModelSelectionControls } from "../../models/model.js";
@@ -14,10 +15,82 @@ import { html, Icon } from "../../shell/ui.js";
 
 export { modelKey };
 
+function TriggerMeta({ thinking, effectiveSpeed }) {
+    const fast = effectiveSpeed === "fast";
+
+    return (
+        (thinking || fast) &&
+        html`<span class="bot-model-trigger-meta">
+            ${thinking && html`<span class="model-level mono">${thinking}</span>`}
+            ${
+                fast &&
+                html`<span class="model-fast-badge" aria-hidden="true">
+                    <${Icon} name="bolt" size=${12} /><span class="model-fast-label">Fast</span>
+                </span>`
+            }
+        </span>`
+    );
+}
+
+/** Full-width model picker trigger button matching `.field select` (design.md). */
+export function ModelPickerTrigger({
+    models,
+    value,
+    defaultLabel = "Use default model",
+    defaultHint = null,
+    thinking = null,
+    effectiveSpeed = "normal",
+    label = "Model",
+    setting,
+    disabled = false,
+    triggerRef,
+    onOpen,
+}) {
+    const selected =
+        typeof value === "string" && value !== ""
+            ? models.find((item) => modelKey(item) === value)
+            : null;
+
+    return html`<button
+        type="button"
+        class="bot-model-trigger"
+        aria-label=${label}
+        data-setting=${setting}
+        disabled=${disabled}
+        ref=${triggerRef}
+        onClick=${onOpen}
+    >
+        ${
+            value === false
+                ? html`<span class="bot-model-trigger-text muted">Mixed</span>`
+                : value === null || value === ""
+                  ? html`<span class="bot-model-trigger-text">
+                        <span class="bot-model-trigger-name muted">${defaultLabel}</span>
+                        ${
+                            defaultHint &&
+                            html`<span class="bot-model-trigger-id mono">${defaultHint}</span>`
+                        }
+                    </span>`
+                  : selected
+                    ? html`<span class="bot-model-trigger-text">
+                          <span class="bot-model-trigger-name">${selected.name}</span>
+                          <span class="bot-model-trigger-id mono">${value}</span>
+                      </span>`
+                    : html`<span class="bot-model-trigger-text mono">
+                          ${value} (unavailable)
+                      </span>`
+        }
+        <${TriggerMeta} thinking=${thinking} effectiveSpeed=${effectiveSpeed} />
+        <${Icon} name="chevron" size=${14} />
+    </button>`;
+}
+
+/** `current` false: the bots it is for run different models, so no row (not even the default) is ticked. */
 export function BotModelPickerModal({
     models,
     current,
     allowDefault = true,
+    defaultLabel = "Use default model",
     returnFocusTo,
     onPick,
     onClose,
@@ -26,8 +99,9 @@ export function BotModelPickerModal({
 }) {
     const picker = useModelPicker({
         models,
-        currentKey: current,
+        currentKey: current || null,
         allowDefault,
+        defaultLabel,
         sortByCurrent: Boolean(controls),
         skipSignIn: true,
         initialShowAll: "missing-current",
@@ -87,15 +161,12 @@ export function BotModelPickerModal({
                 modelsCount=${models.length}
                 shown=${picker.shown}
                 showDefault=${picker.showDefault}
+                defaultLabel=${defaultLabel}
                 query=${picker.query}
                 currentKey=${current}
                 activeKey=${picker.activeKey}
-                variant="sheet"
-                subFormat="key"
-                disableSignIn=${true}
-                listRef=${listRef}
-                keyedRef=${picker.keyed}
-                tabIndex=${0}
+                variant="sheet" subFormat="key" disableSignIn=${true}
+                listRef=${listRef} keyedRef=${picker.keyed} tabIndex=${0}
                 onPickDefault=${() => select(null)}
                 onPickModel=${(_item, key) => select(key)}
             />
@@ -170,19 +241,92 @@ function ProfileControls({
         />
         ${
             allowed &&
-            html`<div class="label-info">
-            <span class="muted small">
-                ${speed === null ? "Default speed" : "New chat speed"}: ${agent.speed === "fast" ? "Fast" : "Normal"}
-            </span>
-            <button
-                class="text-action"
-                type="button"
+            html`<${DefaultSpeedLine}
+                speed=${speed}
                 disabled=${speed === null}
-                onClick=${() => setSpeed(null)}
-            >Use default speed</button>
-        </div>`
+                onReset=${() => setSpeed(null)}
+            />`
         }
     </fieldset>`;
+}
+
+const confirmedFast = (model) => Boolean(model && model.fastSupported && !model.signIn);
+const modelLevels = (model, inherited) => (inherited ? THINKING_ORDER : (model?.levels ?? []));
+
+/** Capability snapshot for a model picker trigger and its Thinking/Fast controls. */
+export function pickerCapabilities(opts) {
+    const inherited = Boolean(opts.inherited);
+    const levels = modelLevels(opts.model, inherited);
+    const allowSpeed = opts.allowSpeed !== false;
+    const confirmed = allowSpeed && confirmedFast(opts.model);
+    const speed = opts.speed === null ? (opts.inheritedSpeed ?? "normal") : opts.speed;
+
+    return {
+        levels,
+        reasoning:
+            opts.allowThinking !== false &&
+            (inherited || Boolean(opts.model?.reasoning) || Boolean(opts.thinking)),
+        supported: !opts.thinking || levels.includes(opts.thinking),
+        fastSupported: allowSpeed && (inherited || confirmed),
+        effectiveSpeed: confirmed && speed === "fast" ? "fast" : "normal",
+    };
+}
+
+/** Thinking + optional Fast/Normal controls for a `BotModelPickerModal` (Task models, Edit bot, Bulk More). */
+export function ModelPickerControls({ speedId, speed, thinking, note = null }) {
+    const speedVal = speed?.value;
+    const agentSpeed =
+        speedVal === undefined ? "normal" : (speedVal ?? speed.inherited ?? "normal");
+
+    return html`<${ModelSelectionControls}
+            agent=${{ speed: agentSpeed, fastSupported: Boolean(speed?.supported) }}
+            speedId=${speedId}
+            speedAllowed=${Boolean(speed)}
+            configure=${({ speed: next }) => (speed.onChange(next), true)}
+            thinking=${thinking}
+        />
+        ${
+            speed &&
+            html`<${DefaultSpeedLine}
+                speed=${speedVal}
+                inheritedSpeed=${speed.inherited ?? "normal"}
+                label=${speed.label ?? "Proactivity speed"}
+                defaultLabel=${speed.defaultLabel ?? "Global speed"}
+                resetLabel=${speed.resetLabel ?? "Use global speed"}
+                disabled=${speed.resetDisabled}
+                onReset=${speed.onReset}
+            />`
+        }
+        ${note && html`<p class="muted small">${note}</p>`}`;
+}
+
+/** The speed a picker uses and its reset link; `speed` undefined is several bots that differ. */
+export function DefaultSpeedLine({
+    speed,
+    disabled,
+    onReset,
+    inheritedSpeed = store.state.server?.defaultModel?.speed ?? "normal",
+    label = "New chat speed",
+    defaultLabel = "Default speed",
+    resetLabel = "Use default speed",
+}) {
+    let words = (speed ?? inheritedSpeed) === "fast" ? "Fast" : "Normal";
+
+    if (speed === undefined) {
+        words = "Mixed";
+    }
+
+    return html`<div class="label-info">
+        <span class="muted small">
+            ${speed === null ? defaultLabel : label}: ${words}
+        </span>
+        <button
+            class="text-action"
+            type="button"
+            disabled=${disabled}
+            onClick=${onReset}
+        >${resetLabel}</button>
+    </div>`;
 }
 
 function pickProfileModel(model, draft, view, models) {
@@ -217,8 +361,6 @@ export function BotBasicsModel({
         : "";
     const reason = canEdit ? "" : modelDisableReason({ bot, source, modelView });
     const selectDisabled = disabled || !canEdit;
-    const selectedModel =
-        draft.model === null ? null : models.find((item) => modelKey(item) === draft.model);
 
     return html`<div class="field" data-part="bot-model">
         <div class="label label-info">
@@ -233,32 +375,14 @@ export function BotBasicsModel({
         <div class="bot-model-fields">
             <div class="field">
                 <span class="label">Model</span>
-                <button
-                    type="button"
-                    class="bot-model-trigger"
-                    aria-label="Model"
+                <${ModelPickerTrigger}
+                    models=${models}
+                    value=${draft.model}
+                    label="Model"
                     disabled=${selectDisabled}
-                    ref=${triggerRef}
-                    onClick=${() => setPickerOpen(true)}
-                >
-                    ${
-                        draft.model === null
-                            ? html`<span class="bot-model-trigger-text muted">
-                                  Use default model
-                              </span>`
-                            : selectedModel
-                              ? html`<span class="bot-model-trigger-text">
-                                    <span class="bot-model-trigger-name">
-                                        ${selectedModel.name}
-                                    </span>
-                                    <span class="bot-model-trigger-id mono">${draft.model}</span>
-                                </span>`
-                              : html`<span class="bot-model-trigger-text mono">
-                                    ${draft.model} (unavailable)
-                                </span>`
-                    }
-                    <${Icon} name="chevron" size=${14} />
-                </button>
+                    triggerRef=${triggerRef}
+                    onOpen=${() => setPickerOpen(true)}
+                />
             </div>
             <${ProfileControls}
                 ...${{ bot, draft, validation, canEdit, disabled, speed, setSpeed, onChange }}

@@ -50,12 +50,12 @@ import {
     WorkGrantsDoc,
     type WorkGrantState,
 } from "../../storage/docs.ts";
-import { CAPABILITY_REQUEST_TOOL, type ResolvedCapabilityGrant } from "./capability-request.ts";
+import type { ResolvedCapabilityGrant } from "./capability-request.ts";
 import { describe, HttpError } from "../../runtime/errors.ts";
 import { BUILT_IN_TOOLS } from "../../extension-runtime/reload.ts";
 import type { User } from "../../runtime/config.ts";
 import type { BotProfile } from "../bots/bots.ts";
-import { DelegationsDoc } from "../bots/coordination/delegations.ts";
+import { DelegationsDoc } from "../bots/coordination/delegation-provenance.ts";
 import { forkDelegates, ownerOf, ownerProfileStart, requireOwner } from "../bots/owner.ts";
 import {
     type AgentFile,
@@ -112,9 +112,11 @@ import { namedWorker } from "../bots/coordination/worker-context.ts";
 import {
     delegateCovers,
     asksNoTools,
+    isAutoVisionAllowed,
     NO_WORKER_MCP,
     permits,
     profileExclusions,
+    readAgentState,
     TEAM_TOOL,
     WORKER_COMPOSITION,
     workerAllows,
@@ -158,9 +160,12 @@ import {
     type TemplateRecipe,
 } from "./tool-templates.ts";
 import {
+    CAPABILITY_REQUEST_TOOL,
     DELEGATION_TOOLS,
+    SAMSKARA_TOOL_NAMES,
     SESSION_DISPATCH_TOOLS,
     MAIN_TOOLS,
+    TOOL_POLICY_GUARD as GUARD,
     allSystemOff,
     parseSystemField,
     SYSTEM,
@@ -172,8 +177,7 @@ import {
 import { mayStillDelegate } from "../bots/coordination/delegations.ts";
 import { isLinkedWorker, workIsLive, workOpen, type WorkKey } from "./origin-escalation.ts";
 import { CHAT_SEARCH_EXTENSION, CHAT_SEARCH_TOOL } from "../context/chat-search.ts";
-import { SAMSKARA_TOOL_NAMES } from "../context/samskara-tools.ts";
-import { decideCapability, isPrivateOwnerChat } from "./turn-origin.ts";
+import { decideCapability, isPrivateOwnerChat, retainedHeadTools } from "./turn-origin.ts";
 import type { McpManager } from "../mcp/manager.ts";
 import { MCP_FILE } from "../mcp/config.ts";
 import { accessClassifierForServer, mcpSubgroupsForListing } from "../mcp/subgroups.ts";
@@ -267,9 +271,7 @@ const permissionRecommendations = () =>
 
 const context = BACKGROUND_CONTEXT;
 
-const GUARD = "noid-tool-policy";
-
-export { GUARD as TOOL_POLICY_GUARD };
+export { TOOL_POLICY_GUARD } from "./policy-types.ts";
 
 // The Host-only pilot gives no arbitrary local/drop-in tool a new Host execution path.
 const hostTools: ReadonlySet<string> = new Set([
@@ -305,6 +307,7 @@ const unchangedHostTools = new Set([
     "request_secret",
     "list_secrets",
     "report_feedback",
+    "radar_card", // Enforces isPrivateOwnerAutomationTurn on every call.
     "classify",
     "skill_sort_dry_run",
     "eval_list",
@@ -2641,6 +2644,7 @@ export class ToolPolicies {
         turn: TurnGrantState,
         state: AgentState,
         policies: Policies | undefined,
+        tx?: Tx,
     ): Promise<void> {
         const addedTools = [...turn.addedAgentTools];
         const addedExts = [...turn.addedAgentExtensions];
@@ -2656,8 +2660,7 @@ export class ToolPolicies {
             return;
         }
 
-        // Preserve any tool/extension that the bot's permanent policy now allows (e.g. Group room permanent grants or mid-turn Settings edits).
-        const permanentAllows = await this.#normalTools(id, context, policies, false);
+        const permanentAllows = await this.#normalTools(id, context, policies, false, tx);
         const toRemoveTools = addedTools.filter((name) => !permanentAllows(name));
 
         if (toRemoveTools.length > 0) {
@@ -2731,7 +2734,7 @@ export class ToolPolicies {
             if (turn.turnKey !== undefined && turn.turnKey !== turnKey) {
                 const policies = await tx.doc(BotPoliciesDoc);
 
-                await this.#revertTurnGrantInTx(id, turn, state, policies);
+                await this.#revertTurnGrantInTx(id, turn, state, policies, tx);
             }
 
             turn.turnKey = turnKey;
@@ -2768,7 +2771,7 @@ export class ToolPolicies {
             const state = await tx.doc(AgentDoc, id);
             const policies = await tx.doc(BotPoliciesDoc);
 
-            await this.#revertTurnGrantInTx(id, turn, state, policies);
+            await this.#revertTurnGrantInTx(id, turn, state, policies, tx);
         }, context);
 
         this.#activeTurnGrantIds.delete(id);
@@ -2802,7 +2805,13 @@ export class ToolPolicies {
             const state = await tx.doc(AgentDoc, id);
 
             if (record.work !== undefined && !isDeepStrictEqual(record.work, work)) {
-                await this.#revertWorkGrantInTx(id, record, state, await tx.doc(BotPoliciesDoc));
+                await this.#revertWorkGrantInTx(
+                    id,
+                    record,
+                    state,
+                    await tx.doc(BotPoliciesDoc),
+                    tx,
+                );
             }
 
             record.work = work;
@@ -2850,7 +2859,7 @@ export class ToolPolicies {
 
             const policies = await tx.doc(BotPoliciesDoc);
 
-            await this.#revertWorkGrantInTx(id, live, await tx.doc(AgentDoc, id), policies);
+            await this.#revertWorkGrantInTx(id, live, await tx.doc(AgentDoc, id), policies, tx);
 
             return true;
         }, context);
@@ -2865,8 +2874,9 @@ export class ToolPolicies {
         record: WorkGrantState,
         state: AgentState,
         policies: Policies,
+        tx?: Tx,
     ) {
-        await this.#revertTurnGrantInTx(id, record, state, policies);
+        await this.#revertTurnGrantInTx(id, record, state, policies, tx);
         delete record.turnKey;
         delete record.work;
         delete record.beneficiary;
@@ -6830,12 +6840,13 @@ export class ToolPolicies {
         ctx: Context,
         policies: Policies | undefined,
         withoutHistory: boolean,
+        tx?: Tx,
     ): Promise<(name: string) => boolean> {
         const origin = this.#app.bots.toolOrigin(id);
         const named = policies?.namedChildren?.[String(id)];
 
         if (named !== undefined) {
-            return this.#namedWorkerTools(id, ctx, named, policies!);
+            return this.#namedWorkerTools(id, ctx, named, policies!, true, tx);
         }
 
         const fork = this.#app.sessionMeta(id)?.forkedFrom?.ownerBot !== undefined;
@@ -6851,9 +6862,7 @@ export class ToolPolicies {
         }
 
         const own = isFullBotChat(this.#app, id, origin.id);
-        const derived = own
-            ? undefined
-            : (await this.#app.harness.snapshot(AgentDoc, id, ctx))?.tools;
+        const derived = own ? undefined : (await readAgentState(this.#app, id, ctx, tx))?.tools;
         const tools = (policy: BotToolPolicy) =>
             this.#botTools(
                 id,
@@ -6865,6 +6874,7 @@ export class ToolPolicies {
                 own,
                 fork,
                 derived,
+                tx,
             );
         const live = this.#liveChatPolicy(origin, policies);
         const allows = await tools(live ?? this.#runtimePolicy(origin, policies));
@@ -6897,11 +6907,21 @@ export class ToolPolicies {
         own: boolean,
         fork: boolean,
         derived: AgentState["tools"],
+        tx?: Tx,
     ) {
         const live = policies?.bots[bot.id];
         const fresh = origin.fresh !== undefined;
         const { filter } = resolveToolProjection(bot, policy, !own, fresh && !fork);
-        const vision = own && (await this.#autoVisionAllowed(id, ctx, bot, policy, filter));
+        const vision =
+            own &&
+            (await isAutoVisionAllowed(
+                this.#app,
+                id,
+                ctx,
+                !permits(filter, VISION_TOOL) && autoVision(this.#app, bot, policy, filter),
+                { tool: VISION_TOOL, extension: VISION_EXTENSION },
+                tx,
+            ));
 
         return (name: string) => {
             if (DELEGATION_TOOLS.includes(name) && own) {
@@ -7000,32 +7020,6 @@ export class ToolPolicies {
         await syncBotMcpAgentState(tx, child, policy, this.#app.mcp);
         projectChatSearch(this.#app, state);
         syncToolSearchExtension(state);
-    }
-
-    async #autoVisionAllowed(
-        id: ConversationId,
-        ctx: Context,
-        bot: BotProfile,
-        policy: BotToolPolicy,
-        filter: AgentState["tools"],
-    ) {
-        if (permits(filter, VISION_TOOL) || !autoVision(this.#app, bot, policy, filter)) {
-            return false;
-        }
-
-        const state = await this.#app.harness.snapshot(AgentDoc, id, ctx);
-
-        return (
-            state !== undefined &&
-            permits(state.tools, "read") &&
-            permits(state.tools, VISION_TOOL) &&
-            this.#app
-                .registeredTools()
-                .some(
-                    ({ extension, tool }) =>
-                        extension.name === VISION_EXTENSION && tool.name === VISION_TOOL,
-                )
-        );
     }
 
     async derive(
@@ -7195,6 +7189,7 @@ export class ToolPolicies {
             policies,
             parent: sourceTools,
             peer: linked,
+            tx,
         });
 
         policies.namedChildren ??= {};
@@ -7232,7 +7227,8 @@ export class ToolPolicies {
             policies,
             parent,
             peer,
-        }: { policies: Policies; parent: AgentState["tools"]; peer: boolean },
+            tx,
+        }: { policies: Policies; parent: AgentState["tools"]; peer: boolean; tx?: Tx },
     ) {
         const delegated = !crossSide && this.#mayDelegateTo(live.source, live.bot, policies);
         const { filter } = resolveToolProjection(live.bot, live.policy, true);
@@ -7243,10 +7239,11 @@ export class ToolPolicies {
             ? NO_WORKER_MCP
             : await workerMcp(
                   this.#app,
-                  await this.#callerMcp(live.source, context, policies),
+                  await this.#callerMcp(live.source, context, policies, tx),
                   targetMcp,
                   delegated,
                   context,
+                  tx,
               );
 
         state.tools = intersectTools([filter, named.requestedTools, ...caller]);
@@ -7348,8 +7345,9 @@ export class ToolPolicies {
         source: ConversationId,
         ctx: Context,
         policies: Policies,
+        tx?: Tx,
     ): Promise<(name: string) => boolean> {
-        const allows = await this.#normalTools(source, ctx, policies, false);
+        const allows = await this.#normalTools(source, ctx, policies, false, tx);
 
         return (name) => mcpToolName(name) && allows(name);
     }
@@ -7368,30 +7366,31 @@ export class ToolPolicies {
         named: NamedChild,
         policies: Policies,
         peer = true,
+        tx?: Tx,
     ): Promise<(name: string) => boolean> {
-        const state = await this.#app.harness.snapshot(AgentDoc, child, ctx);
+        const state = await readAgentState(this.#app, child, ctx, tx);
         const live = this.#namedLive(child, named.bot, policies);
 
         if (live === undefined || state?.cwd !== named.cwd) {
             return () => false;
         }
 
-        const parent = (await this.#app.harness.snapshot(AgentDoc, live.source, ctx))?.tools;
+        const parent = (await readAgentState(this.#app, live.source, ctx, tx))?.tools;
         const composed = named.composition !== undefined;
         const delegated =
             composed &&
             named.callerLocal !== true &&
             this.#mayDelegateTo(live.source, live.bot, policies);
         const targetMcp = mcpOf(live.policy);
-        // A spawn that asked for no tools (`tools: []`) gets no MCP either, across restarts.
         const mcp =
             composed && named.noTools !== true
                 ? await workerMcp(
                       this.#app,
-                      await this.#callerMcp(live.source, ctx, policies),
+                      await this.#callerMcp(live.source, ctx, policies, tx),
                       targetMcp,
                       delegated,
                       ctx,
+                      tx,
                   )
                 : NO_WORKER_MCP;
 
@@ -7802,7 +7801,7 @@ export class ToolPolicies {
     }
 
     async #beforeRequest(messages: readonly Message[], api: HookApi, ctx: Context) {
-        const id = api.conversationId;
+        const { conversationId: id, taskId } = api;
 
         try {
             const live = await api.snapshot(LiveDoc, id, ctx);
@@ -7827,14 +7826,10 @@ export class ToolPolicies {
                 return undefined;
             }
 
-            const { allowed } = await this.inspectTurnTools(
-                id,
-                api.taskId,
-                "generation",
-                candidates,
-                ctx,
-            );
-            const filtered = filterTurnTools(messages, allowed);
+            const tools = await this.inspectTurnTools(id, taskId, "generation", candidates, ctx);
+            const withheld = isProgramTurn || this.#inGroup(id) ? [] : tools.withheld;
+            const retained = await retainedHeadTools(this.#app, id, taskId, withheld);
+            const filtered = filterTurnTools(messages, tools.allowed, retained);
 
             return filtered === undefined ? undefined : { messages: filtered };
         } finally {
@@ -8088,14 +8083,17 @@ function addedToolNames(messages: readonly Message[]): string[] {
 function filterTurnTools(
     messages: readonly Message[],
     allowed: (name: string) => boolean,
+    retained: string[],
 ): Message[] | undefined {
     let changed = false;
-    const next = messages.map((message) => {
+    const next = messages.map((message, index) => {
         if (message.role !== "system" || !message.toolsAdded?.length) {
             return message;
         }
 
-        const filtered = message.toolsAdded.filter(({ name }) => allowed(name));
+        const filtered = message.toolsAdded.filter(
+            ({ name }) => allowed(name) || (index === 0 && retained.includes(name)),
+        );
 
         if (filtered.length === message.toolsAdded.length) {
             return message;

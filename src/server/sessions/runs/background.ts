@@ -67,6 +67,7 @@ import {
     type TaskRef,
     taskProcesses,
 } from "../../runtime/processes.ts";
+import { perfStats } from "../../runtime/timing.ts";
 import { WindowsProcesses } from "../../runtime/windows-processes.ts";
 import { hasExternalEventInput, requestFor, requestPerson } from "../submissions/requests.ts";
 
@@ -688,10 +689,10 @@ export class BackgroundTasks {
 
     /** After recovery, keep logs short even while the tool extension is off. */
     startSweeping(): void {
-        if (this.#sweeper === undefined) {
-            this.#sweeper = setInterval(() => void this.sweep().catch(() => {}), this.timing.sweep);
-            this.#sweeper.unref?.();
-        }
+        const sweep = () => perfStats.time("background.sweep", () => this.sweep());
+
+        this.#sweeper ??= setInterval(() => void sweep().catch(() => {}), this.timing.sweep);
+        this.#sweeper.unref?.();
     }
 
     /** Stop the sweep: the server closes. Its tasks' processes run on. */
@@ -716,22 +717,25 @@ export class BackgroundTasks {
         return join(this.#dir(conversationId), `${id}.log.`);
     }
 
+    /** A session's background folder and what is in it now, for one or many looks at it; empty when there is none. */
+    #listing(conversationId: ConversationId): { folder: string; names: string[] } {
+        try {
+            const folder = this.#dir(conversationId);
+
+            return { folder, names: readdirSync(folder) };
+        } catch {
+            return { folder: "", names: [] };
+        }
+    }
+
     /** A task's log segments there are, first to last, with where each starts in the output. */
     #segments(
         conversationId: ConversationId,
         item: Pick<BackgroundTask, "id" | "segment">,
+        { folder, names } = this.#listing(conversationId),
     ): { path: string; start: number; size: number }[] {
         const size = item.segment ?? SEGMENT_BYTES;
         const prefix = `${item.id}.log.`;
-        let names: string[];
-        let folder: string;
-
-        try {
-            folder = this.#dir(conversationId);
-            names = readdirSync(folder);
-        } catch {
-            return [];
-        }
 
         return names
             .filter(
@@ -1932,11 +1936,9 @@ export class BackgroundTasks {
             }
 
             const conversationId = Number(folder) as unknown as ConversationId;
-            let names: string[] = [];
+            const listing = this.#listing(conversationId);
 
-            try {
-                names = readdirSync(this.#dir(conversationId));
-            } catch {
+            if (listing.folder === "") {
                 continue;
             }
 
@@ -1952,7 +1954,7 @@ export class BackgroundTasks {
 
             const ids = new Set<string>();
 
-            for (const name of names) {
+            for (const name of listing.names) {
                 const id = /^(\w+)\.(?:log(?:\.[a-z]{6})?|exit)$/.exec(name)?.[1];
 
                 if (id === undefined) {
@@ -1961,9 +1963,7 @@ export class BackgroundTasks {
 
                 if (items !== undefined && !Object.hasOwn(items, id)) {
                     try {
-                        const path = join(this.#dir(conversationId), name);
-
-                        if (Date.now() - statSync(path).mtimeMs > 60_000) {
+                        if (Date.now() - statSync(join(listing.folder, name)).mtimeMs > 60_000) {
                             this.#retire(conversationId, name);
                         }
                     } catch {
@@ -1977,7 +1977,7 @@ export class BackgroundTasks {
             }
 
             for (const id of ids) {
-                this.#trimLog(conversationId, id);
+                this.#trimLog(conversationId, id, listing);
             }
 
             if (items !== undefined && Object.keys(items).length > this.sizes.keepEnded) {
@@ -2034,8 +2034,8 @@ export class BackgroundTasks {
     }
 
     /** Keep one task's log under the limit: its oldest segments go while more than the limit is left, but the last two. */
-    #trimLog(conversationId: ConversationId, id: string): void {
-        const segments = this.#segments(conversationId, { id });
+    #trimLog(conversationId: ConversationId, id: string, listing = this.#listing(conversationId)) {
+        const segments = this.#segments(conversationId, { id }, listing);
         let total = segments.reduce((sum, each) => sum + each.size, 0);
 
         while (segments.length > 2 && total > this.sizes.maxLog) {

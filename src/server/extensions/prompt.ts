@@ -10,7 +10,13 @@ import { statSync } from "node:fs";
 import type { Context } from "@earendil-works/chord/context";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { getDocsPath, type Skill } from "@earendil-works/pi-coding-agent";
-import { defineExtension, LiveDoc, type PromptInput, section } from "@earendil-works/pi-durable";
+import {
+    defineExtension,
+    LiveDoc,
+    type PromptInput,
+    type PromptSection,
+    section,
+} from "@earendil-works/pi-durable";
 import { APP_ROOT } from "../runtime/config.ts";
 import { hasExposedTool, type NadiHost } from "../extension-runtime/host.ts";
 import { filterSkills } from "../nadi/skills/skills.ts";
@@ -32,6 +38,7 @@ import { warmTrunk } from "../nadi/skills/warm-trunk.ts";
 import type { HostFolders } from "../nadi/skills/skill-folders.ts";
 import { isSharedPromptCacheEligible } from "../models/providers/shared-prompt-cache.ts";
 import { relativeToCwd } from "../runtime/paths.ts";
+import { perfStats, type WakeStage } from "../runtime/timing.ts";
 
 const DURABILITY =
     'Work is durable across restarts. A tool call that is not safe to repeat and gets cut off by a restart returns an "interrupted" error; check what happened before retrying.';
@@ -82,7 +89,7 @@ const FILE_GUIDELINES = {
     write: "Use write for new files or full rewrites.",
 };
 
-function guidelines({ agent }: PromptInput): string {
+function guidelines({ agent }: PromptInput, isBot = false): string {
     const offered = new Set(agent.tools.map(({ name }) => name));
     const files = Object.entries(FILE_GUIDELINES)
         .filter(([name]) => offered.has(name))
@@ -90,6 +97,9 @@ function guidelines({ agent }: PromptInput): string {
         .join("");
     const secrets = hasExposedTool(agent, "request_secret")
         ? "\n- API keys, passwords, tokens: use request_secret, never chat or ask."
+        : "";
+    const workspaceFiles = isBot
+        ? "\n- Workspace root files (loaded when present): AGENTS.md (role, folder map, boundaries) and GOALS.md (multi-day owner outcomes: status active|paused|done|abandoned, outcome, done when, state, next step, updated; keep <=5-8 active, prune closed >14d, never create a polling routine per goal). Create/update GOALS.md beside AGENTS.md when a multi-day goal arises."
         : "";
 
     return `- Write for a small screen: lead with the answer; keep chat replies concise with short paragraphs, lists, and small code blocks. Put long tables, inventories, or reports (over 30 lines) in a file or artifact and link it. Be specific (name exact files, options, numbers, ideas); never trade clarity for brevity.${files}
@@ -100,7 +110,7 @@ function guidelines({ agent }: PromptInput): string {
 - Verify work against every requirement before calling it done. If partial, name what is missing; never present a subset as complete.
 - Prefer dedicated tools or granted connectors; use structured browser for web, desktop for native UI or pages the browser cannot load. Never evade denial or broken auth.
 - Before saying Nadi cannot do something, check your available tools and help; never invent UI controls.
-- When stuck, check authorized memory first; keep local paths, internal/Tailscale URLs, and secrets out of external searches, or skip the query.${secrets}`;
+- When stuck, check authorized memory first; keep local paths, internal/Tailscale URLs, and secrets out of external searches, or skip the query.${workspaceFiles}${secrets}`;
 }
 
 /**
@@ -240,9 +250,9 @@ async function sessionPreamble(
         return PREAMBLE;
     }
 
-    // Only a live Computer session may wait for the shared-folder import.
+    // Only a live Computer session may wait for the shared-folder import; split, `sessionWorkplace` waits and names it.
     const shared =
-        onComputer && !isEval
+        onComputer && !isEval && !splitWorkplace
             ? ((await host.computerSharedFolder?.()) ?? COMPUTER_LOCAL_SHARED)
             : COMPUTER_LOCAL_SHARED;
 
@@ -399,7 +409,11 @@ async function turnLimits(host: NadiHost, input: PromptInput, ctx: Context) {
 
     return withheld.length === 0
         ? undefined
-        : `Unavailable in this turn or chat: ${withheld.join(", ")}.`;
+        : `Unavailable in this turn (do not call — calls will be refused): ${withheld.join(", ")}.`;
+}
+
+function environmentSection(host: NadiHost, place: (input: PromptInput) => Place) {
+    return timedSection("environment", (input, ctx) => environment(host, input, place(input), ctx));
 }
 
 function nadiDocsSection(host: NadiHost, place: (input: PromptInput) => Place) {
@@ -420,12 +434,139 @@ function workerWorkspaceSection(host: NadiHost, place: (input: PromptInput) => P
 }
 
 function turnLimitsSection(host: NadiHost) {
-    return section("turn_limits", (input, ctx) => turnLimits(host, input, ctx));
+    return timedSection("turn_limits", (input, ctx) => turnLimits(host, input, ctx));
+}
+
+/** Load `AGENTS.md` (and `GOALS.md` for bots) for either Computer or Host placement. */
+function loadContextFiles(
+    host: NadiHost,
+    input: PromptInput,
+    {
+        place,
+        workspace,
+        home,
+        includeGoals,
+        ctx,
+    }: {
+        place: Place;
+        workspace: string | undefined;
+        home: string | undefined;
+        includeGoals: boolean;
+        ctx: Context;
+    },
+) {
+    if (place.onComputer) {
+        const computerEnv = place.isEval ? input.env! : placedEnv(host, input, place.cwd);
+
+        return contextFilesIn(computerEnv, place.cwd, ctx, workspace, includeGoals);
+    }
+
+    return contextSourcesOnHost(place.cwd, host.agentDir, ctx, workspace, home, includeGoals).then(
+        (sources) => sources.files,
+    );
 }
 
 /** The Computer environment a conversation's prompt reads its context files in: its placed folder's, else its claimed one. */
 function placedEnv(host: NadiHost, input: PromptInput, cwd: string) {
     return host.computerResources(cwd, undefined, undefined, input.conversationId).env;
+}
+
+const UNAVAILABLE_CONTEXT = "The computer's project context is unavailable.";
+
+function createProjectContext(
+    host: NadiHost,
+    place: (input: PromptInput) => Place,
+    sharedCache: (input: PromptInput) => boolean,
+) {
+    // A context cache is separate from the skill catalogue: bots sharing cwd may have different workspace roots.
+    const contexts = new Map<string, { at: number; text: Promise<string | undefined> }>();
+
+    return (input: PromptInput, context: Context) => {
+        const current = place(input);
+
+        if (!current.usable) {
+            return UNAVAILABLE_CONTEXT;
+        }
+
+        const { cwd, onComputer, isEval } = current;
+        const relative = sharedCache(input);
+        const includeGoals = !isEval && host.botOf(input.conversationId) !== undefined;
+
+        return withinResourceDeadline(async (ctx) => {
+            const workspace = isEval
+                ? undefined
+                : await host.promptWorkspace?.(input.conversationId, ctx);
+            const home = isEval ? undefined : await host.promptHome?.(input.conversationId, ctx);
+            const envKey = isEval ? [input.conversationId, input.env?.id] : input.env?.id;
+            const key = JSON.stringify([
+                cwd,
+                workspace,
+                home,
+                onComputer,
+                envKey,
+                relative,
+                includeGoals,
+            ]);
+            const cached = contexts.get(key);
+
+            if (cached !== undefined && Date.now() - cached.at < STALE_MS) {
+                return cached.text;
+            }
+
+            const text = awaitResource(async () => {
+                const files = await loadContextFiles(host, input, {
+                    place: current,
+                    workspace,
+                    home,
+                    includeGoals,
+                    ctx,
+                });
+
+                return files.length === 0
+                    ? undefined
+                    : files
+                          .map(({ path, content }) => {
+                              const displayPath = relative
+                                  ? relativeToCwd(path, cwd, onComputer)
+                                  : path;
+
+                              return `<file path="${displayPath}">\n${content.trim()}\n</file>`;
+                          })
+                          .join("\n\n");
+            }, ctx).catch((error: unknown) => {
+                if (contexts.get(key)?.text === text) {
+                    contexts.delete(key);
+                }
+
+                throw error;
+            });
+
+            contexts.set(key, { at: Date.now(), text });
+
+            return text;
+        }, context).catch(() => {
+            if (onComputer) {
+                return UNAVAILABLE_CONTEXT;
+            }
+
+            host.notice("warning", "Could not load Host project context.", "owner");
+
+            return undefined;
+        });
+    };
+}
+
+/** A section whose reads and waits hold back the model request: how long they take is counted. */
+function timedSection(
+    key: WakeStage,
+    render: PromptSection["render"],
+    options?: { tag?: boolean },
+) {
+    return section(
+        key,
+        (input, ctx) => perfStats.time(`wake.${key}`, () => render(input, ctx)),
+        options,
+    );
 }
 
 export default function createPrompt(host: NadiHost) {
@@ -457,71 +598,7 @@ export default function createPrompt(host: NadiHost) {
     };
 
     const sharedCache = (input: PromptInput) => sharedCacheFor(host, input);
-
-    // A context cache is separate from the skill catalogue: bots sharing cwd may have different workspace roots.
-    const contexts = new Map<string, { at: number; text: Promise<string | undefined> }>();
-    const unavailableContext = "The computer's project context is unavailable.";
-
-    const projectContext = (input: PromptInput, context: Context) => {
-        const { cwd, onComputer, usable, isEval } = place(input);
-
-        if (!usable) {
-            return unavailableContext;
-        }
-
-        const relative = sharedCache(input);
-
-        return withinResourceDeadline(async (ctx) => {
-            const workspace = isEval
-                ? undefined
-                : await host.promptWorkspace?.(input.conversationId, ctx);
-            const home = isEval ? undefined : await host.promptHome?.(input.conversationId, ctx);
-            const envKey = isEval ? [input.conversationId, input.env?.id] : input.env?.id;
-            const key = JSON.stringify([cwd, workspace, home, onComputer, envKey, relative]);
-            const cached = contexts.get(key);
-
-            if (cached !== undefined && Date.now() - cached.at < STALE_MS) {
-                return cached.text;
-            }
-
-            const text = awaitResource(async () => {
-                const computerEnv = () => (isEval ? input.env! : placedEnv(host, input, cwd));
-                const files = onComputer
-                    ? await contextFilesIn(computerEnv(), cwd, ctx, workspace)
-                    : (await contextSourcesOnHost(cwd, host.agentDir, ctx, workspace, home)).files;
-
-                return files.length === 0
-                    ? undefined
-                    : files
-                          .map(({ path, content }) => {
-                              const displayPath = relative
-                                  ? relativeToCwd(path, cwd, onComputer)
-                                  : path;
-
-                              return `<file path="${displayPath}">\n${content.trim()}\n</file>`;
-                          })
-                          .join("\n\n");
-            }, ctx).catch((error: unknown) => {
-                if (contexts.get(key)?.text === text) {
-                    contexts.delete(key);
-                }
-
-                throw error;
-            });
-
-            contexts.set(key, { at: Date.now(), text });
-
-            return text;
-        }, context).catch(() => {
-            if (onComputer) {
-                return unavailableContext;
-            }
-
-            host.notice("warning", "Could not load Host project context.", "owner");
-
-            return undefined;
-        });
-    };
+    const projectContext = createProjectContext(host, place, sharedCache);
 
     const trunk = liveWarmTrunk(
         host,
@@ -570,23 +647,28 @@ export default function createPrompt(host: NadiHost) {
     return defineExtension({
         name: "pocket-prompt",
         sections: [
-            section(
+            timedSection(
                 "preamble",
                 (input) => sessionPreamble(host, input, place(input), sharedCache(input)),
                 { tag: false },
             ),
-            section("warm_trunk", trunk.render),
-            section("guidelines", guidelines),
+            timedSection("warm_trunk", trunk.render),
+            section("guidelines", (input) =>
+                guidelines(
+                    input,
+                    !place(input).isEval && host.botOf(input.conversationId) !== undefined,
+                ),
+            ),
             // Nadi's docs and this machine's skills are files of this machine, which tools on the shared
             // computer cannot read; sessions there get the skills on the computer instead.
             nadiDocsSection(host, place),
             workerWorkspaceSection(host, place),
-            section("project_context", projectContext),
-            section("skills", skillSection, { tag: false }),
-            section("workplace", (input) =>
+            timedSection("project_context", projectContext),
+            timedSection("skills", skillSection, { tag: false }),
+            timedSection("workplace", (input) =>
                 sessionWorkplace(host, input, place(input), sharedCache(input)),
             ),
-            section("environment", (input, ctx) => environment(host, input, place(input), ctx)),
+            environmentSection(host, place),
             turnLimitsSection(host),
         ],
     });

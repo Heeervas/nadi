@@ -357,7 +357,7 @@ export const UserAttentionDoc = defineDoc<{
     initial: () => ({ users: {} }),
 });
 
-/** Shared sidebar organization; folder collapse states and the filter stay on each device. */
+/** Shared sidebar organization; folder collapse states and filter stay per device. */
 export const SidebarLayoutDoc = defineDoc<{
     users: Record<
         string,
@@ -372,6 +372,8 @@ export const SidebarLayoutDoc = defineDoc<{
                 sessionPins: number[];
                 unread?: number[];
                 collapsedBots?: string[];
+                pinnedRoutines?: string[];
+                pinnedPulses?: string[];
             };
         }
     >;
@@ -387,10 +389,7 @@ export type SidebarState = ReturnType<
     typeof SidebarLayoutDoc.definition.initial
 >["users"][string]["layout"];
 
-/**
- * a session's last run's failure line, and when it failed, so the session list still shows it after a restart
- * (pi-pocket 223a03d8, e55e001d): `#failed` and `#endedAt` in app.ts are memory only. A later run clears it.
- */
+/** Persisted last run failure so the list keeps it across restarts; cleared on the next run. */
 export const RunFailureDoc = defineDoc<{ text?: string; at?: number }>({
     kind: "x.noid.run-failure",
     version: 1,
@@ -969,10 +968,10 @@ export type Schedule = {
     createdAt: number;
     /** How many times it went out: each time sends with its own request id, so a restart never sends one twice. */
     runs: number;
-    /** How many of a repeat's times sent nothing because its last message still waited in the queue (`schedules.ts`). */
+    /** Count of queue or spend skips, with the time and reason of the latest. */
     skipped?: number;
-    /** When the newest of those was. */
     skippedAt?: number;
+    skipReason?: string;
     /** A due send refused before admission; an unsent one-shot stays here for Run now. */
     admissionError?: string;
     /** The durable task that sends it. */

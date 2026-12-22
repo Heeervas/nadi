@@ -1,0 +1,107 @@
+/*
+ * A widget card is its widget: no box of its own, one quiet row of controls, then the running page (`.run-frame`),
+ * see-through so the widget's own background and corners sit on the app's. Its height changes never anchor the scroll.
+ */
+.radar-card[data-widget="true"] {
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+}
+
+.radar-widget {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+    overflow-anchor: none;
+}
+
+.radar-widget-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    min-height: var(--ib-row);
+}
+
+.radar-when {
+    margin-right: auto;
+    padding-left: 2px;
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+.run-frame.radar-widget-frame {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    /* The widget's page is light (it names no scheme): a frame of another scheme (the app's dark) paints it opaque. */
+    color-scheme: light;
+}
+
+.radar-widget-face {
+    display: grid;
+    align-content: center;
+    gap: 6px;
+    min-height: 44px;
+    border-radius: var(--r-card);
+}
+
+.radar-widget:is([data-state="paused"], [data-state="loading"]) .radar-widget-face {
+    background: var(--card-2);
+}
+
+.radar-widget:is([data-state="missing"], [data-state="not-html"], [data-state="unavailable"])
+    .radar-widget-face {
+    padding: 10px 12px;
+    border: 1px dashed var(--hair-2);
+}
+
+/* Expanded: the same frame, kept running, over the whole screen, so a widget's own fixed parts and dialogs fit it. */
+.radar-widget[data-expanded="true"] {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    grid-template-rows: auto 1fr;
+    padding: calc(env(safe-area-inset-top) + 8px) 8px calc(env(safe-area-inset-bottom) + 8px);
+    background: var(--bg);
+}
+
+/* A proposal sits between the controls and the page; expanded, the page still takes the rest. */
+.radar-widget[data-expanded="true"]:has(.radar-widget-propose) {
+    grid-template-rows: auto auto 1fr;
+}
+
+.radar-widget-propose {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    gap: 6px;
+    min-width: 0;
+    max-height: min(45dvh, 320px);
+    padding: 10px 12px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-card);
+    background: var(--card);
+}
+
+.radar-widget-proposal {
+    margin: 0;
+    min-height: 0;
+    max-height: min(30dvh, 220px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.radar-widget-propose-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.radar-widget[data-expanded="true"] .radar-widget-frame {
+    height: 100% !important;
+}

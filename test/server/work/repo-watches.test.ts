@@ -34,6 +34,7 @@ import {
     repoOfUrl,
     requirePush,
 } from "../../../src/server/work/code/github.ts";
+import { sentWithinHour } from "../../../src/server/work/code/repo-watches.ts";
 
 const tool = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
     fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
@@ -191,6 +192,11 @@ async function answer(id: ConversationId): Promise<string> {
 
 const watches = async () =>
     Object.values((await app.harness.snapshot(RepoWatchesDoc, context))?.items ?? {});
+
+test("only the sends of the last hour are kept and counted", () => {
+    assert.deepEqual(sentWithinHour(undefined, 3_600_000), []);
+    assert.deepEqual(sentWithinHour([0, 1, 3_600_000], 3_600_000), [1, 3_600_000]);
+});
 
 test("repositories and pull requests are read as people and git write them", () => {
     assert.equal(parseRepo("acme/api"), "acme/api");

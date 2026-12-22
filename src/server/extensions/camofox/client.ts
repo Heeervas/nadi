@@ -8,8 +8,13 @@ export class CamofoxError extends BrowserError {
     readonly status: number;
     readonly detail?: BusyDetail;
 
-    constructor(message: string, status = 0, detail?: BusyDetail) {
-        super(message);
+    constructor(
+        message: string,
+        status = 0,
+        detail?: BusyDetail,
+        options?: { rejected?: boolean },
+    ) {
+        super(message, options);
         this.status = status;
 
         if (detail !== undefined) {
@@ -87,13 +92,10 @@ function parseBusyDetail(raw: string): BusyDetail | undefined {
     };
 }
 
-/** Extract only allowlisted busy-holder fields from a small 409 JSON body, ignoring all free-form text. */
-async function readBusyDetail(response: Response): Promise<BusyDetail | undefined> {
-    if (
-        response.status !== 409 ||
-        !response.body ||
-        Number(response.headers.get("content-length")) > 512
-    ) {
+async function readSmallErrorBody(
+    response: Response,
+): Promise<Record<string, unknown> | undefined> {
+    if (!response.body || Number(response.headers.get("content-length")) > 512) {
         await response.body?.cancel();
 
         return undefined;
@@ -115,10 +117,33 @@ async function readBusyDetail(response: Response): Promise<BusyDetail | undefine
             chunks.push(chunk);
         }
 
-        return parseBusyDetail(Buffer.concat(chunks).toString("utf8"));
+        return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
     } catch {
         return undefined;
     }
+}
+
+/** Extract allowlisted busy-holder or pre-dispatch rejection fields from a small 409/422 JSON body. */
+async function readErrorResponse(response: Response): Promise<CamofoxError> {
+    if (response.status === 409) {
+        const parsed = await readSmallErrorBody(response);
+
+        return refused(409, parsed ? parseBusyDetail(JSON.stringify(parsed)) : undefined);
+    }
+
+    if (response.status === 422) {
+        const parsed = await readSmallErrorBody(response);
+
+        if (parsed?.rejected === true && typeof parsed.error === "string") {
+            return new CamofoxError(parsed.error.slice(0, 300), 422, undefined, { rejected: true });
+        }
+
+        return new CamofoxError(`Camofox request failed (HTTP 422).`, 422);
+    }
+
+    await response.body?.cancel();
+
+    return refused(response.status);
 }
 
 export function callError(error: unknown, uncertain?: string): CamofoxError {
@@ -126,7 +151,13 @@ export function callError(error: unknown, uncertain?: string): CamofoxError {
         return new CamofoxError(
             "Uploads must be regular files in this chat's workspace, up to 100 MB total.",
             422,
+            undefined,
+            { rejected: true },
         );
+    }
+
+    if (error instanceof CamofoxError && error.rejected) {
+        return error;
     }
 
     if (error instanceof CamofoxError && [401, 403, 404, 409].includes(error.status)) {
@@ -178,9 +209,7 @@ export class CamofoxClient {
             });
 
             if (!response.ok) {
-                const detail = await readBusyDetail(response);
-
-                throw refused(response.status, detail);
+                throw await readErrorResponse(response);
             }
 
             return (await json(response)) as T;

@@ -21,12 +21,27 @@ export type PushKeys = { p256dh: string; auth: string };
 export type PushSubscriptionJson = { endpoint: string; keys: PushKeys };
 /** `publicKey`: base64url uncompressed P-256 point (65 bytes); `privateKey`: base64url 32-byte scalar. */
 export type VapidKeys = { publicKey: string; privateKey: string };
-export type PushPrefs = { done: boolean; approval: boolean; chat: boolean; mention: boolean };
+/**
+ * `done`: replies in chats you took part in. `subagent`: linked sessions and delegations finishing (off until turned
+ * on). `routine`: unasked routine and bot alerts. `failure`: failed runs, routines and gates, never muted by `subagent`.
+ */
+export type PushPrefs = {
+    done: boolean;
+    approval: boolean;
+    chat: boolean;
+    mention: boolean;
+    subagent: boolean;
+    routine: boolean;
+    failure: boolean;
+};
 export const DEFAULT_PREFS: PushPrefs = Object.freeze({
     done: true,
     approval: true,
     chat: true,
     mention: true,
+    subagent: false,
+    routine: true,
+    failure: true,
 });
 export type StoredSubscription = PushSubscriptionJson & {
     userId: string;
@@ -441,11 +456,16 @@ export class PushStore {
     }
 
     prefs(userId: string): PushPrefs {
-        return { ...DEFAULT_PREFS, ...this.#data.prefs[userId] };
+        const stored = this.#data.prefs[userId];
+        // Routine results and failures were part of `done` before they had their own switches.
+        const was = stored?.done === false ? { routine: false, failure: false } : {};
+
+        return { ...DEFAULT_PREFS, ...was, ...stored };
     }
 
-    setPrefs(userId: string, patch: Partial<PushPrefs>): PushPrefs {
-        const stored = { ...this.#data.prefs[userId] };
+    /** Stores every switch as now shown, so a later `done: false` never also turns off routines and failures. */
+    setPrefs(userId: string, patch: Readonly<Record<string, unknown>>): PushPrefs {
+        const stored = this.prefs(userId);
 
         for (const name of Object.keys(DEFAULT_PREFS) as (keyof PushPrefs)[]) {
             const value = patch[name];

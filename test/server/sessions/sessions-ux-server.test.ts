@@ -1505,3 +1505,75 @@ test("non-Group lineage projects owner and delegated Antigravity runs with sessi
         await app.close();
     }
 });
+
+test("session hello projects wroteLast for browsers only and survives restarts across p: and u: turns", async () => {
+    const dir = join(root, "wrote-last-restart");
+    const open = () => openApp(model, dir);
+    let app = await open();
+
+    const browserRow = async (a: App, id: ConversationId) => {
+        const tab = fakeTab(undefined, owner(a));
+
+        await a.attach(tab.client);
+        const list = tab.last("sessions") as unknown as { id: number; wroteLast?: true }[];
+
+        a.detach(tab.client);
+
+        return list.find((s) => s.id === Number(id));
+    };
+
+    try {
+        const id = await newSession(app);
+
+        await app.commands.submit(
+            id,
+            owner(app),
+            { text: "auto brief", requestId: "delegation-1" },
+            "delegation",
+        );
+        await until(() => !app.isBusy(id) && app.endedAt(id) !== undefined, "p: run finished");
+        assert.equal((await browserRow(app, id))?.wroteLast, undefined, "p: is not wroteLast");
+
+        await say(app, id, "human follow-up");
+        await until(() => app.attribution.wroteLast(id), "u: human turn sets wroteLast");
+        assert.equal((await browserRow(app, id))?.wroteLast, true, "browser hello gets wroteLast");
+        assert.equal(
+            (
+                app.sessions(owner(app)).find((s) => s.id === Number(id)) as
+                    { wroteLast?: true } | undefined
+            )?.wroteLast,
+            undefined,
+            "non-browser app.sessions() omits wroteLast",
+        );
+
+        await app.close();
+        app = await open();
+        assert.equal((await browserRow(app, id))?.wroteLast, true, "wroteLast survives restart");
+
+        await app.commands.submit(
+            id,
+            owner(app),
+            { text: "second auto brief", requestId: "delegation-2" },
+            "delegation",
+        );
+        await until(
+            () => !app.isBusy(id) && !app.attribution.wroteLast(id),
+            "newer p: resets wroteLast",
+        );
+        assert.equal(
+            (await browserRow(app, id))?.wroteLast,
+            undefined,
+            "newer p: clears wroteLast",
+        );
+
+        await app.close();
+        app = await open();
+        assert.equal(
+            (await browserRow(app, id))?.wroteLast,
+            undefined,
+            "cleared wroteLast survives restart",
+        );
+    } finally {
+        await app.close();
+    }
+});

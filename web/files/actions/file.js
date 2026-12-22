@@ -16,6 +16,7 @@ import {
     setFilesOpen,
     store,
 } from "../../sessions/stream/store.js";
+import { interceptDownloadLink } from "../../shell/downloads.js";
 import {
     Clip,
     copyText,
@@ -331,6 +332,13 @@ function FileActions({
             download=${fileName(file.path)}
             title="Download"
             aria-label="Download"
+            onClick=${(event) =>
+                interceptDownloadLink(event, {
+                    url: downloadUrl(file.path, sourceSessionId),
+                    filename: fileName(file.path),
+                    size: typeof file.size === "number" ? file.size : null,
+                    copyable: true,
+                })}
         >
             <${Icon} name="download" size=${16} />
         </a>`

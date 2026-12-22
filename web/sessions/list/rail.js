@@ -1,7 +1,8 @@
 // Sidebar navigation rail, folded bot/folder/pin tiles, computer rail buttons, resize handle, and mobile drawer.
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { setPrefs, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_WIDTH } from "../../appearance/theme.js";
 import { Avatar, FACE_SCALE } from "../../bots/avatar.js";
+import { RailBrandButton } from "../../bots/home.js";
 import * as Profiles from "../../bots/bot-profile.js";
 import { ExtensionRailButtons } from "../../extensions/extension-ui.js";
 import { Face, faceOf } from "../../faces/face.js";
@@ -13,7 +14,6 @@ import {
     apartFromViews,
     html,
     Icon,
-    NadiMark,
     railState,
     scrimPress,
     Slide,
@@ -26,6 +26,7 @@ import {
     activeGroupId,
     canSteer,
     closeTool,
+    getGroupIndex,
     openSheet,
     openTool,
     refreshGroups,
@@ -34,7 +35,7 @@ import {
 } from "../stream/store.js";
 import { botDoing, botFaceState, botHasUnread, botSessions } from "./bot-list.js";
 import { isGroupUnread } from "./seen.js";
-import { failing, needsYouCount, toSessions } from "./session-state.js";
+import { failing, needsYouCount } from "./session-state.js";
 import { folderRailAbbr, parseItemKey, resolveSidebarItems } from "./sidebar-layout.js";
 import { SidebarGroupFaces } from "./sidebar-unified.js";
 
@@ -204,6 +205,28 @@ function RailFolderFlyout({ folder, anchor, flyoutRef, onPick, onEnter, onLeave 
     </div>`;
 }
 
+const EMPTY_GROUPS = Object.freeze([]);
+
+function buildRailBotIndex(sessions) {
+    let mainBot;
+    const nonMainBotIds = [];
+    const botSessionById = new Map();
+    const allBotsById = new Map();
+
+    for (const session of botSessions(sessions)) {
+        allBotsById.set(session.bot.id, session.bot);
+
+        if (session.bot.main === true) {
+            mainBot ??= session;
+        } else {
+            nonMainBotIds.push(session.bot.id);
+            botSessionById.set(session.bot.id, session);
+        }
+    }
+
+    return { mainBot, nonMainBotIds, botSessionById, allBotsById };
+}
+
 /**
  * The folded sidebar (`3.9` — `r4-folder-pills` + `f3-compact-pill-popover`):
  * Om at top, translucent Pinned well, compact Folder pills with hover/click flyout, and unfoldered Bots & Groups.
@@ -220,13 +243,12 @@ function RailTiles() {
     const owner = me?.role === "owner" && !scoped();
     const groupsOpen = tool?.kind === "groups";
     const currentGroupId = activeGroupId(store.state);
-    const ownerGroups = owner ? groups : [];
-    const bots = botSessions(sessions);
-    const mainBot = bots.find(({ bot }) => bot.main === true);
-    const nonMainBots = bots.filter(({ bot }) => bot.main !== true);
-    const botSessionById = new Map(nonMainBots.map((session) => [session.bot.id, session]));
-    const allBotsById = new Map(bots.map((session) => [session.bot.id, session.bot]));
-    const groupById = new Map(ownerGroups.map((group) => [group.id, group]));
+    const ownerGroups = owner ? groups : EMPTY_GROUPS;
+    const { mainBot, nonMainBotIds, botSessionById, allBotsById } = useMemo(
+        () => buildRailBotIndex(sessions),
+        [sessions, store.state.botOrder],
+    );
+    const groupById = getGroupIndex(ownerGroups);
     const indicator = useSlide(items, ".ws.active");
 
     const cancelTimers = () => {
@@ -386,10 +408,7 @@ function RailTiles() {
 
     const resolved = resolveSidebarItems(
         { ...layout, filter: "all" },
-        {
-            botIds: nonMainBots.map(({ bot }) => bot.id),
-            groupIds: ownerGroups.map((group) => group.id),
-        },
+        { botIds: nonMainBotIds, groupIds: [...groupById.keys()] },
     );
     const pinnedEntries = resolved.pinnedKeys.map(resolveEntry).filter(Boolean);
     const pinnedSet = new Set(pinnedEntries.map((entry) => entry.key));
@@ -730,21 +749,9 @@ export function Rail({ foldable = false, folded = false }) {
         needs > 0 && html`<span class="rail-count attn" data-part="rail-needs">${needs}</span>`;
     const keys = APPLE ? "⌘B" : "Ctrl+B";
     const fold = () => setPrefs({ sidebar: folded ? "open" : "rail" });
-    const role = me?.role === "owner" ? "owner" : me?.role === "viewer" ? "view only" : "guest";
 
     return html`<nav class="rail" data-part="rail" aria-label="Sessions and tools">
-        ${
-            foldable
-                ? html`<button
-                    class="rail-brand"
-                    title="Home"
-                    aria-label="Home"
-                    onClick=${toSessions}
-                >
-                    <${NadiMark} size=${20} />
-                </button>`
-                : html`<span class="rail-brand" aria-hidden="true"><${NadiMark} size=${20} /></span>`
-        }
+        <${RailBrandButton} foldable=${foldable} folded=${folded} />
         <span class="rail-gap"></span>
         ${
             foldable
@@ -812,18 +819,27 @@ export function Rail({ foldable = false, folded = false }) {
         </button>
         ${me?.role === "owner" && html`<${ComputerRailButtons} />`}
         <${ExtensionRailButtons} />
-        <button
-            class="rail-button rail-me"
-            data-part="rail-button"
-            title=${`${me?.name ?? ""} · ${role}`}
-            aria-label="You and settings"
-            aria-haspopup="menu"
-            aria-expanded=${store.state.sheet?.type === "account"}
-            onClick=${() => openSheet({ type: "account" })}
-        >
-            ${me && html`<${Avatar} person=${me} size=${RAIL_MAIN_FACE / FACE_SCALE} />`}
-        </button>
+        <${RailMe} me=${me} />
     </nav>`;
+}
+
+/** You, at the rail's foot: your face opens the account menu; a dot says the owner's Stop all is on (`menu.js`). */
+function RailMe({ me }) {
+    const role = { owner: "owner", viewer: "view only" }[me?.role] ?? "guest";
+    const pausedAll = me?.role === "owner" && store.state.server?.pausedAll === true;
+
+    return html`<button
+        class="rail-button rail-me"
+        data-part="rail-button"
+        title=${`${me?.name ?? ""} · ${role}${pausedAll ? " · Everything paused" : ""}`}
+        aria-label=${pausedAll ? "You and settings, everything paused" : "You and settings"}
+        aria-haspopup="menu"
+        aria-expanded=${store.state.sheet?.type === "account"}
+        onClick=${() => openSheet({ type: "account" })}
+    >
+        ${me && html`<${Avatar} person=${me} size=${RAIL_MAIN_FACE / FACE_SCALE} />`}
+        ${pausedAll && html`<span class="rail-trouble" aria-hidden="true"></span>`}
+    </button>`;
 }
 
 /** Not drawn again as an answer streams: it reads no conversation's view. */

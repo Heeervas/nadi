@@ -14,8 +14,10 @@ import {
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, before, test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { withAbortSignal } from "@earendil-works/chord/context";
 import { FileError } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { readAgentFileForEdit } from "../../../src/server/nadi/agent-files/agent-file-edit.ts";
@@ -394,29 +396,28 @@ test("computers that are stopped are not woken by the skill editor", async (t) =
     assert.match(readFileSync(called, "utf8"), new RegExp(`^inspect .* ${container}\\n$`));
 });
 
-test("preload inspection shares the exact cumulative byte limit", async () => {
-    const candidate = (name: string, bytes: number): Skill => {
-        const baseDir = join(root, "preload-budget", name);
-        const filePath = join(baseDir, "SKILL.md");
-        const header = skill(name, "");
+function fileSkill(name: string, bytes: number): Skill {
+    const baseDir = join(root, "preload-budget", name);
+    const filePath = join(baseDir, "SKILL.md");
 
-        put(filePath, header + "x".repeat(bytes - Buffer.byteLength(header)));
+    put(filePath, skill(name, "").padEnd(bytes, "x"));
 
-        return {
-            name,
-            baseDir,
-            filePath,
-            description: name,
-            sourceInfo: { path: filePath, source: "test" } as Skill["sourceInfo"],
-            disableModelInvocation: false,
-        };
+    return {
+        name,
+        baseDir,
+        filePath,
+        description: name,
+        sourceInfo: { path: filePath, source: "test" } as Skill["sourceInfo"],
+        disableModelInvocation: name === "disabled",
     };
+}
 
+test("preload inspection shares the exact cumulative byte limit", async () => {
     const size = limitRow("skillPreloadBytes").default / 2;
     const candidates = [
-        candidate("first", size),
-        candidate("exact", size),
-        candidate("over", size + 1),
+        fileSkill("first", size),
+        fileSkill("exact", size),
+        fileSkill("over", size + 1),
     ];
     const inspect = (name: string) =>
         inspectPreloadSkills(
@@ -757,4 +758,98 @@ test("GET /api/bots/:id/tools includes instructions for file-backed and non-file
 
     assert.equal((await getTools(fileBotId)).instructions, "Original profile instructions.");
     assert.equal((await getTools(Number(nonFileBot.id))).instructions, "Direct bot instructions.");
+});
+
+/** Preloads whose files take `delay` to open (the last listed first, unless told), each open and close counted. */
+function slowPreloads(
+    sizes: Record<string, number>,
+    delay = (index: number, count: number) => 5 * (count - index),
+    onRead = () => {},
+) {
+    const names = Object.keys(sizes);
+    const candidates = names.map((name) => fileSkill(name, sizes[name]!));
+    const env = new NodeExecutionEnv({ cwd: work });
+    const open = env.openBinaryReader.bind(env);
+    const seen = { opened: 0, live: 0, closed: 0, most: 0, longest: 0 };
+
+    env.openBinaryReader = async (path, options, ctx) => {
+        seen.opened++;
+        seen.most = Math.max(seen.most, ++seen.live);
+        await sleep(delay(names.indexOf(basename(dirname(path))), names.length));
+
+        const result = await open(path, options, ctx);
+
+        if (result.ok) {
+            const { read, close } = result.value;
+
+            result.value.read = (offset, length, context) => {
+                seen.longest = Math.max(seen.longest, length);
+                onRead();
+
+                return read.call(result.value, offset, length, context);
+            };
+
+            result.value.close = async (context) => {
+                await close.call(result.value, context);
+                seen.closed++;
+                seen.live--;
+            };
+        } else {
+            seen.live--;
+        }
+
+        return result;
+    };
+
+    return {
+        seen,
+        inspect: (ctx = context) => inspectPreloadSkills(env, names, candidates, undefined, ctx),
+    };
+}
+
+const eight = Object.fromEntries([..."abcdefgh"].map((name) => [name, 100]));
+
+test("preloads are read four at a time, and judged in the order they are listed", async () => {
+    const max = limitRow("skillPreloadBytes").default;
+    const { seen, inspect } = slowPreloads({
+        first: max / 2,
+        broken: 100,
+        // Fits the whole budget it was read with, not what `first` leaves.
+        over: max / 2 + 1,
+        disabled: 100,
+        rest: max / 2,
+        none: 100,
+    });
+
+    rmSync(join(root, "preload-budget", "broken"), { recursive: true });
+    const check = await inspect();
+    const over = `Exceeds ${max / 1024} KiB preload budget`;
+
+    assert.deepEqual(check.entries, [
+        { name: "first", ok: true, bytes: max / 2 },
+        { name: "broken", ok: false, reason: "Unreadable or invalid SKILL.md" },
+        { name: "over", ok: false, reason: over },
+        { name: "disabled", ok: false, reason: "Disabled for model invocation" },
+        { name: "rest", ok: true, bytes: max / 2 },
+        { name: "none", ok: false, reason: over },
+    ]);
+    assert.equal(check.totalBytes, max);
+    // Not the missing one, nor the disabled one.
+    assert.deepEqual([seen.opened, seen.live, seen.closed], [4, 0, 4]);
+    assert.equal(seen.longest, max + 1);
+
+    const many = slowPreloads(eight);
+
+    assert.equal((await many.inspect()).ok, true);
+    assert.deepEqual([many.seen.most, many.seen.closed], [4, 8]);
+});
+
+test("a stopped preload throws once every file it opened is closed, and opens no more", async () => {
+    const stop = new AbortController();
+    // The first one stops while the other three are still opening.
+    const delay = (index: number) => 1 + 20 * index;
+    const { seen, inspect } = slowPreloads(eight, delay, () => stop.abort());
+
+    await assert.rejects(inspect(withAbortSignal(stop.signal, context)), { name: "AbortError" });
+    assert.deepEqual([seen.opened, seen.live, seen.closed], [4, 0, 1]);
 });

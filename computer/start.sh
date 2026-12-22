@@ -4,6 +4,7 @@
 set -eu
 cd /
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export DISPLAY="${DISPLAY:-:100}"
 runtime=/tmp/nadi
 export HOME="$runtime/desktop-home"
 export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
@@ -29,14 +30,34 @@ desktop() {
     fluxbox=$!
 }
 
+a11y() {
+    atspi=""
+    for bin in /usr/libexec/at-spi-bus-launcher /usr/lib/at-spi2-core/at-spi-bus-launcher; do
+        if [ -x "$bin" ]; then
+            "$bin" --launch-immediately >>"$runtime/atspi.log" 2>&1 &
+            atspi=$!
+            return 0
+        fi
+    done
+}
+
 : >"$runtime/xvfb.log"
 : >"$runtime/fluxbox.log"
+: >"$runtime/atspi.log"
 display
 
-# Chromium expects a session bus; programs started later (the browser, from nadi-browser) find it in this file.
+# Chromium and accessible GUI apps share one session bus and AT-SPI2 environment via this file.
 eval "$(dbus-launch --sh-syntax)"
-printf "export DBUS_SESSION_BUS_ADDRESS='%s'\n" "$DBUS_SESSION_BUS_ADDRESS" >"$runtime/dbus-session"
+export ACCESSIBILITY_ENABLED=1 GTK_MODULES=gail:atk-bridge QT_ACCESSIBILITY=1 NO_AT_BRIDGE=0
+cat >"$runtime/dbus-session" <<EOF
+export DBUS_SESSION_BUS_ADDRESS='$DBUS_SESSION_BUS_ADDRESS'
+export ACCESSIBILITY_ENABLED=1
+export GTK_MODULES=gail:atk-bridge
+export QT_ACCESSIBILITY=1
+export NO_AT_BRIDGE=0
+EOF
 
+a11y
 desktop
 
 # A container whose display died still shows as running, and every desktop and browser action would fail on it until
@@ -51,10 +72,15 @@ while sleep 2; do
     if ! alive "$xvfb"; then
         echo "Nadi: the display stopped; starting it again" >>"$runtime/xvfb.log"
         kill "$fluxbox" 2>/dev/null || true
+        [ -n "$atspi" ] && kill "$atspi" 2>/dev/null || true
         display
+        a11y
         desktop
     elif ! alive "$fluxbox"; then
         echo "Nadi: the desktop stopped; starting it again" >>"$runtime/fluxbox.log"
         desktop
+    elif [ -n "$atspi" ] && ! alive "$atspi"; then
+        echo "Nadi: the accessibility bus stopped; starting it again" >>"$runtime/atspi.log"
+        a11y
     fi
 done

@@ -402,9 +402,9 @@ test("signing out forgets the unsent words (pi-pocket 62d89658)", real, async ()
     await until(
         async () =>
             await inPage<boolean>(
-                `return JSON.stringify(Object.keys(localStorage).every((key) => !/^pocket\\.(?:draft|pastes|sendRequest)\\./.test(key)))`,
+                `return JSON.stringify(location.pathname === "/" && document.readyState === "complete" && Object.keys(localStorage).every((key) => !/^pocket\\.(?:draft|pastes|sendRequest)\\./.test(key)))`,
             ).catch(() => false),
-        "drafts forgotten",
+        "signed out and drafts forgotten",
     );
     await signInAs(page, base, app.config.ownerToken);
 });

@@ -3,10 +3,13 @@ import {
     allSidebarProfileSessions,
     collapsedBotSessions,
     expandedSidebarProfileSessions,
+    optedInRoutineLatestIds,
     resolveBotActiveDelegations,
     SIDEBAR_COLLAPSED_UNREAD_CAP,
     SIDEBAR_EXPANDED_MAX,
 } from "./profile-session-list.js";
+import { isPulsePinned } from "../sessions/list/sidebar-layout.js";
+import { getSharedVital, SidebarPulseRow } from "../triggers/vitals-pane.js";
 
 export { SIDEBAR_COLLAPSED_UNREAD_CAP, SIDEBAR_EXPANDED_MAX };
 import {
@@ -91,6 +94,111 @@ function BotMore({ bot }) {
     </button>`;
 }
 
+function botOptInView(sessions, botId, sidebarLayout) {
+    const pinnedRoutineKeys = sidebarLayout?.pinnedRoutines ?? [];
+    const optedInRoutines = optedInRoutineLatestIds(sessions, botId, pinnedRoutineKeys);
+    const pulseVital = isPulsePinned(sidebarLayout, botId) ? getSharedVital(botId) : undefined;
+
+    return { pinnedRoutineKeys, optedInRoutines, pulseVital };
+}
+
+function renderBotPulseRow({
+    collapsed,
+    showPulseShortcut,
+    botId,
+    pulseVital,
+    groupsOpen,
+    conversationId,
+}) {
+    if (collapsed || !showPulseShortcut) {
+        return null;
+    }
+
+    return html`<${SidebarPulseRow}
+        botId=${botId}
+        vital=${pulseVital}
+        current=${!groupsOpen && pulseVital.pulseChatId === conversationId}
+    />`;
+}
+
+function branchHasPriority(
+    chat,
+    { activeId, pinnedSet, optedInRoutines, isWorking, isFailed, isUnread },
+) {
+    return (
+        chat.waiting === true ||
+        isWorking(chat) ||
+        isFailed(chat) ||
+        isUnread(chat) ||
+        chat.id === activeId ||
+        pinnedSet.has(chat.id) ||
+        optedInRoutines.has(chat.id)
+    );
+}
+
+function makeBranchVisibility({
+    activeId,
+    pinnedSet,
+    optedInRoutines,
+    isWorking,
+    isFailed,
+    isUnread,
+    delegations,
+    forkTree,
+}) {
+    const empty = new Set();
+    const rootCtx = { activeId, pinnedSet, optedInRoutines, isWorking, isFailed, isUnread };
+    const kidCtx = {
+        activeId,
+        pinnedSet: empty,
+        optedInRoutines: empty,
+        isWorking,
+        isFailed,
+        isUnread,
+    };
+
+    return (chat) => {
+        if (
+            branchHasPriority(chat, rootCtx) ||
+            (delegations.byParent.get(chat.id)?.length ?? 0) > 0
+        ) {
+            return true;
+        }
+
+        const kids = forkTree.childrenByParent.get(chat.id);
+
+        return Boolean(
+            kids?.some(
+                (f) =>
+                    branchHasPriority(f, kidCtx) ||
+                    (delegations.byParent.get(f.id)?.length ?? 0) > 0,
+            ),
+        );
+    };
+}
+
+function botListDisplayState({ reorder, hideActions, collapsed, topAllChats, chats, pulseVital }) {
+    const showPulseShortcut = Boolean(!reorder && !hideActions && pulseVital);
+    const hasAnyChats = Boolean(
+        !reorder && !hideActions && (topAllChats.length > 0 || showPulseShortcut),
+    );
+    const showList = Boolean(
+        hasAnyChats && (chats.length > 0 || (!collapsed && showPulseShortcut)),
+    );
+
+    return { showPulseShortcut, hasAnyChats, showList };
+}
+
+function delegationTargetLabel(chat, ownBotId, botNames) {
+    const targetId = chat.profileId ?? chat.worksFor?.id;
+
+    if (!targetId || targetId === ownBotId) {
+        return null;
+    }
+
+    return `→ ${botNames.get(targetId) ?? targetId}`;
+}
+
 /** Both kinds of launch button sit next to, not inside, the More action and session links. */
 export function BotGroup({
     bot,
@@ -104,10 +212,15 @@ export function BotGroup({
     onTogglePinSession,
     onArchiveSession,
 }) {
-    const { sessions, conversationId, tool } = store.state;
+    const { sessions, conversationId, tool, sidebarLayout } = store.state;
     const { botRecentCount, botDelegations } = prefs();
     const includeDelegations = botDelegations === true;
     const pinnedSet = new Set(pinnedSessionIds);
+    const { pinnedRoutineKeys, optedInRoutines, pulseVital } = botOptInView(
+        sessions,
+        bot.id,
+        sidebarLayout,
+    );
     const groupsOpen = tool?.kind === "groups";
     const activeId = !groupsOpen ? (conversationId ?? undefined) : undefined;
     const linkedWorking = linkedAtWork(sessions);
@@ -118,6 +231,7 @@ export function BotGroup({
         includeDelegations,
         includeRoutines: true,
         pinnedIds: pinnedSessionIds,
+        pinnedRoutineKeys,
         activeId,
         isWorking,
         isFailed,
@@ -142,49 +256,18 @@ export function BotGroup({
         isWorking: atWork,
     });
     const botNames = new Map(sessions.filter((s) => s.bot?.id).map((s) => [s.bot.id, s.bot.name]));
+    const delegationMetaOf = (chat) => delegationTargetLabel(chat, bot.id, botNames);
 
-    const delegationMetaOf = (chat) => {
-        const targetId = chat.profileId ?? chat.worksFor?.id;
-
-        if (!targetId || targetId === bot.id) {
-            return null;
-        }
-
-        const name = botNames.get(targetId) ?? targetId;
-
-        return `→ ${name}`;
-    };
-
-    const branchNeedsVisibility = (chat) => {
-        if (
-            chat.waiting === true ||
-            isWorking(chat) ||
-            isFailed(chat) ||
-            isUnread(chat) ||
-            chat.id === activeId ||
-            pinnedSet.has(chat.id)
-        ) {
-            return true;
-        }
-
-        if ((delegations.byParent.get(chat.id)?.length ?? 0) > 0) {
-            return true;
-        }
-
-        const kids = forkTree.childrenByParent.get(chat.id);
-
-        return Boolean(
-            kids?.some(
-                (f) =>
-                    f.waiting === true ||
-                    isWorking(f) ||
-                    isFailed(f) ||
-                    isUnread(f) ||
-                    f.id === activeId ||
-                    (delegations.byParent.get(f.id)?.length ?? 0) > 0,
-            ),
-        );
-    };
+    const branchNeedsVisibility = makeBranchVisibility({
+        activeId,
+        pinnedSet,
+        optedInRoutines,
+        isWorking,
+        isFailed,
+        isUnread,
+        delegations,
+        forkTree,
+    });
 
     const topRecentChats = topAllChats.filter(
         (chat, index) => index < botRecentCount || branchNeedsVisibility(chat),
@@ -214,8 +297,14 @@ export function BotGroup({
         : expandedAll && canExpandInline
           ? expandedChats
           : topRecentChats;
-    const hasAnyChats = !reorder && !hideActions && topAllChats.length > 0;
-    const showList = hasAnyChats && chats.length > 0;
+    const { showPulseShortcut, hasAnyChats, showList } = botListDisplayState({
+        reorder,
+        hideActions,
+        collapsed,
+        topAllChats,
+        chats,
+        pulseVital,
+    });
     const hasCollapsedOverflow =
         collapsed &&
         collapsedPeek !== null &&
@@ -325,6 +414,14 @@ export function BotGroup({
                     class=${`bot-session-list ${collapsed ? "is-peek" : ""}`}
                     aria-label=${`${bot.name} recent and running sessions`}
                 >
+                    ${renderBotPulseRow({
+                        collapsed,
+                        showPulseShortcut,
+                        botId: bot.id,
+                        pulseVital,
+                        groupsOpen,
+                        conversationId,
+                    })}
                     ${chats.map((chat, idx) => {
                         const isPinned = pinnedSet.has(chat.id);
                         const prevPinned = idx > 0 && pinnedSet.has(chats[idx - 1].id);

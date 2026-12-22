@@ -55,6 +55,7 @@ nadi.team-work conversation history=latest fork=initial
 nadi.tool-output conversation family history=latest fork=initial
 nadi.turn-grants conversation history=latest fork=initial
 nadi.user-attention session
+nadi.user-ui-state session
 nadi.work-grants conversation history=latest fork=initial
 pocket.artifact-body conversation family history=latest fork=current
 pocket.artifacts conversation history=latest fork=current
@@ -91,6 +92,10 @@ pocket.spend session
 pocket.subagents conversation history=latest fork=initial
 pocket.turns conversation history=latest fork=initial
 x.nadi-apps.settings session
+x.nadi-radar.state session
+x.nadi-radar.widget-state session
+x.nadi.attention session
+x.nadi.pulse-log session
 x.nadi.samskara-snapshot conversation history=latest fork=initial
 x.noid-evals.runs session
 x.noid-evals.settings session

@@ -1,7 +1,8 @@
 // The Browser panel's state, for everything that opens it: whether it is open, and opening an address in it. The
 // panel itself is browser-panel.js.
 
-import { api, attempt, closePeople, notify, store } from "../sessions/stream/store.js";
+import { panelChange } from "../sessions/settings/shelf-state.js";
+import { api, attempt, notify, store } from "../sessions/stream/store.js";
 
 const OPEN_KEY = "nadi.browser";
 
@@ -14,19 +15,14 @@ export const browserAvailable = () =>
  * the Files tile's place.
  */
 export function setBrowserOpen(open) {
-    sessionStorage.setItem(OPEN_KEY, open ? "1" : "0");
-
     if (open) {
-        sessionStorage.setItem("nadi.files", "0");
-        closePeople();
-    }
+        const { sheet } = store.state;
 
-    // One panel beside the conversation at a time: the browser takes the Files tile's place too.
-    store.set({
-        browserOpen: open,
-        drawer: false,
-        ...(open ? { filesOpen: false, lookPanel: null } : {}),
-    });
+        store.set({ ...panelChange("browser"), sheet: sheet?.type === "viewer" ? null : sheet });
+    } else {
+        sessionStorage.setItem(OPEN_KEY, "0");
+        store.set({ browserOpen: false, drawer: false });
+    }
 }
 
 export const toggleBrowser = () => setBrowserOpen(!store.state.browserOpen);

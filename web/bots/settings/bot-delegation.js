@@ -40,26 +40,33 @@ function BotFace({ bot, size }) {
     return html`<${Face} ...${faceOf(bot)} size=${size} />`;
 }
 
-function RecipientChips({ bots, sender, names, onPick, disabled }) {
+/**
+ * Recipients as chips. For several senders (no `sender`), `partial` names only some of them have, and `onToggle`
+ * sets one recipient on or off for all of them.
+ */
+export function RecipientChips({ bots, sender, names, partial = [], onPick, onToggle, disabled }) {
     const targets = new Map(
         [...bots.values()]
-            .filter((bot) => !bot.main && bot.id !== sender.id)
+            .filter((bot) => !bot.main && bot.id !== sender?.id)
             .sort((a, b) => a.name.localeCompare(b.name))
             .map((bot) => [bot.name.toLowerCase(), bot]),
     );
-    const choices = new Set([...targets.keys(), ...names]);
+    const choices = new Set([...targets.keys(), ...names, ...partial]);
 
     return html`<div class="chips bot-recipient-chips">
         ${[...choices].map((name) => {
             const bot = targets.get(name);
             const toggle = (on) =>
-                onPick(on ? [...names, name] : names.filter((old) => old !== name));
+                onToggle
+                    ? onToggle(name, on)
+                    : onPick(on ? [...names, name] : names.filter((old) => old !== name));
 
             return html`<${BotChip}
                 key=${name}
                 bot=${bot}
                 label=${name}
                 on=${names.includes(name)}
+                partial=${partial.includes(name)}
                 onToggle=${toggle}
                 disabled=${disabled}
             />`;

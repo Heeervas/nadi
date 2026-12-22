@@ -120,6 +120,33 @@
     white-space: nowrap;
     font-size: 11.5px;
 }
+.ev-pill--running {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+}
+.ev-pill--queued {
+    color: var(--accent-2);
+    border-color: var(--accent-line);
+}
+.ev-pill--done {
+    color: var(--ok);
+    background: var(--ok-soft);
+}
+.ev-pill--warn {
+    color: var(--warn);
+    background: var(--warn-soft);
+    border-color: var(--warn-line);
+}
+.ev-pill--error {
+    color: var(--err);
+    background: var(--err-soft);
+    border-color: var(--err-line);
+}
+.ev-pill--draft {
+    color: var(--muted);
+    border-color: var(--hair-2);
+}
 .ev-run-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -362,6 +389,9 @@
     display: grid;
     gap: 2px;
     min-width: 0;
+}
+.ev-row-main .ev-progress {
+    margin-top: 4px;
 }
 .ev-row-title {
     font-weight: 500;

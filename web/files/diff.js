@@ -17,6 +17,12 @@ import {
     readBrowserPreference,
     store,
 } from "../sessions/stream/store.js";
+import {
+    onDiffViewedChange,
+    readDiffViewed as readViewed,
+    setDiffViewed,
+    writeDiffViewed as writeViewed,
+} from "../sessions/stream/ui-state-sync.js";
 import { html, Icon, Loader, openFile, shortPath } from "../shell/ui.js";
 
 // ─── Preferences ────────────────────────────────────────────────────────────────────
@@ -782,20 +788,6 @@ function WrapToggle() {
 
 // ─── Review: every change in the folder ───────────────────────────────────────────────
 
-const VIEWED_KEY = "nadi.viewed";
-
-function readViewed(id) {
-    try {
-        return JSON.parse(readBrowserPreference(localStorage, `${VIEWED_KEY}.${id}`)) ?? {};
-    } catch {
-        return {};
-    }
-}
-
-function writeViewed(id, viewed) {
-    localStorage.setItem(`${VIEWED_KEY}.${id}`, JSON.stringify(viewed));
-}
-
 /** How long after the conversation moves on the changes are read again: soon when quiet, less often while Pi works. */
 const QUIET_WAIT = 1200;
 const BUSY_WAIT = 4000;
@@ -1263,6 +1255,22 @@ function ReviewFile({
  * near the screen. Keys: j and k go to the next and previous file, n and p to the next and previous hunk, v marks the
  * file at the top as viewed, s switches the layout, w wrapping.
  */
+function useDiffViewed(id) {
+    const [viewed, setViewedState] = useState(() => readViewed(id));
+
+    useEffect(() => {
+        setViewedState(readViewed(id));
+
+        return onDiffViewedChange(
+            (k) => String(k) === String(id) && setViewedState(readViewed(id)),
+        );
+    }, [id]);
+
+    const setViewed = (path, print) => setViewedState(setDiffViewed(id, path, print));
+
+    return [viewed, setViewedState, setViewed];
+}
+
 export function DiffReview({ active = true, autoFocus = false, covering = false }) {
     const id = store.state.conversationId;
     const { server, view } = store.state;
@@ -1276,7 +1284,7 @@ export function DiffReview({ active = true, autoFocus = false, covering = false 
         load().finally(() => store.set({}));
     };
 
-    const [viewed, setViewedState] = useState(() => readViewed(id));
+    const [viewed, setViewedState, setViewed] = useDiffViewed(id);
     const [folded, setFolded] = useState({});
     const [filter, setFilter] = useState("");
     const [onlyPi, setOnlyPi] = useState(false);
@@ -1293,9 +1301,6 @@ export function DiffReview({ active = true, autoFocus = false, covering = false 
 
     const wasActive = useRef(active);
 
-    useEffect(() => {
-        setViewedState(readViewed(id));
-    }, [id]);
     // Keys reach the review when someone asks for it (its tab picked, the tile opened on it, the sheet), away from touch
     // screens: not on a reload, nor on a phone, where it would only move the page.
     const ask = store.state.filesAsk;
@@ -1315,22 +1320,6 @@ export function DiffReview({ active = true, autoFocus = false, covering = false 
         }
     }, [ask, changes !== null]);
 
-    /** Mark a file viewed as of the diff `print` names, or not viewed (undefined), kept for this device. */
-    const setViewed = (path, print) =>
-        setViewedState((before) => {
-            const next = { ...before };
-
-            if (print === undefined) {
-                delete next[path];
-            } else {
-                next[path] = print;
-            }
-
-            writeViewed(id, next);
-
-            return next;
-        });
-
     // Marks of files that are no longer changed (committed, or put back) go: they would never be seen again.
     useEffect(() => {
         if (!changes?.repo || changes.more > 0) {
@@ -1338,20 +1327,15 @@ export function DiffReview({ active = true, autoFocus = false, covering = false 
         }
 
         const listed = new Set(changes.files.map((file) => file.path));
+        const before = readViewed(id);
+        const kept = Object.fromEntries(
+            Object.entries(before).filter(([path]) => listed.has(path)),
+        );
 
-        setViewedState((before) => {
-            const kept = Object.fromEntries(
-                Object.entries(before).filter(([path]) => listed.has(path)),
-            );
-
-            if (Object.keys(kept).length === Object.keys(before).length) {
-                return before;
-            }
-
+        if (Object.keys(kept).length !== Object.keys(before).length) {
             writeViewed(id, kept);
-
-            return kept;
-        });
+            setViewedState(kept);
+        }
     }, [changes]);
 
     const files = (changes?.files ?? [])
@@ -1608,18 +1592,10 @@ export function DiffReview({ active = true, autoFocus = false, covering = false 
                             onViewed=${setViewed}
                             onLoaded=${(path, print) => {
                                 prints.current[path] = print;
-                                // Marked viewed before its diff arrived: as of this one.
-                                setViewedState((before) => {
-                                    if (before[path] !== "?") {
-                                        return before;
-                                    }
 
-                                    const next = { ...before, [path]: print };
-
-                                    writeViewed(id, next);
-
-                                    return next;
-                                });
+                                if (readViewed(id)[path] === "?") {
+                                    setViewedState(setDiffViewed(id, path, print));
+                                }
                             }}
                             onChanged=${load}
                         />`,

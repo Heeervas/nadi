@@ -1,3 +1,4 @@
+import { startUrlDownload } from "/shell/downloads.js";
 import { RunFrame } from "/sessions/transcript/run-frame.js";
 import { formatBytes } from "./model.js";
 
@@ -58,21 +59,18 @@ async function fetchArtifact(runId, trialId, relPath, download, signal) {
     return res;
 }
 
-export async function downloadArtifact(nadi, runId, trialId, art) {
-    try {
-        const blob = await (await fetchArtifact(runId, trialId, art.relPath, true)).blob();
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement("a");
+export function downloadArtifact(nadi, runId, trialId, art) {
+    const url = `/api/x/nadi-evals/runs/${encodeURIComponent(runId)}/trials/${encodeURIComponent(trialId)}/artifact?path=${encodeURIComponent(art.relPath)}&download=1`;
+    const filename = art.name || art.relPath.split("/").pop() || "artifact";
 
-        anchor.href = url;
-        anchor.download = art.name || art.relPath.split("/").pop() || "artifact";
-        document.body.append(anchor);
-        anchor.click();
-        anchor.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1500);
-    } catch (err) {
-        nadi.notify("error", err?.message ?? "Could not download artifact.");
-    }
+    return startUrlDownload({
+        url,
+        filename,
+        size: typeof art.bytes === "number" ? art.bytes : null,
+        headers: { "X-Nadi": "1" },
+        copyable: false,
+        onError: (err) => nadi.notify("error", err?.message ?? "Could not download artifact."),
+    });
 }
 
 async function readPreview(kind, res) {

@@ -162,7 +162,10 @@ export class Spend {
     /** What each routine's runs spent in other chats than its own, by the routine's own chat (`SpendDoc.routines`). */
     readonly #routineUse = new Map<ConversationId, { cost: number; tokens: number }>();
     /** The schedule each task belongs to, and the chat it is in: a routine's runs are found by their task. */
-    readonly #scheduleTasks = new Map<string, { home: ConversationId; id: string }>();
+    readonly #scheduleTasks = new Map<
+        string,
+        { home: ConversationId; id: string; program?: boolean }
+    >();
     /** What `SpendDoc` says each person spent, as of the last count. */
     #people: Record<string, number> = {};
     /** Runs being stopped for a limit, until they end: each is stopped, and announced, once. */
@@ -331,8 +334,17 @@ export class Spend {
     /** Learn which task each of a chat's schedules is, to find the routine a run belongs to. */
     noteSchedules(home: ConversationId, items: Record<string, Schedule>): void {
         for (const item of Object.values(items)) {
-            this.#scheduleTasks.set(String(item.taskId), { home, id: item.id });
+            this.#scheduleTasks.set(String(item.taskId), {
+                home,
+                id: item.id,
+                ...(item.program !== undefined ? { program: true } : {}),
+            });
         }
+    }
+
+    /** Originating schedule for a task id (`attribution.scheduleTaskOf`). */
+    scheduleOf(task: string): { home: ConversationId; id: string; program?: boolean } | undefined {
+        return this.#scheduleTasks.get(task);
     }
 
     /** The sessions over this one whose limit counts it: they show the team's spend, so they follow this usage. */

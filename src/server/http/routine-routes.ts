@@ -2,6 +2,7 @@
  * Owner-only API routes for B1-pilot routines and Host gate scripts:
  * - `GET /api/gates` — list gate scripts in `<dataDir>/gates`
  * - `GET /api/routines` — Cron routines + Hooks summary for the sidebar Routines section
+ * - `GET /api/routines/:home[/:scheduleId]` — that one routine, as its row in the list
  * - `POST /api/routines` — create a repeating routine in its own session (idempotent by `attemptId`)
  * - `PUT /api/hooks/:id/gate` — attach, change or detach a gate on an unsigned owner webhook
  * - `PUT /api/c/:id/schedules/:scheduleId/gate` — attach, change or detach a gate on a repeating schedule
@@ -13,18 +14,22 @@
  * - `POST /api/c/:id/schedules/:scheduleId/move` — `{ bot }`: the routine moves to that bot's new routine chat
  */
 import type { ConversationId } from "@earendil-works/pi-durable";
+import type { NadiApp } from "../app.ts";
 import { HttpError } from "../runtime/errors.ts";
+import type { Schedule } from "../storage/docs.ts";
 import { listRoutineCalendar } from "../triggers/routine-calendar.ts";
 import { listGates } from "../access/gates.ts";
 import { retainedRoutineModel, saveRoutineModel } from "../triggers/routine-model.ts";
 import { testInputs } from "../triggers/program-test.ts";
 import { MAX_PROGRAM_DECISION_BYTES } from "../triggers/routine-program.ts";
 import {
+    type CronRoutineRow,
     createRoutine,
     editRoutine,
     listRoutines,
     moveRoutine,
     ownerScheduleView,
+    readRoutine,
 } from "../triggers/routines.ts";
 import { type ApiRequest, json, readJson } from "./io.ts";
 
@@ -63,6 +68,33 @@ export async function gateApiRoutes(route: ApiRequest, parts: string[], method: 
     throw new HttpError(404, "Unknown API route");
 }
 
+/** What the routine's page and list show of its model, or of what its program may read. */
+async function addOwnerFields(app: NadiApp, row: CronRoutineRow, schedule: Schedule) {
+    row.modelChoice = schedule.modelChoice;
+
+    if (!row.program) {
+        row.retainedModel = await retainedRoutineModel(
+            app,
+            row.sessionId as ConversationId,
+            schedule,
+        );
+
+        return;
+    }
+
+    const input = await testInputs(app, schedule).catch(() => undefined);
+
+    const fields = input?.grant.reads.map((r) =>
+        "path" in r ? "Read · " + r.path : `${r.server} · ${r.operation} ${JSON.stringify(r.args)}`,
+    );
+
+    if (input?.grant.classify) {
+        fields?.push('Classifier fixture (only for ambiguity), e.g. {"priority": 0.9}');
+    }
+
+    row.program.fields = fields;
+}
+
 export async function routineApiRoutes(route: ApiRequest, parts: string[], method: string) {
     requireUnscopedOwner(route, "Only the owner can manage routines.");
 
@@ -81,38 +113,25 @@ export async function routineApiRoutes(route: ApiRequest, parts: string[], metho
         return json(route.response, 200, result);
     }
 
+    if (method === "GET" && /^\d+$/.test(parts[1] ?? "") && parts.length <= 3) {
+        const row = await readRoutine(
+            route.app,
+            route.user,
+            { home: Number(parts[1]) as unknown as ConversationId, scheduleId: parts[2] },
+            (row, schedule) => addOwnerFields(route.app, row, schedule),
+        );
+
+        return json(route.response, 200, row);
+    }
+
     if (parts[1] !== undefined) {
         throw new HttpError(404, "Unknown API route");
     }
 
     if (method === "GET") {
-        const list = await listRoutines(route.app, route.user, async (row, schedule) => {
-            row.modelChoice = schedule.modelChoice;
-
-            if (!row.program) {
-                row.retainedModel = await retainedRoutineModel(
-                    route.app,
-                    row.sessionId as ConversationId,
-                    schedule,
-                );
-
-                return;
-            }
-
-            const input = await testInputs(route.app, schedule).catch(() => undefined);
-
-            const fields = input?.grant.reads.map((r) =>
-                "path" in r
-                    ? "Read · " + r.path
-                    : `${r.server} · ${r.operation} ${JSON.stringify(r.args)}`,
-            );
-
-            if (input?.grant.classify) {
-                fields?.push('Classifier fixture (only for ambiguity), e.g. {"priority": 0.9}');
-            }
-
-            row.program.fields = fields;
-        });
+        const list = await listRoutines(route.app, route.user, (row, schedule) =>
+            addOwnerFields(route.app, row, schedule),
+        );
 
         return json(route.response, 200, list);
     }

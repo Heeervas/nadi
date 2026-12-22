@@ -14,7 +14,12 @@ const layout = {
     sessionPins: [4],
 };
 
-type Layout = typeof layout & { unread?: number[]; collapsedBots?: string[] };
+type Layout = typeof layout & {
+    unread?: number[];
+    collapsedBots?: string[];
+    pinnedRoutines?: string[];
+    pinnedPulses?: string[];
+};
 type Post = { user: string; rev: number; layout: Layout };
 type Reply = { accepted?: boolean; rev: number; layout: Layout };
 const tick = () => new Promise<void>((done) => setImmediate(done));
@@ -321,4 +326,98 @@ test("backup refusal and 400 keep the local layout; an account change blocks sta
     assert.deepEqual(a.state().pinned, []);
     a.sync.hello("B", { rev: 0, layout: null });
     assert.equal(a.posts.length, 2, "no previous-account seed");
+});
+
+for (const echo of [false, true]) {
+    test(`pinnedRoutines and pinnedPulses deltas survive a rejected revision conflict (echo first: ${echo})`, async () => {
+        const a = browser();
+        const base = { ...layout, pinnedRoutines: ["10:r1"], pinnedPulses: ["om"] };
+
+        a.sync.hello("A", { rev: 1, layout: base });
+        a.sync.edit({
+            sidebarLayout: {
+                ...a.state().sidebarLayout,
+                pinnedRoutines: ["10:r1", "20:r2"],
+                pinnedPulses: ["om", "work"],
+            },
+        });
+        const winner = {
+            rev: 2,
+            layout: {
+                ...base,
+                sessionPins: [5],
+                pinnedRoutines: ["10:r1", "30:r3"],
+                pinnedPulses: ["om", "coach"],
+            },
+        };
+
+        if (echo) {
+            a.sync.receive(winner);
+        }
+
+        a.posts[0]!.resolve({ ...winner, accepted: false });
+        await tick();
+        assert.deepEqual(a.state().pinned, [5]);
+        assert.deepEqual(a.state().sidebarLayout.pinnedRoutines, ["10:r1", "30:r3", "20:r2"]);
+        assert.deepEqual(a.state().sidebarLayout.pinnedPulses, ["om", "coach", "work"]);
+        assert.equal(a.posts.length, 2);
+        assert.equal(a.posts[1]!.rev, 2);
+        assert.deepEqual(a.posts[1]!.layout.pinnedRoutines, ["10:r1", "30:r3", "20:r2"]);
+        assert.deepEqual(a.posts[1]!.layout.pinnedPulses, ["om", "coach", "work"]);
+    });
+}
+
+test("clean stale cache on startup does not resurrect opt-ins removed on another device", () => {
+    const disk = new Map([
+        ["nadi.sidebarSync", JSON.stringify({ user: "A", rev: 1, dirty: false })],
+        [
+            LAYOUT,
+            JSON.stringify({
+                ...layout,
+                pinnedRoutines: ["10:r1"],
+                pinnedPulses: ["work"],
+            }),
+        ],
+    ]);
+    const a = browser(disk);
+
+    a.sync.hello("A", {
+        rev: 2,
+        layout: { ...layout, pinnedRoutines: [], pinnedPulses: [] },
+    });
+    assert.deepEqual(a.state().sidebarLayout.pinnedRoutines, []);
+    assert.deepEqual(a.state().sidebarLayout.pinnedPulses, []);
+    assert.equal(a.posts.length, 0);
+});
+
+test("two broadcasts before a rejected POST still preserve the local opt-in delta", async () => {
+    const a = browser();
+    const base = { ...layout, pinnedRoutines: ["10:r1"], pinnedPulses: ["om"] };
+
+    a.sync.hello("A", { rev: 1, layout: base });
+    a.sync.edit({
+        sidebarLayout: {
+            ...a.state().sidebarLayout,
+            pinnedRoutines: ["10:r1", "20:r2"],
+            pinnedPulses: ["om", "work"],
+        },
+    });
+    a.sync.receive({
+        rev: 2,
+        layout: { ...base, pinnedRoutines: ["10:r1", "30:r3"], pinnedPulses: ["om"] },
+    });
+    a.sync.receive({
+        rev: 3,
+        layout: { ...base, pinnedRoutines: ["10:r1", "30:r3"], pinnedPulses: ["om", "coach"] },
+    });
+    a.posts[0]!.resolve({
+        accepted: false,
+        rev: 2,
+        layout: { ...base, pinnedRoutines: ["10:r1", "30:r3"], pinnedPulses: ["om"] },
+    });
+    await tick();
+    assert.deepEqual(a.state().sidebarLayout.pinnedRoutines, ["10:r1", "30:r3", "20:r2"]);
+    assert.deepEqual(a.state().sidebarLayout.pinnedPulses, ["om", "coach", "work"]);
+    assert.equal(a.posts.length, 2);
+    assert.equal(a.posts[1]!.rev, 3);
 });

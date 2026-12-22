@@ -127,6 +127,8 @@ export type CaseRating = {
     note: string;
     ratedAt: number;
 };
+export type RunState = "preview" | "queued" | "running" | "paused" | "done" | "cancelled";
+export type RunView = Run & { queuePosition?: number };
 export type Run = {
     id: string;
     name: string;
@@ -141,7 +143,9 @@ export type Run = {
     spec: EvalSpec;
     manifestHash: string;
     createdAt: number;
-    state: "preview" | "running" | "paused" | "done" | "cancelled";
+    state: RunState;
+    queuedAt?: number;
+    queuedFrom?: "preview" | "paused";
     taskId?: string;
     archived?: boolean;
     cleanupPending?: boolean;
@@ -152,6 +156,10 @@ export type Run = {
     caseRatings?: CaseRating[];
     revisions?: RegradeRevision[];
 };
+
+export function queueFields(run: RunView) {
+    return run.state === "queued" ? { queuePosition: run.queuePosition } : {};
+}
 
 export function runSnapshot(run: Run): Run {
     return copyJson({ caseRatings: [], revisions: [], ...run }) as Run;

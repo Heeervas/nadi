@@ -26,9 +26,8 @@ import {
 } from "../bots/bot-workspaces.ts";
 import type { BotProfile } from "../bots/bots.ts";
 import { COMPUTER_BOTS, COMPUTER_WORKSPACES_BOTS, inComputerWorkspaces } from "./computer.ts";
-import { DESKTOP_EXTENSION } from "./access/desktop.ts";
 import { ownerOf } from "../bots/owner.ts";
-import { TOOL_POLICY_GUARD } from "../tools/tool-policy.ts";
+import { DESKTOP_EXTENSION, TOOL_POLICY_GUARD } from "../tools/policy-types.ts";
 
 const context = BACKGROUND_CONTEXT;
 const SOURCE = [

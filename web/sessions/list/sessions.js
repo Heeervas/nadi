@@ -1,15 +1,33 @@
 // The sidebar: the rail (Pi, the tools, and you; folded, numbered sessions too) and the session list beside it, in the
 // sidebar, the drawer, and a phone's home screen; and the order and archiving of sessions.
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Avatar } from "../../bots/avatar.js";
+import { SidebarRadarButton } from "../../bots/home.js";
 import { Face, faceOf } from "../../faces/face.js";
 import { useBack } from "../../shell/back.js";
 import { isUnscopedOwner } from "../../access/gate-ui.js";
 import { foldedMatch } from "../transcript/format/fold-case.js";
 import { wholeOnTile } from "../../shell/peeks.js";
-import { RoutinesPane } from "../../triggers/routines-pane.js";
+import {
+    broadcastPane,
+    ownerTabView,
+    PaneTabs,
+    readPane,
+    resolvePaneChoice,
+    syncedPaneForSession,
+    useSyncedPane,
+} from "./pane-tabs.js";
 import { sessionForest, unfolded } from "./session-tree.js";
-import { globalSessionRows, inBotList, paneActivity } from "../../bots/profile-session-list.js";
+import {
+    groupVisibleCount,
+    isActionableDelegation,
+    isQuietDelegationsView,
+    linkedTreeParents,
+    matchesSessionLens,
+    resolveListView,
+    shouldPeekGroupRow,
+} from "./session-visibility.js";
+import { globalSessionRows, inBotList } from "../../bots/profile-session-list.js";
 import { paneRow } from "../panes/panes.js";
 import {
     actions,
@@ -19,12 +37,12 @@ import {
     chatReadStored,
     collab,
     editSidebar,
+    getSessionIndex,
     navigate,
     notify,
     isUnread,
     mayAllow,
     openSheet,
-    foldsNow,
     holdsOpen,
     readBrowserPreference,
     scoped,
@@ -32,7 +50,6 @@ import {
     setChatReadAt,
     setUnread,
     store,
-    toggleFoldedLinked,
     workspaceOrder,
 } from "../stream/store.js";
 import {
@@ -73,13 +90,15 @@ import {
     SessionStateBadge,
 } from "./session-row-parts.js";
 import {
-    finishedUnseen,
-    fromServer,
-    isGroupUnread,
-    markSeen,
-    restoreSeen,
-    seenSnapshot,
-} from "./seen.js";
+    createRowHandlers,
+    memoSessionRow,
+    routineToolKey,
+    rowStoreFlags,
+    sameRowProps,
+    sessionLensStats,
+    shouldSyncOpenSession,
+} from "./session-row-memo.js";
+import { fromServer, markSeen, restoreSeen, seenSnapshot } from "./seen.js";
 import { isPinned, prefs, setPrefs } from "../../appearance/theme.js";
 import {
     APPLE,
@@ -115,6 +134,7 @@ import {
     sessionMark,
     stateMark,
     toSessions,
+    unseenResult,
 } from "./session-state.js";
 
 export {
@@ -168,13 +188,10 @@ function foldLabel(kids, trouble) {
           : count;
 }
 
-/**
- * Whether a session folded away under each row waits for you or failed, by row id: the fold shows it, as a folded group
- * does. The first such session under a row, in list order, is the one told. noid: one pass over the group, not one per
- * folded row (the main bot draws the whole list again on every change).
- */
-function hiddenTroubles(group) {
+/** Folded-row troubles and unopened delegation results in one pass over `group.hidden`. */
+function hiddenFoldMarks(group) {
     const troubles = new Map();
+    const results = new Map();
     const above = [];
 
     for (const row of group.hidden) {
@@ -185,11 +202,17 @@ function hiddenTroubles(group) {
         }
 
         const shape = sessionMark(row.session).shape;
+        const trouble = shape === "waiting" || shape === "failed";
+        const review = row.session.delegationReview === true;
 
-        if (shape === "waiting" || shape === "failed") {
+        if (trouble || review) {
             for (const each of above) {
-                if (!troubles.has(each.id)) {
+                if (trouble && !troubles.has(each.id)) {
                     troubles.set(each.id, shape);
+                }
+
+                if (review) {
+                    results.set(each.id, (results.get(each.id) ?? 0) + 1);
                 }
             }
         }
@@ -197,39 +220,10 @@ function hiddenTroubles(group) {
         above.push({ id: row.session.id, depth });
     }
 
-    return troubles;
+    return { troubles, results };
 }
 
-/** Unique delegated descendants with an unopened result under each folded row, by row id. */
-function hiddenResults(group) {
-    const counts = new Map();
-    const above = [];
-
-    for (const row of group.hidden) {
-        const depth = row.branches.length;
-
-        while (above.length > 0 && above.at(-1).depth >= depth) {
-            above.pop();
-        }
-
-        if (row.session.delegationReview === true) {
-            for (const each of above) {
-                counts.set(each.id, (counts.get(each.id) ?? 0) + 1);
-            }
-        }
-
-        above.push({ id: row.session.id, depth });
-    }
-
-    return counts;
-}
-
-/** Folded-row troubles and unopened delegation results over `group.hidden`. */
-function hiddenFoldMarks(group) {
-    return { troubles: hiddenTroubles(group), results: hiddenResults(group) };
-}
-
-function SessionFoldButton({ sessionId, kids, folded, foldHeld, foldTrouble }) {
+function SessionFoldButton({ kids, folded, foldHeld, foldTrouble, onToggleFold }) {
     if (kids <= 0) {
         return null;
     }
@@ -248,7 +242,7 @@ function SessionFoldButton({ sessionId, kids, folded, foldHeld, foldTrouble }) {
                 : `${verb} ${kids} linked ${noun}`
         }
         disabled=${foldHeld}
-        onClick=${() => toggleFoldedLinked(sessionId)}
+        onClick=${onToggleFold}
     >
         ${
             foldTrouble &&
@@ -360,7 +354,7 @@ function slotOf(session, { state, answered }) {
         return "needs";
     }
 
-    if (!isDelegation(session) && isSessionUnread(session, state)) {
+    if (isSessionUnread(session, state)) {
         return "ready";
     }
 
@@ -614,6 +608,8 @@ function SessionBranches({ branches }) {
     </span>`;
 }
 
+const MemoSessionRow = memoSessionRow(SessionRow);
+
 /**
  * One session on one line: its folder's color in the shape of its state, its title, and on the right what goes on there (its working subagents,
  * who else is in it, Pi working, a call waiting for you), unread chat, and how long ago. Its folder and model are in
@@ -621,51 +617,50 @@ function SessionBranches({ branches }) {
  */
 function SessionRow({
     session,
-    ownerBot = null,
+    ownerBot,
     branches,
-    kids = 0,
-    folded = false,
-    foldHeld = false,
-    foldMarks,
-    forkCount = 0,
-    forksOpen = false,
-    forkTrouble = null,
-    onToggleForks,
+    kids,
+    folded,
+    foldHeld,
+    foldResults,
+    foldTrouble,
+    forkCount,
+    forksOpen,
+    forkTrouble,
     index,
     number,
     needle,
     selected,
-    editMode = false,
-    selectable = true,
+    editMode,
+    selectable,
     pressing,
     folders,
-    onPick,
-    onSelect,
     slot,
-    need = null,
-    expanded = false,
-    answering = false,
-    glow = false,
-    ownCall = false,
-    onReview,
-    onAnswer,
-    onDismiss,
-    onRead,
+    need,
+    expanded,
+    answering,
+    glow,
+    ownCall,
     detail,
+    open,
+    home,
+    meId,
+    moving,
+    marked,
+    hasCollab,
+    chatUnread,
+    steers,
+    unseen,
+    handlers,
 }) {
-    const { conversationId, server, me } = store.state;
-    const open = session.id === conversationId && !session.archived;
-    const marked = isUnread(session.id);
-    const unread = collab() && sessionUnread(session) && !open;
-    const moving = store.state.moving[session.id] !== undefined;
+    const unread = chatUnread;
     const rawTitle = session.title ?? "New session";
     const title = displaySessionTitle(session);
-    const path = shortPath(session.cwd, server?.home);
+    const path = shortPath(session.cwd, home);
     const where = [
         session.worktree ? `${path} ⎇ ${session.worktree.branch}` : path,
         session.model,
     ].filter(Boolean);
-    // A search can match the folder or model instead of the title: the row shows which.
     let hit =
         needle && !rawTitle.toLowerCase().includes(needle)
             ? [path, session.cwd, session.model].find((text) =>
@@ -673,7 +668,6 @@ function SessionRow({
               )
             : undefined;
 
-    // A path from the folder that matched: its start is the same in every row, and would push the match out of sight.
     if (hit && hit !== session.model) {
         const parts = hit.split("/");
         const at = parts.findLastIndex((part) => part.toLowerCase().includes(needle));
@@ -684,17 +678,11 @@ function SessionRow({
     const counts = session.subagents ?? {};
     const live = (counts.working ?? 0) + (counts.waiting ?? 0);
     const failed = failing(counts);
-    // Subagents at work, or failed ones nobody dealt with, but not over a call waiting for you: that says more.
     const fork = !session.waiting && (live > 0 || failed > 0);
-    const person = collab() ? (session.people ?? []).find((each) => each.id !== me?.id) : undefined;
+    const person = hasCollab ? (session.people ?? []).find((each) => each.id !== meId) : undefined;
     const mark = stateMark(session, live > 0, marked);
-    // Finished since this browser last looked: its result is unread, so its title reads bold.
-    const unseen = finishedUnseen(session);
-    const steers = canSteer();
     const visual = sessionVisualState(mark, { steers });
     const isInfinite = session.bot !== undefined;
-    // In Priority's Needs you, what the session asks of you (`need`, from `needOf`): its row has a button at its right,
-    // and says why in its tooltip.
     const ask = need === "ask" ? session.approval : undefined;
     const names = (session.failedAgents ?? []).map((agent) => agent.name);
     const why =
@@ -736,7 +724,7 @@ function SessionRow({
             : [
                   archiveAction(session),
                   slot === "ready"
-                      ? unreadAction(session, { slot, onRead })
+                      ? unreadAction(session, { slot, onRead: handlers.onRead })
                       : pinAction(session, {
                             mode: "global",
                             className: "session-pin",
@@ -764,8 +752,8 @@ function SessionRow({
             aria-disabled=${editMode && !selectable ? "true" : undefined}
             aria-current=${!editMode && open ? "page" : undefined}
             ...${beside.drag}
-            onPointerDown=${(event) => onSelect(event, session.id)}
-            onClick=${(event) => onPick(event, session.id)}
+            onPointerDown=${(event) => handlers.onSelect(event, session.id)}
+            onClick=${(event) => handlers.onPick(event, session.id)}
             onContextMenu=${(event) => event.ctrlKey && event.preventDefault()}
             title=${tip}
         >
@@ -837,7 +825,7 @@ function SessionRow({
                 <${SessionResultCue}
                     session=${session}
                     folded=${folded}
-                    foldResults=${foldMarks?.results.get(session.id) ?? 0}
+                    foldResults=${foldResults}
                     editMode=${editMode}
                 />
                 ${
@@ -876,7 +864,7 @@ function SessionRow({
                     data-review=${session.id}
                     aria-expanded=${expanded}
                     title="See the call, then allow or deny it"
-                    onClick=${() => onReview(session.id)}
+                    onClick=${() => handlers.onReview(session.id)}
                 >
                     Review
                 </button>
@@ -890,7 +878,7 @@ function SessionRow({
                     data-part="session-dismiss"
                     title=${`Dismiss: ${why}`}
                     aria-label=${`Dismiss: ${why}`}
-                    onClick=${() => onDismiss(session.id)}
+                    onClick=${() => handlers.onDismiss(session.id)}
                 >
                     <${Icon} name="close" size=${12} />
                 </button>
@@ -909,11 +897,11 @@ function SessionRow({
             />`
         }
         <${SessionFoldButton}
-            sessionId=${session.id}
             kids=${kids}
             folded=${folded}
             foldHeld=${foldHeld}
-            foldTrouble=${foldMarks?.troubles.get(session.id)}
+            foldTrouble=${foldTrouble}
+            onToggleFold=${() => handlers.onToggleFold(session.id)}
         />
         ${
             kids === 0 &&
@@ -922,7 +910,7 @@ function SessionRow({
                 count=${forkCount}
                 expanded=${forksOpen}
                 trouble=${forkTrouble}
-                onToggle=${onToggleForks}
+                onToggle=${() => handlers.onToggleForks(session.id, forksOpen)}
                 sessionTitle=${title}
             />`
         }
@@ -935,7 +923,7 @@ function SessionRow({
                 steers=${steers}
                 ownCall=${ownCall}
                 answering=${answering}
-                onAnswer=${onAnswer}
+                onAnswer=${handlers.onAnswer}
             />`
         }
     </div>`;
@@ -1015,33 +1003,43 @@ function groupsOf(shown, { tab, needle, home, pinned }) {
         return [{ key: "flat", label: needle ? "Matches" : "Archived", rows: shown }];
     }
 
-    const groups = [];
-    const byId = new Map(shown.map((session) => [session.id, session]));
-    // In the order they were pinned, as the workspace order (`sessionOrder`) and the launcher count them.
-    const pins = pinned.map((id) => byId.get(id)).filter(Boolean);
-
-    if (pins.length > 0) {
-        groups.push({ key: "pinned", label: "Pinned", rows: pins });
-    }
-
-    const rest = shown.filter((session) => !pinned.includes(session.id));
+    const pinnedSet = pinned.length > 0 ? new Set(pinned) : null;
+    const pinnedById = pinnedSet ? new Map() : null;
     const byKey = new Map();
 
-    for (const session of rest) {
-        const key = tab === "folders" ? `dir:${session.cwd}` : `day:${dayGroup(session.updatedAt)}`;
+    for (const session of shown) {
+        if (pinnedSet?.has(session.id)) {
+            pinnedById.set(session.id, session);
+            continue;
+        }
 
-        if (!byKey.has(key)) {
-            byKey.set(key, {
+        const key = tab === "folders" ? `dir:${session.cwd}` : `day:${dayGroup(session.updatedAt)}`;
+        let bucket = byKey.get(key);
+
+        if (bucket === undefined) {
+            bucket = {
                 key,
                 label:
                     tab === "folders"
                         ? html`<${FolderName} path=${shortPath(session.cwd, home)} />`
                         : dayGroup(session.updatedAt),
                 rows: [],
-            });
+            };
+            byKey.set(key, bucket);
         }
 
-        byKey.get(key).rows.push(session);
+        bucket.rows.push(session);
+    }
+
+    const groups = [];
+
+    if (pinnedById && pinnedById.size > 0) {
+        // In the order they were pinned, as the workspace order (`sessionOrder`) and the launcher count them.
+        const pins = pinned.map((id) => pinnedById.get(id)).filter(Boolean);
+
+        if (pins.length > 0) {
+            groups.push({ key: "pinned", label: "Pinned", rows: pins });
+        }
     }
 
     return [...groups, ...byKey.values()];
@@ -1066,52 +1064,6 @@ const groupOf = (tab) =>
  * session opens, and back from the session shows it again as it was.
  */
 const listKept = { query: "", scroll: 0 };
-
-/** which list the sidebar shows, bots or sessions, as its tabs last chose. */
-const PANE_KEY = "nadi.sidebarPane";
-
-function readPane() {
-    try {
-        const stored = readBrowserPreference(localStorage, PANE_KEY);
-
-        return stored === "sessions" || stored === "routines" ? stored : "bots";
-    } catch {
-        return "bots";
-    }
-}
-
-/**
- * the sidebar's tabs, as Claude's chat and code ones: an icon each for the bots, sessions, and (owner only)
- * routines, the one shown pressed. A dot on one that is hidden says something there is at work or needs you.
- */
-function PaneTabs({ pane, onPane, showRoutines }) {
-    const dots = paneActivity(store.state, {
-        isUnread: isSessionUnread,
-        isFailed: failedRun,
-        isGroupUnread,
-    });
-    const tabs = [
-        ["bots", "bot", "Bots"],
-        ["sessions", "terminal", "Sessions"],
-        ...(showRoutines ? [["routines", "clock", "Routines"]] : []),
-    ];
-
-    return html`<div class="pane-tabs" role="tablist" aria-label="Show" data-part="pane-tabs">
-        ${tabs.map(
-            ([key, icon, label]) => html`<button
-                role="tab"
-                class=${`pane-tab ${pane === key ? "on" : ""}`}
-                aria-selected=${pane === key}
-                title=${label}
-                aria-label=${label}
-                onClick=${() => onPane(key)}
-            >
-                <${Icon} name=${icon} size=${17} />
-                ${pane !== key && dots.has(key) && html`<span class="pane-dot"></span>`}
-            </button>`,
-        )}
-    </div>`;
-}
 
 const LENS_CHIPS = [
     ["all", "All"],
@@ -1139,8 +1091,7 @@ function delegationRoute(session, sessionsById, botsById) {
 }
 
 /** The Groups lens: one folding section per Group (its faces and name), its bots' rooms inside, newest first. */
-function groupRoomSections(roots, forest, botsById) {
-    const bots = new Map([...botsById].map(([id, anchor]) => [id, anchor.bot]));
+function groupRoomSections(roots, forest, botObjectsById) {
     const sections = new Map();
 
     for (const room of roots) {
@@ -1155,7 +1106,7 @@ function groupRoomSections(roots, forest, botsById) {
         key,
         label: html`<${SidebarGroupFaces}
                 members=${rows.map(({ session }) => session.groupRoom.botId)}
-                botMap=${bots}
+                botMap=${botObjectsById}
                 size=${16}
             />
             <b>${name}</b>`,
@@ -1288,27 +1239,6 @@ function EditToggle({ editMode, onClick }) {
     </button>`;
 }
 
-function shouldSyncOpenSession(pane, switched, openSession) {
-    return (
-        openSession !== undefined &&
-        !openSession.archived &&
-        pane !== "sessions" &&
-        (pane !== "routines" || switched || openSession.routine !== undefined)
-    );
-}
-
-function routineToolKey(tool) {
-    if (tool?.kind === "routine") {
-        return `routine:${tool.home}`;
-    }
-
-    if (tool?.kind === "hook") {
-        return `hook:${tool.id}`;
-    }
-
-    return tool?.kind === "calendar" ? "calendar" : null;
-}
-
 function AllSessions({ compact = false }) {
     const { sessions, sessionsLoaded, server, pinned } = store.state;
     const canStart = canSteer() && !scoped();
@@ -1359,32 +1289,23 @@ function AllSessions({ compact = false }) {
     const needle = query.trim().toLowerCase();
     const archived = tab === "archived";
     const [chosenPane, setPaneState] = useState(readPane);
-    // Bots are the owner's alone: anyone else has only sessions, and no tabs to choose between.
+
+    useSyncedPane(setPaneState);
     const guest =
         store.state.me !== undefined && store.state.me !== null && store.state.me.role !== "owner";
     const ownerRoutines = isUnscopedOwner(store.state.me);
-    const pane = guest
-        ? "sessions"
-        : chosenPane === "routines" && !ownerRoutines
-          ? "bots"
-          : chosenPane;
+    const pane = resolvePaneChoice(chosenPane, guest, ownerRoutines);
     const conversationId = store.state.conversationId;
 
     const setPane = (next) => {
-        try {
-            localStorage.setItem(PANE_KEY, next);
-        } catch {
-            // Kept for this page only.
-        }
-
-        // What was chosen in the other list is not in sight: the bar would act on rows nobody sees.
         clearSelection();
-        setPaneState(next);
+        broadcastPane(next);
     };
 
     // Opening a bot, routine, or session, from anywhere, shows its list; after a reload, once the list is there.
     // Sessions is the exception: a session opened while it is showing stays there, with the place and tree kept.
-    const openSession = sessions.find((session) => session.id === conversationId);
+    const { sessionsById, botsById, botObjectsById } = getSessionIndex(sessions);
+    const openSession = sessionsById.get(conversationId);
     const seenConversation = useRef(conversationId);
 
     useEffect(() => {
@@ -1393,38 +1314,31 @@ function AllSessions({ compact = false }) {
         seenConversation.current = conversationId;
 
         if (shouldSyncOpenSession(pane, switched, openSession)) {
-            if (openSession.routine !== undefined && ownerRoutines && pane !== "bots") {
-                setPaneState("routines");
-
+            if (openSession.routine !== undefined && ownerRoutines && pane === "routines") {
                 return;
             }
 
             const { botRecentCount, botDelegations } = prefs();
             const linkedWorking = linkedAtWork(sessions);
-            const isBotRoutineOrDelegation =
+            const isBotChild =
                 openSession.routine !== undefined ||
                 openSession.delegatedFrom !== undefined ||
                 openSession.linkedFrom !== undefined;
             const listed = inBotList(openSession, sessions, botRecentCount, {
                 includeDelegations: botDelegations === true,
                 includeRoutines: true,
-                activeId: pane === "bots" && isBotRoutineOrDelegation ? openSession.id : undefined,
+                pinnedByBot: store.state.sidebarLayout?.pinnedSessions,
+                pinnedRoutineKeys: store.state.sidebarLayout?.pinnedRoutines,
+                activeId: pane === "bots" && isBotChild ? openSession.id : undefined,
                 isWorking: (chat) => atWork(chat) || linkedWorking.has(chat.id),
                 isFailed: (chat) => failedRun(chat, store.state),
                 isUnread: (chat) => isSessionUnread(chat, store.state),
             });
 
-            if (openSession.routine !== undefined && ownerRoutines && !listed) {
-                setPaneState("routines");
-
-                return;
-            }
-
-            setPaneState(listed ? "bots" : "sessions");
+            setPaneState(syncedPaneForSession({ openSession, listed, ownerRoutines }));
         }
     }, [conversationId, sessionsLoaded, openSession?.id, openSession?.routine]);
 
-    // A routine's or a webhook's page shows its card in Routines.
     const { tool } = store.state;
     const routinePage = routineToolKey(tool);
 
@@ -1514,11 +1428,6 @@ function AllSessions({ compact = false }) {
     const toggleForks = (parentId, open) =>
         setForkChoices((prev) => new Map(prev).set(parentId, !open));
 
-    const botsById = new Map(
-        sessions
-            .filter((session) => session.bot !== undefined)
-            .map((session) => [session.bot.id, session]),
-    );
     const { activeLens, candidates, attentionSessions, count } = sessionDiscovery(sessions, {
         tab,
         lens,
@@ -1526,97 +1435,34 @@ function AllSessions({ compact = false }) {
         home: server?.home,
     });
     const linkedWorking = linkedAtWork(sessions);
-    const workingCount = sessions
-        .filter((session) => !session.routineEmptyHome)
-        .filter(
-            (session) => !session.archived && (atWork(session) || linkedWorking.has(session.id)),
-        ).length;
-    const needCount = needsYouCount(sessions.filter((session) => !session.routineEmptyHome));
-    const lensCounts = {
-        attention: needCount,
-        working: workingCount,
-        delegations: sessions.filter((session) => !session.archived && isDelegation(session))
-            .length,
-        groups: sessions.filter((session) => session.groupRoom !== undefined).length,
-    };
-
     // Priority: by what a session asks of you, so pins and links do not shape it; a search lists the matches.
     const priority = tab === "priority" && needle === "";
     // Forks nest under their parents (at any depth) in Recent, Folders and the Forks lens.
     const useForkGrouping =
         needle === "" && !archived && !priority && (activeLens === "all" || activeLens === "forks");
-    // A fork's parent shows with it, even one listed elsewhere (a bot's or a routine's chat): no fork looks orphaned.
-    const forkParents = new Set(
-        useForkGrouping
-            ? sessions
-                  .filter((session) => !session.archived && session.forkedFrom !== undefined)
-                  .map((session) => session.forkedFrom.id)
-            : [],
+    const { needCount, forkParents, lensCounts } = sessionLensStats(
+        sessions,
+        linkedWorking,
+        useForkGrouping,
     );
-    // The same for linked, delegated and bot-started chats: a bot's main chat or a Group room shows above its own.
-    const parentsById = new Map(sessions.map((session) => [session.id, session]));
-    const treeParents = new Set(
+    const quietDelegations = isQuietDelegationsView({ archived, needle, tab, activeLens });
+    const treeParents =
         (useForkGrouping && activeLens === "all") || (priority && !archived)
-            ? sessions
-                  .filter((session) => {
-                      const parent = parentsById.get(parentIdOf(session));
-
-                      // Folders keep each chat in its own folder: a parent shows there only beside its own.
-                      return (
-                          !session.archived &&
-                          parent !== undefined &&
-                          (tab !== "folders" || parent.cwd === session.cwd)
-                      );
-                  })
-                  .map(parentIdOf)
-            : [],
+            ? linkedTreeParents(sessions, sessionsById, tab === "folders")
+            : new Set();
+    const shown = candidates.filter((session) =>
+        matchesSessionLens(session, {
+            archived,
+            activeLens,
+            priority,
+            ownerRoutines,
+            forkParents,
+            treeParents,
+            groupRoomLenses: GROUP_ROOM_LENSES,
+            needsAttention: (row) => needOf(row) !== null,
+            isWorking: (row) => atWork(row) || linkedWorking.has(row.id),
+        }),
     );
-    const shown = candidates.filter((session) => {
-        if (Boolean(session.archived) !== archived) {
-            return false;
-        }
-
-        if (
-            session.groupRoom !== undefined &&
-            !GROUP_ROOM_LENSES.has(activeLens) &&
-            !(priority && needOf(session) !== null) &&
-            !treeParents.has(session.id)
-        ) {
-            return false;
-        }
-
-        if (activeLens === "groups") {
-            return session.groupRoom !== undefined;
-        }
-
-        if (activeLens === "delegations") {
-            return isDelegation(session);
-        }
-
-        if (activeLens === "attention") {
-            return needOf(session) !== null;
-        }
-
-        if (activeLens === "working") {
-            return atWork(session) || linkedWorking.has(session.id);
-        }
-
-        if (activeLens === "forks") {
-            return session.forkedFrom !== undefined || forkParents.has(session.id);
-        }
-
-        if (activeLens === "routines") {
-            return ownerRoutines && session.routine !== undefined;
-        }
-
-        return (
-            session.bot === undefined ||
-            archived ||
-            (priority && needOf(session) !== null) ||
-            forkParents.has(session.id) ||
-            treeParents.has(session.id)
-        );
-    });
     const showAttentionShelf =
         sessionsLoaded &&
         tab === "recent" &&
@@ -1627,9 +1473,29 @@ function AllSessions({ compact = false }) {
         showAttentionShelf && shelfOpen
             ? new Set(attentionSessions.map((session) => session.id))
             : null;
-    const bucketShown = shelfShownIds
-        ? shown.filter((session) => !shelfShownIds.has(session.id))
-        : shown;
+    const above = holdsOpen();
+    const pinnedSet = new Set(pinned);
+    const { bucketShown, actionableAncestors, idleDelegationIds, folded, headerCount } =
+        resolveListView({
+            shown,
+            shelfShownIds,
+            attentionSessions,
+            quietDelegations,
+            folders: tab === "folders",
+            pinnedSet,
+            sessionsById,
+            forkParents,
+            state: store.state,
+            heldOpen: above,
+            baseCount: count,
+            isActionable: (session) =>
+                isActionableDelegation(session, {
+                    currentId: conversationId,
+                    pinned: pinnedSet,
+                    isHot: (row) => isSessionHot(row, sessions, store.state),
+                    needsAttention: (row) => needOf(row, store.state) !== null,
+                }),
+        });
     // Parents with linked or delegated children keep their `.session-fold` column instead of a fork pill.
     const treeParentIds = useForkGrouping
         ? new Set(bucketShown.map(parentIdOf).filter((id) => id !== undefined))
@@ -1645,11 +1511,11 @@ function AllSessions({ compact = false }) {
         : { roots: bucketShown, childrenByParent: new Map(), nestedIds: new Set() };
     const forksOf = (session) => forkTree.childrenByParent.get(session.id) ?? [];
     const markOf = (session) => sessionMark(session, sessions);
-    const sessionsById = new Map(sessions.map((session) => [session.id, session]));
-    const forest = sessionForest(forkTree.roots, { pinned, folders: tab === "folders" });
-    // Linked sessions folded away (`store.js`), but never above the open session, which always shows.
-    const folded = foldsNow();
-    const above = holdsOpen();
+    const forest = sessionForest(forkTree.roots, {
+        pinned,
+        folders: tab === "folders",
+        excludeRecencyIds: idleDelegationIds,
+    });
     let groups;
 
     if (priority) {
@@ -1697,7 +1563,7 @@ function AllSessions({ compact = false }) {
             .filter((session) => session.waiting && session.approval)
             .map((session) => session.id);
     } else if (activeLens === "groups") {
-        groups = groupRoomSections(forest.roots, forest, botsById);
+        groups = groupRoomSections(forest.roots, forest, botObjectsById);
     } else {
         groups = groupsOf(forest.roots, { tab, needle, home: server?.home, pinned }).map(
             (group) => {
@@ -1705,7 +1571,7 @@ function AllSessions({ compact = false }) {
 
                 return {
                     ...group,
-                    total: rows.length,
+                    total: groupVisibleCount(rows, forkTree.childrenByParent, idleDelegationIds),
                     rows: needle === "" ? unfolded(rows, folded) : rows,
                     // What each folded row hides, for the marks it stands in for.
                     hidden: needle === "" ? rows : [],
@@ -1723,12 +1589,18 @@ function AllSessions({ compact = false }) {
     const peekGroupRows = (rows) =>
         priority
             ? []
-            : rows.filter(
-                  ({ session }) =>
-                      session.id === conversationId ||
-                      isSessionHot(session, sessions, store.state) ||
-                      forkBranch(forkTree.childrenByParent, session.id, markOf, conversationId)
-                          .opens,
+            : rows.filter(({ session }) =>
+                  shouldPeekGroupRow(session, {
+                      conversationId,
+                      isHot: (row) => isSessionHot(row, sessions, store.state),
+                      needsAttention: (row) => needOf(row, store.state) !== null,
+                      forkOpens: forkBranch(
+                          forkTree.childrenByParent,
+                          session.id,
+                          markOf,
+                          conversationId,
+                      ).opens,
+                  }),
               );
 
     visible.current = groups.flatMap((group) => {
@@ -1844,7 +1716,7 @@ function AllSessions({ compact = false }) {
      * the word there and raise its Copy bar over the sheet.
      */
     const press = (event, id) => {
-        const session = sessions.find((each) => each.id === id);
+        const session = sessionsById.get(id);
 
         // Nothing to offer: an archived session, for someone who cannot bring it back.
         if (!event.isPrimary || !session || (session.archived && !canSteer())) {
@@ -2267,7 +2139,7 @@ function AllSessions({ compact = false }) {
     }, [sessions]);
 
     const dismissOne = (id) => {
-        const session = sessions.find((each) => each.id === id);
+        const session = sessionsById.get(id);
 
         if (session) {
             dismissFailures([session]);
@@ -2275,11 +2147,38 @@ function AllSessions({ compact = false }) {
     };
 
     const readOne = (id) => {
-        const session = sessions.find((each) => each.id === id);
+        const session = sessionsById.get(id);
 
         if (session) {
             markRead([session], { say: false });
         }
+    };
+
+    const rowHandlersRef = useRef(null);
+
+    rowHandlersRef.current = {
+        pick,
+        select,
+        review,
+        answer,
+        dismissOne,
+        readOne,
+        toggleForks,
+        quietDelegations,
+        actionableAncestors,
+    };
+    const rowHandlers = useMemo(() => createRowHandlers(rowHandlersRef), []);
+    const rowCtx = {
+        conversationId,
+        hasCollab: collab(),
+        pinnedSet,
+        linkedWorking,
+        moving: store.state.moving,
+        isUnread,
+        sessionUnread,
+        server,
+        me: store.state.me,
+        steers: canSteer(),
     };
 
     // A call this person may not allow shows no Allow (`mayAllow`, as the server's `cannotAllow`).
@@ -2297,9 +2196,7 @@ function AllSessions({ compact = false }) {
         class=${`sessions ${compact ? "compact" : ""} pane-${pane}`}
         data-part="session-list"
     >
-        <div class="sidebar-head" data-part="sidebar-head">
-            ${tabsHead}
-        </div>
+        <div class="sidebar-head" data-part="sidebar-head"><${SidebarRadarButton} />${tabsHead}</div>
         ${
             pane === "bots" &&
             html`<${BotList}
@@ -2308,12 +2205,12 @@ function AllSessions({ compact = false }) {
                 onArchiveSession=${(chatId) => void setArchived([chatId], true)}
             />`
         }
-        ${pane === "routines" && ownerRoutines && html`<${RoutinesPane} />`}
+        ${ownerTabView(pane, ownerRoutines)}
         ${
             pane === "sessions" &&
             html`<${SectionHead}
             name="Sessions"
-            count=${sessionsLoaded ? count : ""}
+            count=${sessionsLoaded ? headerCount : ""}
             part="session-list-title"
             add="New session (Alt+N)"
             onAdd=${canStart && (() => openSheet({ type: "cwd", mode: "new" }))}
@@ -2600,8 +2497,13 @@ function AllSessions({ compact = false }) {
                                 const forksOpen =
                                     forkCount > 0 && (forkChoices.get(session.id) ?? branch.opens);
                                 const ownerBot = displayBotOf(session, botsById);
+                                const flags = rowStoreFlags(session, {
+                                    ...rowCtx,
+                                    isFolded,
+                                    foldMarks,
+                                });
 
-                                return html`<${SessionRow}
+                                return html`<${MemoSessionRow}
                                         key=${session.id}
                                         session=${session}
                                         ownerBot=${ownerBot}
@@ -2609,15 +2511,9 @@ function AllSessions({ compact = false }) {
                                         kids=${kids}
                                         folded=${isFolded}
                                         foldHeld=${above.has(session.id)}
-                                        foldMarks=${isFolded ? foldMarks : undefined}
                                         forkCount=${forkCount}
                                         forksOpen=${forksOpen}
                                         forkTrouble=${forksOpen ? null : branch.state}
-                                        onToggleForks=${
-                                            forkCount > 0
-                                                ? () => toggleForks(session.id, forksOpen)
-                                                : undefined
-                                        }
                                         index=${index++}
                                         number=${numbers.get(session.id)}
                                         needle=${needle}
@@ -2626,8 +2522,6 @@ function AllSessions({ compact = false }) {
                                         selectable=${canBulkSelectSession(session, { archived })}
                                         pressing=${pressing === session.id}
                                         folders=${tab === "folders" && needle === ""}
-                                        onPick=${pick}
-                                        onSelect=${select}
                                         slot=${group.slot}
                                         need=${still ? needOf(session) : null}
                                         expanded=${asking === session.id && still}
@@ -2637,14 +2531,12 @@ function AllSessions({ compact = false }) {
                                         }
                                         glow=${moved === session.id && !still}
                                         ownCall=${ownCall(session)}
-                                        onReview=${review}
-                                        onAnswer=${answer}
-                                        onDismiss=${dismissOne}
-                                        onRead=${readOne}
                                         detail=${
                                             activeLens === "delegations" &&
                                             delegationRoute(session, sessionsById, botsById)
                                         }
+                                        ...${flags}
+                                        handlers=${rowHandlers}
                                     />${
                                         forksOpen &&
                                         html`<${ForkTwigs}
@@ -2728,4 +2620,4 @@ export function Drawer() {
     return html`<${RailDrawer} SessionList=${SessionList} />`;
 }
 
-export { archiveLabel, setArchived, toggleChatArchive };
+export { archiveLabel, sameRowProps, setArchived, toggleChatArchive };

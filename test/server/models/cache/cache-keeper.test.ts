@@ -11,6 +11,7 @@ import {
     CacheKeeper,
     decide,
     MAX_AGE_MS,
+    payloadHash,
     refreshDelayMs,
 } from "../../../../src/server/models/providers/cache-keeper.ts";
 
@@ -358,4 +359,30 @@ test("a run that ended before the conversation lookup came back stops the warm",
     await r.send("s", "toolUse");
     await new Promise((x) => setImmediate(x));
     assert.equal(r.timers.length, 0);
+});
+
+test("the payload hash is the one made before it was put off until a tool wait", () => {
+    const payload = {
+        z: 1,
+        max_tokens: 9,
+        a: [{ y: undefined, x: "ü" }, undefined],
+        options: { maxTokens: 4, keep: true, max_tokens: 5 },
+        when: new Date(0),
+    };
+
+    // Taken from the code of af73d91, which hashed every payload before it was sent.
+    assert.equal(
+        payloadHash(JSON.stringify(payload)),
+        "9767906494245b584d59200e4579917fd2b22e4669103e3f19ba4c5a02be18e3",
+    );
+});
+
+test("a payload is parsed and hashed only for an answer that waits on a tool", async (t) => {
+    const r = rig();
+    const parse = t.mock.method(JSON, "parse");
+
+    await r.send("s", "stop");
+    assert.equal(parse.mock.callCount(), 0);
+    await r.send("s", "toolUse");
+    assert.equal(parse.mock.callCount(), 1);
 });

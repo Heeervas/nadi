@@ -1,8 +1,6 @@
-/**
- * Bot home ("Portada del bot"): server-synced folders, pinned cards (with the bot's anchor always first as
- * "Infinite session"), deliverable-first / PeekLine previews, and compact recents.
- */
+// Bot home ("Portada del bot"): synced folders, pinned cards (Infinite first), previews, and recents.
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { BotVitalsCard } from "../triggers/vitals-pane.js";
 import { isPinned } from "../appearance/theme.js";
 import {
     archiveAction,
@@ -1098,7 +1096,7 @@ export function BotWorkspacePortada({ anchor, bot, workspace, modelInfo, onOpenS
                             preview=${infinitePreview}
                             onOpen=${onOpenSession}
                             onPreview=${() => setPreviewItem(infiniteItem())}
-                        />`
+                        /><${BotVitalsCard} botId=${bot.id} onOpen=${onOpenSession} />`
                     }
                     ${
                         pinnedIds.length > 0 &&

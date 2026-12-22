@@ -6,6 +6,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, LiveDoc, type TaskGraphNode } from "@earendil-works/pi-durable";
 import type { NadiApp } from "../../app.ts";
 import type { User } from "../../runtime/config.ts";
+import { skipView } from "../../triggers/schedule-skip.ts";
 import { projectEntry } from "../records/projection.ts";
 import {
     FollowsDoc,
@@ -84,8 +85,9 @@ export type BoardSchedule = {
     requestedBy?: string;
     createdAt: number;
     runs: number;
-    /** How many times it sent nothing because its last message still waited in the queue (`schedules.ts`). */
     skipped?: number;
+    skipReason?: string;
+    skips?: true;
     /** The next times it goes out, the first being `next`: up to `UPCOMING`, within `UPCOMING_MS`. */
     upcoming: number[];
     /** Why it would not go out now (a spend limit, or nobody left to steer), when it would not. */
@@ -598,8 +600,9 @@ export async function runningBoard(app: NadiApp, user: User): Promise<RunningBoa
         const title = meta.title ?? "New session";
 
         for (const schedule of (await app.schedules.list(id)).filter(isPending)) {
-            const waits = app.schedules.waits(id);
-            const held = waits ? "the session tools are off" : app.schedules.held(id, schedule);
+            const hold = app.schedules.waits(id)
+                ? { held: "the session tools are off", waits: true as const }
+                : app.schedules.holdStatus(id, schedule);
 
             schedules.push({
                 id: schedule.id,
@@ -618,15 +621,14 @@ export async function runningBoard(app: NadiApp, user: User): Promise<RunningBoa
                     : { requestedBy: schedule.requestedBy }),
                 createdAt: schedule.createdAt,
                 runs: schedule.runs,
-                ...(schedule.skipped === undefined ? {} : { skipped: schedule.skipped }),
+                ...skipView(schedule),
                 upcoming: upcomingOf(
                     `${key}:${schedule.id}`,
                     schedule.next,
                     schedule.every,
                     schedule.zone,
                 ),
-                ...(held === undefined ? {} : { held }),
-                ...(waits ? { waits: true as const } : {}),
+                ...hold,
                 ...(meta.bot === undefined ? {} : { bot: true as const }),
             });
         }

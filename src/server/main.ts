@@ -124,8 +124,8 @@ refuseNewerDataVersion(options.data);
 mkdirSync(options.data, { recursive: true, mode: 0o700 });
 chmodSync(options.data, 0o700);
 
-/** How long stopping may wait for running work to stop. What is still running then resumes in the next process. */
-const STOP_LIMIT_MS = 10_000;
+/** How long stopping may wait for running work to stop (above Computer Camofox's 16 s drain, below launcher 19 s SIGKILL). */
+const STOP_LIMIT_MS = 18_000;
 
 let app: NadiApp | undefined;
 
@@ -359,6 +359,7 @@ const opened = await App.open({
     defaultCwd: options.cwd,
     supervised,
     hostCutoverUntil,
+    shutdownPending: () => stopWhenStarted !== undefined,
 });
 
 app = opened;

@@ -16,7 +16,7 @@ import type {
 import type { NadiApp } from "../../app.ts";
 import { AuthorsDoc } from "../../storage/docs.ts";
 import { describe } from "../../runtime/errors.ts";
-import { requestPerson, sendingTask } from "./requests.ts";
+import { DELEGATION_REQUEST, requestPerson, sendingTask } from "./requests.ts";
 import type { Room } from "../room.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -50,12 +50,19 @@ export class Attribution {
      * later (after a restart, say) does not take that back.
      */
     readonly #lastAuthorEntry = new Map<ConversationId, number>();
+    /** Whose newest message it is: a person wrote it themselves, or a delegation handed it over (else neither). */
+    readonly #lastKind = new Map<ConversationId, "wrote" | "handed">();
+    /** When each person last wrote a message in this process (`pulse-quiet.ts` cooldown). */
+    readonly #lastWroteAt = new Map<string, number>();
     /** Who sent each submission, for queued messages. Filled from commits, or looked up once when missing. */
     readonly #submitters = new Map<number, string>();
     /** The submissions whose sender was looked up already, found or not. */
     readonly #lookups = new Set<number>();
     /** The newest message in each conversation that a schedule sent: its entry, and the schedule's task. */
-    readonly #lastSending = new Map<ConversationId, { entry: number; task: string }>();
+    readonly #lastSending = new Map<
+        ConversationId,
+        { entry: number; task: string; requestId: string }
+    >();
 
     constructor(app: NadiApp) {
         this.#app = app;
@@ -87,8 +94,11 @@ export class Attribution {
         );
 
         if (newest !== undefined) {
-            this.#lastAuthor.set(id, newest[1]);
-            this.#lastAuthorEntry.set(id, Number(newest[0]));
+            const wrote =
+                authorsDoc?.entries[newest[0]] !== undefined ||
+                missing.some((m) => m.wrote && String(m.entry) === newest[0]);
+
+            this.#setLast(id, Number(newest[0]), newest[1], wrote);
         }
 
         // Their authors are known: a message settling after the restart is not noted again.
@@ -183,31 +193,37 @@ export class Attribution {
     #noteSending(record: SubmissionRecord): void {
         const task = sendingTask(record.requestId);
 
-        if (task === undefined || record.type !== "input" || record.entry === undefined) {
+        if (!task || record.type !== "input" || record.entry === undefined || !record.requestId) {
             return;
         }
 
         const entry = Number(record.entry);
 
         if (entry >= (this.#lastSending.get(record.conversationId)?.entry ?? -1)) {
-            this.#lastSending.set(record.conversationId, { entry, task });
+            this.#lastSending.set(record.conversationId, {
+                entry,
+                task,
+                requestId: record.requestId,
+            });
         }
     }
 
-    /**
-     * The task of the schedule whose message Pi is working on in a conversation: its newest message came from a
-     * schedule, and nobody has written since. A subagent works on its session's.
-     */
-    scheduleTaskOf(id: ConversationId): string | undefined {
+    scheduleSendingOf(id: ConversationId) {
         return this.#sendingIn(id) ?? this.#sendingIn(this.#app.rootOf(id));
     }
 
-    #sendingIn(id: ConversationId): string | undefined {
-        const sending = this.#lastSending.get(id);
+    scheduleTaskOf(id: ConversationId): string | undefined {
+        return this.scheduleSendingOf(id)?.task;
+    }
 
-        return sending !== undefined && sending.entry >= (this.#lastAuthorEntry.get(id) ?? -1)
-            ? sending.task
-            : undefined;
+    lastAuthorEntryOf(id: ConversationId): number {
+        return this.#lastAuthorEntry.get(id) ?? -1;
+    }
+
+    #sendingIn(id: ConversationId) {
+        const s = this.#lastSending.get(id);
+
+        return s !== undefined && s.entry >= (this.#lastAuthorEntry.get(id) ?? -1) ? s : undefined;
     }
 
     /** A message or write to Pi was placed or settled: who sent it, and whose work it is. */
@@ -241,15 +257,55 @@ export class Attribution {
             if (requester !== undefined) {
                 this.#authored.add(key);
                 const entry = Number(record.entry);
+                const wrote = person?.wrote === true;
 
                 if (entry >= (this.#lastAuthorEntry.get(conversationId) ?? -1)) {
-                    this.#lastAuthorEntry.set(conversationId, entry);
-                    this.#lastAuthor.set(conversationId, requester);
+                    this.#setLast(conversationId, entry, requester, wrote, record.requestId);
                 }
 
-                this.#noteAuthor(conversationId, record.entry, requester, person?.wrote === true);
+                this.#noteWrote(requester, wrote);
+                this.#noteAuthor(conversationId, record.entry, requester, wrote);
             }
         }
+    }
+
+    /** The newest message here so far: whose it is, and whether they wrote it themselves. */
+    #setLast(id: ConversationId, entry: number, userId: string, wrote: boolean, request?: string) {
+        const kind = wrote
+            ? "wrote"
+            : DELEGATION_REQUEST.test(request ?? "")
+              ? "handed"
+              : undefined;
+
+        this.#lastAuthorEntry.set(id, entry);
+        this.#lastAuthor.set(id, userId);
+
+        if (kind === undefined) {
+            this.#lastKind.delete(id);
+        } else {
+            this.#lastKind.set(id, kind);
+        }
+    }
+
+    /** Whether a person wrote the newest message here themselves: then its answer is theirs, not handed-off work. */
+    wroteLast(id: ConversationId): boolean {
+        return this.#lastKind.get(id) === "wrote";
+    }
+
+    #noteWrote(userId: string, wrote: boolean) {
+        if (wrote) {
+            this.#lastWroteAt.set(userId, this.#app.now());
+        }
+    }
+
+    /** When this person last wrote a message in Nadi during this process (0 if never). */
+    lastWroteAt(userId: string): number {
+        return this.#lastWroteAt.get(userId) ?? 0;
+    }
+
+    /** Whether the newest message here is a delegation's brief, also in a chat the bot already had. Not after a restart. */
+    handedLast(id: ConversationId): boolean {
+        return this.#lastKind.get(id) === "handed";
     }
 
     /** Who queued a message, when known without a lookup. */

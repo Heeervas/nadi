@@ -6,6 +6,7 @@ import { branchAvailable } from "../settings/branch.js";
 import { matchesModel } from "../../models/model-picker.js";
 import { chatSpeedAvailable, FAST_UNAVAILABLE } from "../../models/fast.js";
 import { memoryAvailable, remember } from "../context/memory.js";
+import { startUrlDownload } from "../../shell/downloads.js";
 import { togglePeeks } from "../../shell/peeks.js";
 import { askMainBot, mainBot, toMainBot } from "../../extensions/nadi.js";
 import {
@@ -15,6 +16,7 @@ import {
     notify,
     openSettings,
     openSheet,
+    openShelf,
     scoped,
     store,
     uiOf,
@@ -503,7 +505,13 @@ const COMMANDS = [
     {
         name: "export",
         description: "Download this conversation as Markdown",
-        run: () => location.assign(`/api/c/${store.state.view.conversation.id}/export`),
+        run: () => {
+            void startUrlDownload({
+                url: `/api/c/${store.state.view.conversation.id}/export`,
+                filename: "conversation.md",
+                copyable: true,
+            });
+        },
     },
     {
         name: "resume",
@@ -561,7 +569,7 @@ const COMMANDS = [
     {
         name: "artifacts",
         description: "Show artifacts",
-        run: () => openSheet({ type: "artifacts" }),
+        run: () => openShelf({ tab: "artifacts" }),
     },
     {
         name: "login",

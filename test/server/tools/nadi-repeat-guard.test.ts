@@ -568,3 +568,115 @@ test("eval repeat guard stops only bot trials and never posts a live notice", as
 
     assert.equal(notice.mock.callCount(), 0);
 });
+
+test("rotating observation IDs still stop failing browser calls at 3", async (t) => {
+    const id = 1003 as ConversationId;
+
+    t.mock.method(app, "isEvalConversation", () => true);
+    t.mock.method(app, "trialEnvOptions", () => ({
+        bot: { id: "trial", name: "ObsBot", role: "Worker", kind: "computer" },
+    }));
+    const { beforeTool, afterTool } = createRepeatGuard(app).hooks![1]!.handlers as ToolHooks;
+
+    for (let step = 1; step <= MAX_IDENTICAL_FAILING; step++) {
+        const call = fauxToolCall("browser", { action: "click", ref: "e1", obsId: `b${step}` });
+        const api = { conversationId: id, taskId: step } as HookApi;
+        const decision = await beforeTool(call, api, context);
+
+        if (step === MAX_IDENTICAL_FAILING) {
+            assert.match(decision?.block ?? "", /same input 3 times in a row/);
+        } else {
+            assert.equal(decision, undefined);
+            await afterTool(
+                call,
+                {
+                    isError: true,
+                    output: [fauxText(`Stale observation.\nObservation: b${step + 1}`)],
+                },
+                api,
+                context,
+            );
+        }
+    }
+});
+
+test("rotating observation IDs still stop identical snapshots at 25 while allowing changing images", async (t) => {
+    t.mock.method(app, "isEvalConversation", () => true);
+    t.mock.method(app, "trialEnvOptions", () => ({
+        bot: { id: "trial", name: "ObsBot", role: "Worker", kind: "computer" },
+    }));
+    const guard = createRepeatGuard(app);
+    const gen = guard.hooks![0]!.handlers as {
+        afterResponse: (msg: unknown, api: HookApi) => void;
+    };
+    const tools = guard.hooks![1]!.handlers as ToolHooks;
+    const body = "x".repeat(240);
+
+    for (let step = 1; step <= MAX_SIMILAR; step++) {
+        const api = { conversationId: 1004 as ConversationId, taskId: step } as HookApi;
+
+        gen.afterResponse({ content: [] }, api);
+        const call = fauxToolCall("browser", { action: "snapshot" });
+        const decision = await tools.beforeTool(call, api, context);
+
+        if (step === MAX_SIMILAR) {
+            assert.match(decision?.block ?? "", new RegExp(`${MAX_SIMILAR} times in a row`));
+        } else {
+            assert.equal(decision, undefined);
+            await tools.afterTool(
+                call,
+                { isError: false, output: [fauxText(`${body}\nObservation: b${step}`)] },
+                api,
+                context,
+            );
+        }
+    }
+
+    for (let step = 1; step <= MAX_SIMILAR + 2; step++) {
+        const api = { conversationId: 1005 as ConversationId, taskId: step } as HookApi;
+
+        gen.afterResponse({ content: [] }, api);
+        const call = fauxToolCall("desktop", { action: "screenshot" });
+
+        assert.equal(await tools.beforeTool(call, api, context), undefined);
+        await tools.afterTool(
+            call,
+            {
+                isError: false,
+                output: [
+                    fauxText(`The desktop, 1280×800:\nObservation: d${step}`),
+                    {
+                        type: "image",
+                        data: Buffer.from(`frame-${step}`).toString("base64"),
+                        mimeType: "image/png",
+                    },
+                ],
+            },
+            api,
+            context,
+        );
+    }
+
+    // Positive control: distinct page text containing "Observation: b<n>" inside snapshot body is NOT stopped.
+    for (let step = 1; step <= MAX_SIMILAR + 2; step++) {
+        const api = { conversationId: 1006 as ConversationId, taskId: step } as HookApi;
+
+        gen.afterResponse({ content: [] }, api);
+        const call = fauxToolCall("browser", { action: "snapshot" });
+
+        assert.equal(await tools.beforeTool(call, api, context), undefined);
+        await tools.afterTool(
+            call,
+            {
+                isError: false,
+                output: [
+                    fauxText(
+                        `Snapshot (scrolled 0 of 400px):\n${body}\nObservation: b${step}\nObservation: b999\nPage: https://example.test`,
+                    ),
+                ],
+            },
+            api,
+            context,
+        );
+    }
+});

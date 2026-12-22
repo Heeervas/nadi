@@ -924,6 +924,30 @@ export interface MemoryPanelSpec {
 }
 
 /**
+ * Props given to a chat's cards registered with `nadi.sessionCards`.
+ * @since 0.31.0
+ * @experimental
+ */
+export interface SessionCardsProps extends PageProps {
+    /** The chat whose Session shelf shows the cards. */
+    conversationId: number;
+}
+
+/**
+ * A chat's cards, drawn in its Session shelf's Cards tab (for the owner). The first module's to add one shows.
+ * @since 0.31.0
+ * @experimental
+ */
+export interface SessionCardsSpec {
+    /** Its id in the module. */
+    id: string;
+    /** What it is called. */
+    label: string;
+    /** What the Cards tab shows. */
+    component: ComponentType<SessionCardsProps>;
+}
+
+/**
  * A sheet, as the app's own sheets.
  * @since 0.14.0
  */
@@ -1034,6 +1058,52 @@ export interface ToolCallSpec<A = Record<string, unknown>> {
      * @since 0.14.0
      */
     summary?: (args: A) => CallSummary;
+}
+
+/**
+ * A card drawn under a call of one of the module's tools, outside the folded group of calls.
+ * @since 0.30.0
+ * @experimental
+ */
+export interface ToolCardSpec<A = Record<string, unknown>> {
+    /**
+     * The tool's name, as Pi calls it. It must be a tool of the module's own extensions.
+     * @since 0.30.0
+     */
+    tool: string;
+    /**
+     * Draws the card for a call that ended well, from copies of its arguments and result; null draws none.
+     * @since 0.30.0
+     */
+    render: (props: ToolCardProps<A>) => ComponentChildren;
+}
+
+/**
+ * What a tool card's `render` gets.
+ * @since 0.30.0
+ * @experimental
+ */
+export interface ToolCardProps<A = Record<string, unknown>> {
+    /**
+     * The tool's name.
+     * @since 0.30.0
+     */
+    tool: string;
+    /**
+     * The call: its id and arguments.
+     * @since 0.30.0
+     */
+    call: { id: string; args: A };
+    /**
+     * The call's result: its text and the tool's details.
+     * @since 0.30.0
+     */
+    result: { text: string; details?: unknown };
+    /**
+     * The conversation the transcript shows.
+     * @since 0.30.0
+     */
+    conversationId: number;
 }
 
 /**
@@ -1621,6 +1691,20 @@ export interface Nadi {
      */
     openConversation(id: number | string): void;
     /**
+     * Opens a conversation with `text` added to its own message box, after any draft there, for the person to send or
+     * not. Text that would run as a command (`/`, `!`) goes in quoted. Never sends. Throws for an invalid id or for
+     * text that is empty or longer than 4,000 characters.
+     * @since 0.32.0
+     * @experimental
+     */
+    prefillComposer(id: number | string, text: string): void;
+    /**
+     * Opens an artifact's viewer: its conversation, its id and, optionally, a version (else the latest). The server
+     * still checks access. Returns false, opening nothing, for a reference that is not valid.
+     * @since 0.30.0
+     */
+    openArtifact(target: { conversationId: number; id: string; version?: number }): boolean;
+    /**
      * Calls one of the module's routes: a GET without `body`, a POST with it.
      * @since 0.14.0
      */
@@ -1680,6 +1764,12 @@ export interface Nadi {
      */
     memoryPanel(spec: MemoryPanelSpec): Added<MemoryPanelSpec>;
     /**
+     * Draws a chat's cards in its Session shelf's Cards tab.
+     * @since 0.31.0
+     * @experimental
+     */
+    sessionCards(spec: SessionCardsSpec): Added<SessionCardsSpec>;
+    /**
      * Draws matching code fences with a Preact component.
      * @since 0.28.0
      * @experimental
@@ -1696,6 +1786,12 @@ export interface Nadi {
      * @since 0.14.0
      */
     toolCall<A = Record<string, unknown>>(spec: ToolCallSpec<A>): { remove(): void };
+    /**
+     * Draws a card under each call of one of the module's tools, outside the folded group of calls.
+     * @since 0.30.0
+     * @experimental
+     */
+    toolCard<A = Record<string, unknown>>(spec: ToolCardSpec<A>): { remove(): void };
     /**
      * Opens one of the module's pages, optionally with safe navigation parameters (`params`).
      * @since 0.14.0

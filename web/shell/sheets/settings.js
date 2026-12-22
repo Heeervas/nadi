@@ -35,8 +35,9 @@ import {
     SheetInfo,
     useMatches,
 } from "../ui.js";
-import { activeForm, SaveBar, useSettingsDraft } from "./settings-form.js";
+import { activeForm, SaveBar, useSettingsDialogFocus, useSettingsDraft } from "./settings-form.js";
 import { ServerUpdates } from "./server-updates.js";
+import { botPages } from "./settings-bots-page.js";
 import { ComputerPage } from "../../computer/computer.js";
 import { MemorySettingsPage, settingsMemoryAvailable } from "../../sessions/context/memory.js";
 import { defaultsKept } from "../../models/model.js";
@@ -44,7 +45,6 @@ import { onboardingAvailable, restartOnboardingFromSettings } from "../../onboar
 import { isUnrestrictedOwner, syncOnboarding } from "../../onboarding/state.js";
 import { ImagesPage, TaskModelsPage, VoicePage } from "./settings-model-pages.js";
 import {
-    BotsPermissionsPage,
     ChatsSidebarPage,
     DefaultModelPage,
     ExperimentalPage,
@@ -230,14 +230,13 @@ function ServerPage() {
 function ComputerSettingsPage() {
     const variables = extensionPageNamed("ext:secrets:secrets");
 
-    return html`<${ComputerPage} />
-        ${
-            variables &&
-            html`<section class="settings-host-variables" aria-labelledby="host-variables">
-                <h3 class="label" id="host-variables">Host variables</h3>
-                <${ExtensionSettingsPage} ...${variables.props} tab="env" />
-            </section>`
-        }`;
+    return html`<${ComputerPage}>${
+        variables &&
+        html`<section class="settings-host-variables" aria-labelledby="host-variables">
+            <h3 class="label" id="host-variables">Host variables</h3>
+            <${ExtensionSettingsPage} ...${variables.props} tab="env" />
+        </section>`
+    }<//>`;
 }
 
 function systemPages(owner) {
@@ -358,7 +357,7 @@ function groupsOf() {
                     id: "notifications",
                     icon: "bell",
                     label: "Notifications",
-                    about: "Push alerts for replies and approvals.",
+                    about: "Push alerts for chats, subagents, routines and failures.",
                     sheet: { type: "notifications" },
                 },
                 {
@@ -392,18 +391,7 @@ function groupsOf() {
         { title: "People & automation", pages: peoplePages(owner, me) },
         { title: "Tools & skills", pages: toolPages(owner) },
         { title: "Memory & data", pages: [memorySettingsEntry()] },
-        {
-            title: "Bots & permissions",
-            pages: [
-                isUnrestrictedOwner(me) && {
-                    id: "bots-permissions",
-                    icon: "shield",
-                    label: "Bot approvals",
-                    about: "What bots may do on their own, and who approves a risky call.",
-                    page: BotsPermissionsPage,
-                },
-            ],
-        },
+        { title: "Bots & permissions", pages: botPages(me) },
         { title: "System", pages: systemPages(owner) },
         {
             title: "Experimental",
@@ -629,17 +617,7 @@ export function Settings() {
     }, []);
 
     // Keys go to Settings when it opens, and back to what had them when it closes.
-    useEffect(() => {
-        const before = document.activeElement;
-
-        dialog.current?.focus({ preventScroll: true });
-
-        return () => {
-            if (before?.isConnected && !store.state.sheet) {
-                before.focus({ preventScroll: true });
-            }
-        };
-    }, []);
+    useSettingsDialogFocus(dialog, () => !store.state.sheet);
 
     // A new page starts at its top.
     useEffect(() => body.current?.scrollTo(0, 0), [current?.id]);

@@ -8,6 +8,21 @@ export const MAIN_TOOLS = ["bot_brief", "bot_create", "bot_update", "bot_archive
 
 export const DELEGATION_TOOLS = ["bot_delegate"];
 
+export const TOOL_POLICY_GUARD = "noid-tool-policy";
+
+export const DESKTOP_EXTENSION = "noid-desktop";
+
+export const CAPABILITY_REQUEST_TOOL = "request_capability";
+
+export const SAMSKARA_TOOL_NAMES = [
+    "samsk_context",
+    "samsk_search",
+    "samsk_get",
+    "samsk_health",
+    "samsk_add",
+    "samsk_update",
+] as const;
+
 /**
  * Session dispatch outside `team`/`bot_delegate`: only the main bot and bot-less owner sessions use it. Session tools,
  * however granted, bring another bot the rest (`sessions`, `session_read`, ...), never these.

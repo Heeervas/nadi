@@ -10,12 +10,20 @@ import {
     type TaskRuntime,
     type Tx,
 } from "@earendil-works/pi-durable";
-import type {
-    IsolatedCompletionResult,
-    NadiHost,
-    WebRequest,
-} from "../../extension-runtime/host.ts";
-import { isDeletedInTx } from "../../sessions/lifecycle/session-cleanup.ts";
+import type { IsolatedCompletionResult, NadiHost } from "../../extension-runtime/host.ts";
+import {
+    asConversationId,
+    checkConversation,
+    EvalQueue,
+    interrupt,
+    interruptTrial,
+    selectRun,
+    RunConflict,
+    RunNotFound,
+    RunsDoc,
+    TASK_KIND,
+    rejectQueued,
+} from "./queue.ts";
 import { writeReport } from "./artifacts.ts";
 import {
     DOCKER_EXECUTOR,
@@ -55,7 +63,6 @@ import {
     type EvalSpec,
 } from "./template.ts";
 
-const TASK_KIND = "x.noid-evals.run";
 const context = BACKGROUND_CONTEXT;
 
 export { caseRatingLabels, verdicts } from "./run-record.ts";
@@ -74,14 +81,6 @@ export const TemplatesDoc = defineDoc<{ templates: Template[] }>({
     checkpointWhen: () => true,
 });
 
-export const RunsDoc = defineDoc<{ runs: Run[] }>({
-    kind: "x.noid-evals.runs",
-    scope: "session",
-    version: 1,
-    initial: () => ({ runs: [] }),
-    checkpointWhen: () => true,
-});
-
 export const SettingsDoc = defineDoc<EvalSettings>({
     kind: "x.noid-evals.settings",
     scope: "session",
@@ -89,9 +88,6 @@ export const SettingsDoc = defineDoc<EvalSettings>({
     initial: defaultSettings,
     checkpointWhen: () => true,
 });
-
-export class RunConflict extends Error {}
-export class RunNotFound extends Error {}
 
 export async function templates(tx: Tx): Promise<Template[]> {
     return copyJson((await tx.doc(TemplatesDoc)).templates) as Template[];
@@ -489,22 +485,6 @@ export async function preview(
     }
 }
 
-const asConversationId = (id: string) => Number(id) as ConversationId;
-
-export async function checkConversation(tx: Tx, id: string): Promise<void> {
-    const conversationId = asConversationId(id);
-
-    if (await isDeletedInTx(tx, conversationId)) {
-        throw new RunNotFound("This session was removed.");
-    }
-
-    const conversation = await tx.conversation(conversationId);
-
-    if (conversation === undefined || conversation.owner !== undefined) {
-        throw new RunNotFound("No such owner-visible session.");
-    }
-}
-
 export async function savePreview(tx: Tx, run: Run): Promise<void> {
     await checkConversation(tx, run.conversationId);
 
@@ -515,59 +495,6 @@ export async function savePreview(tx: Tx, run: Run): Promise<void> {
     }
 
     (await tx.doc(RunsDoc)).runs.push(run);
-}
-
-function getRun(runs: Run[], id: string, ownerId: string): Run {
-    const run = runs.find((run) => run.id === id && run.ownerId === ownerId);
-
-    if (run === undefined) {
-        throw new RunNotFound("No such eval run.");
-    }
-
-    return run;
-}
-
-export function interruptTrial(run: Run): void {
-    for (const trial of run.trials.filter(({ phase }) => phase === "dispatching")) {
-        trial.phase = "done";
-        trial.outcome = "interrupted";
-        trial.usage = null;
-        trial.detail =
-            "Provider request interrupted; usage unknown (installation spend totals may include this attempt).";
-    }
-}
-
-function interrupt(run: Run): void {
-    interruptTrial(run);
-    run.state = "paused";
-}
-
-async function reconcile(tx: Tx, run: Run): Promise<void> {
-    if (run.state !== "running") {
-        return;
-    }
-
-    const task = run.taskId === undefined ? undefined : await tx.task(Number(run.taskId) as TaskId);
-
-    if (task?.kind !== TASK_KIND || task.state.status === "terminal") {
-        interrupt(run);
-    }
-}
-
-export async function reconcileRuns(tx: Tx, ownerId: string, id?: string) {
-    const { runs } = await tx.doc(RunsDoc);
-    const selected =
-        id === undefined
-            ? runs.filter((run) => run.ownerId === ownerId)
-            : [getRun(runs, id, ownerId)];
-
-    for (const run of selected) {
-        await reconcile(tx, run);
-    }
-}
-
-export function selectRun(runs: Run[], id: string, ownerId: string) {
-    return getRun(runs, id, ownerId);
 }
 
 const finished = { status: "terminal", outcome: { status: "completed", result: null } } as const;
@@ -728,16 +655,11 @@ async function settleRun(api: Runtime, id: string, stop: AbortSignal, cleanupPen
     return report;
 }
 
-function checkAdmitRun(run: Run, mode: "approve" | "resume", hash: string) {
+function checkFrozen(run: Run) {
     const docker = run.executorVersion === DOCKER_EXECUTOR;
-    const state = mode === "approve" ? "preview" : "paused";
 
-    if (
-        run.state !== state ||
-        run.manifestHash !== hash ||
-        (!docker && run.executorVersion !== EXECUTOR_VERSION)
-    ) {
-        throw new RunConflict(`Eval ${mode} requires a ${state} run and the exact manifest hash.`);
+    if (!docker && run.executorVersion !== EXECUTOR_VERSION) {
+        throw new RunConflict("Unsupported eval executor. Preview again.");
     }
 
     if (run.requiresEV1b.length > 0) {
@@ -746,19 +668,16 @@ function checkAdmitRun(run: Run, mode: "approve" | "resume", hash: string) {
         );
     }
 
-    if ((docker ? hashDockerManifest(run) : hashManifest(run)) !== hash) {
+    if ((docker ? hashDockerManifest(run) : hashManifest(run)) !== run.manifestHash) {
         throw new RunConflict("The stored trial inputs do not match this approval. Preview again.");
     }
 
     if (
-        mode === "resume" &&
-        (!run.trials.some(({ phase }) => phase === "pending") ||
-            run.trials.some(({ phase }) => phase === "dispatching"))
+        !run.trials.some(({ phase }) => phase === "pending") ||
+        run.trials.some(({ phase }) => phase === "dispatching")
     ) {
-        throw new RunConflict("Resume requires pending trials and no unsettled dispatches.");
+        throw new RunConflict("An eval requires pending trials and no unsettled dispatches.");
     }
-
-    return docker;
 }
 
 export class EvalRunner {
@@ -766,12 +685,14 @@ export class EvalRunner {
     readonly #sandbox: EvalSandbox;
     readonly worker: TrialWorker;
     readonly #controllers = new Map<string, AbortController>();
+    readonly queue: EvalQueue;
     #disposed = false;
 
     constructor(host: NadiHost) {
         this.#host = host;
         this.#sandbox = new EvalSandbox(host);
         this.worker = new TrialWorker(host, this.#sandbox);
+        this.queue = new EvalQueue(host, this, checkFrozen);
     }
 
     async reapOrphans() {
@@ -803,67 +724,18 @@ export class EvalRunner {
 
     dispose(): void {
         this.#disposed = true;
+        this.queue.dispose();
 
         for (const controller of this.#controllers.values()) {
             controller.abort();
         }
     }
 
-    async admit(
-        tx: Tx,
-        id: string,
-        ownerId: string,
-        mode: "approve" | "resume",
-        hash: string,
-    ): Promise<Run> {
-        if (this.#disposed) {
-            throw new RunConflict(
-                `Evals was disabled before ${mode === "approve" ? "approval" : "resume"} completed.`,
-            );
-        }
-
-        const { runs } = await tx.doc(RunsDoc);
-        const run = getRun(runs, id, ownerId);
-
-        for (const other of runs) {
-            await reconcile(tx, other);
-        }
-
-        const docker = checkAdmitRun(run, mode, hash);
-
-        if (run.cleanupPending) {
-            throw new RunConflict("Wait for eval container cleanup before resuming.");
-        }
-
-        for (const other of runs) {
-            if (other.state === "running" || (await this.#isBusy(tx, other))) {
-                throw new RunConflict(
-                    "Another eval is running or cleaning up. Wait or stop it first.",
-                );
-            }
-        }
-
-        await checkConversation(tx, run.conversationId);
-
-        const taskId = await tx.createTask(
-            this.task,
-            { runId: id },
-            {
-                ownership: { kind: "conversation" },
-                conversationId: asConversationId(run.conversationId),
-                background: true,
-                // Durable aborts the owned conversations before scheduling anything on a new process.
-                ...(docker ? { abandonOnRestart: true } : {}),
-            },
-        );
-
-        run.taskId = String(taskId);
-        run.state = "running";
-
-        return runSnapshot(run);
+    admit(tx: Tx, id: string, ownerId: string, mode: "approve" | "resume", hash: string) {
+        return this.queue.enqueueOrStart(tx, id, ownerId, mode, hash);
     }
 
-    async #isBusy(tx: Tx, run: Run) {
+    async isBusy(tx: Tx, run: Run) {
         const task = run.taskId ? await tx.task(Number(run.taskId) as TaskId) : undefined;
 
         return (
@@ -873,7 +745,9 @@ export class EvalRunner {
     }
 
     async archive(tx: Tx, id: string, ownerId: string, archived: boolean) {
-        const run = getRun((await tx.doc(RunsDoc)).runs, id, ownerId);
+        const run = selectRun((await tx.doc(RunsDoc)).runs, id, ownerId);
+
+        rejectQueued(run);
 
         if (run.state === "running") {
             throw new RunConflict("Stop the eval before changing its archive status.");
@@ -884,9 +758,11 @@ export class EvalRunner {
 
     async remove(tx: Tx, id: string, ownerId: string) {
         const doc = await tx.doc(RunsDoc);
-        const run = getRun(doc.runs, id, ownerId);
+        const run = selectRun(doc.runs, id, ownerId);
 
-        if (run.state === "running" || run.cleanupPending || (await this.#isBusy(tx, run))) {
+        rejectQueued(run);
+
+        if (run.state === "running" || run.cleanupPending || (await this.isBusy(tx, run))) {
             throw new RunConflict("Stop the eval and wait for cleanup before deleting it.");
         }
 
@@ -896,7 +772,11 @@ export class EvalRunner {
     }
 
     async stop(tx: Tx, id: string, ownerId: string): Promise<Run> {
-        const run = getRun((await tx.doc(RunsDoc)).runs, id, ownerId);
+        const run = selectRun((await tx.doc(RunsDoc)).runs, id, ownerId);
+
+        if (run.state === "queued") {
+            throw new RunConflict("Remove the queued eval from the queue instead of stopping it.");
+        }
 
         if (run.state === "done") {
             throw new RunConflict("A finished eval cannot be stopped.");
@@ -913,7 +793,9 @@ export class EvalRunner {
     }
 
     async rate(tx: Tx, id: string, ownerId: string, rating: Rating): Promise<Run> {
-        const run = getRun((await tx.doc(RunsDoc)).runs, id, ownerId);
+        const run = selectRun((await tx.doc(RunsDoc)).runs, id, ownerId);
+
+        rejectQueued(run);
 
         if (run.state === "preview" || run.state === "running") {
             throw new RunConflict("Rate an eval after it finishes, pauses or is stopped.");
@@ -924,33 +806,7 @@ export class EvalRunner {
         return runSnapshot(run);
     }
 
-    async retryCleanup({ params, user, snapshot, context, commit }: WebRequest) {
-        const readRuns = async () => (await snapshot(RunsDoc, context))?.runs ?? [];
-        const run = getRun(await readRuns(), params.id!, user.id);
-
-        if (!run.cleanupPending || run.state === "running") {
-            return;
-        }
-
-        const pending = await this.#reapRun(run, async () => {
-            // Docker listed containers before this read; leave them alone if a new attempt started.
-            const current = (await readRuns()).find(({ id }) => id === run.id);
-
-            return new Set(current?.taskId === run.taskId ? [] : [run.id]);
-        });
-
-        if (pending === false) {
-            await commit(async (tx) => {
-                const current = getRun((await tx.doc(RunsDoc)).runs, run.id, user.id);
-
-                if (current.taskId === run.taskId) {
-                    delete current.cleanupPending;
-                }
-            });
-        }
-    }
-
-    async #reapRun(
+    async reapRun(
         run: Run,
         activeRuns: () => Promise<ReadonlySet<string>> = async () => new Set(),
     ) {
@@ -996,10 +852,11 @@ export class EvalRunner {
 
         this.abort(id);
 
-        const cleanupPending = run && (await this.#reapRun(run));
+        const cleanupPending = run && (await this.reapRun(run));
 
         await this.#writeReport(await settleRun(api, id, AbortSignal.abort(), cleanupPending));
         await api.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+        this.queue.wake();
     }
 
     async #work(run: Run, api: Runtime, signal: AbortSignal) {
@@ -1029,6 +886,7 @@ export class EvalRunner {
 
         if (!run) {
             await api.commit(() => finished, context);
+            this.queue.wake();
 
             return;
         }
@@ -1038,11 +896,12 @@ export class EvalRunner {
 
         this.#controllers.set(id, controller);
         let cleanupPending: boolean | undefined;
+        let terminal = false;
 
         try {
             if (this.#disposed || run.trials.some(({ phase }) => phase === "dispatching")) {
                 controller.abort();
-                cleanupPending = await this.#reapRun(run);
+                cleanupPending = await this.reapRun(run);
             } else {
                 const slots =
                     run.executorVersion === DOCKER_EXECUTOR ? concurrencyOf(run.concurrency) : 1;
@@ -1065,9 +924,14 @@ export class EvalRunner {
             if (!api.signal.aborted) {
                 await this.#writeReport(await settleRun(api, id, signal, cleanupPending));
                 await api.commit(() => finished, context);
+                terminal = true;
             }
         } finally {
             this.#controllers.delete(id);
+
+            if (terminal) {
+                this.queue.wake();
+            }
         }
     }
 }

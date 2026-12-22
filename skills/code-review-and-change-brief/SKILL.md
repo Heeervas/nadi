@@ -51,15 +51,17 @@ Estimate if requested: <added / removed / net by category; effort and assumption
 Decisions / stop point: <open choice, owner, and next authorized action>
 ```
 
-### Set the review gate by risk, not line count
+### Set the review gate
 
-| Changed surface                                                       | Default handling if the project does not specify more                                                           |
-| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| No behavioral change                                                  | Self-check scope and applicable formatting or render checks                                                     |
-| Bounded, reversible behavior                                          | Focused behavior check and self-review; independent review if requested or required                             |
-| New public contract, dependency, or broad consumer impact             | Map affected consumers and compatibility; run the applicable integration checks and assess the boundaries below |
-| Data, permissions, money, security, recovery, or hard-to-undo effects | Independent review of the verified candidate; settle migration or rollback constraints before dependent edits   |
-| Explicit review request or project gate                               | Follow it regardless of diff size; missing reviewer or evidence leaves the gate open                            |
+Independent review is the default. Skip it only when a change is **both small (below M+) and low-risk** (or has no behavioral change). Risk beats size, and explicit requester or project gates always win.
+
+| Changed surface                                                      | Default handling if the project does not specify more                                                                                  |
+| -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| No behavioral change                                                 | Self-check scope and applicable formatting or render checks; no independent review                                                     |
+| Bounded, reversible behavior (low risk)                              | Focused behavior check; skip independent review only when small (below M+) — M+ low-risk changes still get one independent review last |
+| New public contract, dependency, or broad consumer impact (medium)   | Map affected consumers and compatibility, run applicable integration checks, and run one independent review last                       |
+| Data, permissions, money, security, recovery, or hard-to-undo (high) | Settle migration or rollback constraints before dependent edits, verify boundary checks, and run one independent review last           |
+| Explicit review request or project gate                              | Follow it regardless of size or risk; missing reviewer or evidence leaves the gate open                                                |
 
 A one-line permission change is not low risk. A large mechanical edit is not automatically a reason to run multiple review rounds. Do not substitute self-review for an unavailable independent reviewer.
 

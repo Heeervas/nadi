@@ -1,180 +1,149 @@
-// The wide home screen, shown beside the session list when no session is open.
+// Desktop Home: docks the Radar extension page cleanly, with a minimal fallback when Radar is off or unavailable.
 
-import { folderColor } from "./avatar.js";
-import { useEffect, useRef } from "preact/hooks";
-import { sessionMark } from "../sessions/list/sessions.js";
+import { useEffect, useState } from "preact/hooks";
 import {
-    canSteer,
-    navigate,
-    openSheet,
-    scoped,
-    store,
-    workspaceOrder,
-} from "../sessions/stream/store.js";
-import { lookLabel } from "../appearance/theme.js";
-import { html, Icon, Keys, shortPath, timeAgo } from "../shell/ui.js";
+    browserModuleState,
+    ExtensionPage,
+    extensionPageInfo,
+    openPage,
+} from "../extensions/extension-ui.js";
+import { toSessions } from "../sessions/list/session-state.js";
+import { canSteer, navigate, openSheet, scoped, store } from "../sessions/stream/store.js";
+import { html, Icon, Keys, NadiMark } from "../shell/ui.js";
 
-/**
- * Nadi's icon in pixels, the way Pi draws its own: each pixel two full blocks, square in a monospace cell. The icon is
- * one upright bar, a seventh as wide as it is tall.
- */
-export const LOGO = Array.from({ length: 7 }, () => "██").join("\n");
+const RADAR = { module: "nadi-radar", id: "radar" };
+const DESKTOP = "(min-width: 960px)";
+const isDesktop = () => matchMedia(DESKTOP).matches;
+const badgeText = (count) => (count > 99 ? "99+" : String(count));
+const radarLabel = (inbox) => (inbox > 0 ? `Radar, ${inbox} in inbox` : "Radar");
 
-/** The home screen on wide screens: what fastfetch shows for a machine, for this Nadi server. */
-export function Splash() {
-    const { me, sessions, models, server, guard } = store.state;
-    const busy = sessions.filter((session) => session.busy && !session.archived).length;
-    const bots = sessions.filter((session) => session.bot !== undefined && !session.botRetired);
-    const main = bots.find((session) => session.bot.main);
-    const working = bots.filter((session) => session.busy).length;
-    const plain = sessions.filter((session) => session.bot === undefined && !session.archived);
-    const recent = workspaceOrder().slice(0, 5);
-    const splash = useRef(null);
+/** Whether the Radar extension page is live in this browser. */
+export const isRadarLive = () => extensionPageInfo(RADAR.module, RADAR.id).live;
 
-    // The keys beside Jump back in: a digit opens its session, as Alt and the digit does anywhere. Only where they
-    // show: on a narrow screen the home screen is hidden, and a digit there must do nothing.
+/** Whether the app is currently showing Radar (Desktop Home or open Radar page). */
+export function atRadarHome(state = store.state) {
+    if (state.page?.module === RADAR.module && state.page?.id === RADAR.id) {
+        return true;
+    }
+
+    return (
+        isDesktop() &&
+        state.conversationId === null &&
+        !state.groupTarget &&
+        !state.pageTarget &&
+        !state.profileDraft &&
+        !state.board &&
+        state.page === null &&
+        state.tool === null
+    );
+}
+
+/** Open Radar: Home (`/`) on desktop, or the Radar overlay page on mobile (Back returns to Sessions). */
+export const openRadar = () => (isDesktop() ? toSessions() : openPage(RADAR.module, RADAR.id));
+
+/** Active unpinned inbox count published by the Radar browser module (0 when disabled). */
+export function useRadarInbox() {
+    const read = () => Number(document.documentElement.dataset.radarInbox) || 0;
+    const [count, setCount] = useState(read);
+
     useEffect(() => {
-        const onKey = (event) => {
-            const target = event.target;
-            const index = Number(event.key) - 1;
+        const onInbox = (event) => setCount(Number(event.detail?.count) || 0);
 
-            if (
-                event.defaultPrevented ||
-                event.altKey ||
-                event.ctrlKey ||
-                event.metaKey ||
-                !(index >= 0 && index < 5) ||
-                target?.closest?.("input, textarea, select, [contenteditable]") ||
-                store.state.sheet ||
-                store.state.launcher ||
-                store.state.settings ||
-                !(
-                    splash.current?.checkVisibility?.() ??
-                    splash.current?.getClientRects().length > 0
-                )
-            ) {
-                return;
-            }
+        addEventListener("nadi:radar-inbox", onInbox);
+        setCount(read());
 
-            const session = workspaceOrder()[index];
-
-            if (session) {
-                event.preventDefault();
-                navigate(session.id);
-            }
-        };
-
-        addEventListener("keydown", onKey);
-
-        return () => removeEventListener("keydown", onKey);
+        return () => removeEventListener("nadi:radar-inbox", onInbox);
     }, []);
-    const rows = [
-        ["bots", `${bots.length}${working > 0 ? `, ${working} working` : ""}`],
-        ["sessions", `${plain.length}${busy - working > 0 ? `, ${busy - working} running` : ""}`],
-        ["models", String(models.length)],
-        ["folder", shortPath(server?.defaultCwd, server?.home) || "~"],
-        [
-            "guard",
-            guard?.enabled
-                ? guard.available === false
-                    ? "failed to load"
-                    : "Lancet Guard on"
-                : "off",
-        ],
-        ["theme", lookLabel()],
-        ["you", `${me?.name ?? "?"} (${me?.role ?? "?"})`],
-    ];
-    const colors = [
-        "--o-red",
-        "--o-yellow",
-        "--o-green",
-        "--o-cyan",
-        "--o-blue",
-        "--o-magenta",
-        "--o-accent",
-        "--o-fg",
-    ];
-    const canStart = canSteer() && !scoped();
-    let line = 0;
 
-    return html`<div class="splash" data-part="home" ref=${splash}>
-        <div class="fetch" data-part="home-facts">
-            <pre class="fetch-logo" data-part="home-logo" aria-hidden="true">${LOGO}</pre>
-            <div class="fetch-info">
-                <div class="fetch-title" data-part="home-title" style=${`--i:${line++}`}>
-                    <b>${(me?.name ?? "you").toLowerCase().replace(/\s+/g, "-")}</b>@<b>nadi</b>
-                </div>
-                ${rows.map(
-                    ([key, value]) => html`<dl
-                        class="fetch-row"
-                        data-part="home-fact"
-                        style=${`--i:${line++}`}
-                    >
-                        <dt>${key}</dt>
-                        <dd>${value}</dd>
-                    </dl>`,
-                )}
-                <div class="fetch-colors" data-part="home-colors" style=${`--i:${line++}`}>
-                    ${colors.map(
-                        (name) =>
-                            html`<span data-part="home-color" style=${`background:var(${name})`}></span>`,
-                    )}
-                </div>
+    return count;
+}
+
+function useDesktop() {
+    const [wide, setWide] = useState(isDesktop);
+
+    useEffect(() => {
+        const media = matchMedia(DESKTOP);
+        const onChange = () => setWide(media.matches);
+
+        media.addEventListener("change", onChange);
+        onChange();
+
+        return () => media.removeEventListener("change", onChange);
+    }, []);
+
+    return wide;
+}
+
+function HomeFallback({ error }) {
+    const { sessions, me } = store.state;
+    const main = sessions.find((s) => s.bot?.main && !s.botRetired);
+    const detail = error
+        ? `Radar could not load (${error}).`
+        : me?.role === "owner"
+          ? "Radar is off. Pick a conversation from the sidebar, or start a new one."
+          : "Pick a conversation from the sidebar to begin.";
+
+    return html`<div class="home-fallback" data-part="home-fallback">
+        <div class="home-fallback-card">
+            <h1 class="home-fallback-title">Nadi</h1>
+            <p class="muted small">${detail}</p>
+            <div class="home-fallback-actions" data-part="home-actions">
+                ${main && html`<button type="button" class="button primary" onClick=${() => navigate(main.id)}>Message ${main.bot.name}</button>`}
+                ${canSteer() && !scoped() && html`<button type="button" class="button" onClick=${() => openSheet({ type: "cwd", mode: "new" })}><${Icon} name="plus" size=${16} /> New session <${Keys} keys="Alt N" /></button>`}
+                <button type="button" class="button" onClick=${() => store.set({ launcher: true })}>
+                    <${Icon} name="command" size=${16} /> Launcher <${Keys} keys="Mod K" />
+                </button>
             </div>
         </div>
-        <div class="splash-actions" data-part="home-actions">
-            ${
-                main &&
-                html`<button class="button primary" onClick=${() => navigate(main.id)}>
-                    Message ${main.bot.name}
-                </button>`
-            }
-            ${
-                // Bots act as the owner: only the owner makes them.
-                canStart &&
-                store.state.me?.role === "owner" &&
-                html`<button class="button" onClick=${() => openSheet({ type: "bot" })}>
-                    <${Icon} name="plus" size=${16} /> New bot
-                </button>`
-            }
-            ${
-                canStart &&
-                html`<button
-                        class="button"
-                        onClick=${() => openSheet({ type: "cwd", mode: "new" })}
-                    >
-                        <${Icon} name="plus" size=${16} /> New session <${Keys} keys="Alt N" />
-                    </button>`
-            }
-            <button class="button" onClick=${() => store.set({ launcher: true })}>
-                <${Icon} name="command" size=${16} /> Launcher <${Keys} keys="Mod K" />
-            </button>
-        </div>
-        ${
-            recent.length > 0 &&
-            html`<div class="splash-recent" data-part="home-recent">
-                <div class="splash-heading" data-part="home-heading">Jump back in</div>
-                ${recent.map(
-                    (session, index) => html`<button
-                        class="splash-row"
-                        data-part="home-recent-row"
-                        onClick=${() => navigate(session.id)}
-                    >
-                        <span class="splash-key" data-part="home-recent-key">${index + 1}</span>
-                        <span
-                            class=${`state-mark ${sessionMark(session).shape}`}
-                            data-part="session-mark"
-                            style=${`--folder:${folderColor(session.cwd)}`}
-                            aria-hidden="true"
-                        ></span>
-                        <span class="splash-title">${session.title ?? "New session"}</span>
-                        <span class="splash-meta">
-                            ${session.waiting ? html`<span class="session-needs">${canSteer() ? "needs you" : "waiting"}</span>` : session.busy ? "working · " : ""}
-                            ${!session.waiting && timeAgo(session.updatedAt)}
-                        </span>
-                    </button>`,
-                )}
-            </div>`
-        }
+    </div>`;
+}
+
+/** Top-left sidebar header icon that opens Radar (Home on desktop; overlay page on mobile). */
+export function SidebarRadarButton() {
+    const inbox = useRadarInbox();
+
+    if (!isRadarLive()) {
+        return null;
+    }
+
+    const active = atRadarHome();
+
+    return html`<button type="button" class=${`sidebar-radar ${active ? "on" : ""}`} data-part="sidebar-radar" title="Radar" aria-label=${radarLabel(inbox)} aria-current=${active ? "page" : undefined} onClick=${openRadar}>
+        <${Icon} name="radar" size=${18} />
+        ${inbox > 0 && html`<span class="sidebar-radar-badge" data-part="sidebar-radar-badge">${badgeText(inbox)}</span>`}
+    </button>`;
+}
+
+/** Thin rail top brand button opening Radar (Home) cleanly. */
+export function RailBrandButton({ foldable, folded }) {
+    const inbox = useRadarInbox();
+
+    if (!foldable) {
+        return html`<span class="rail-brand" aria-hidden="true"><${NadiMark} size=${20} /></span>`;
+    }
+
+    const live = isRadarLive();
+    const active = atRadarHome();
+
+    return html`<button class=${`rail-brand ${active ? "on" : ""}`} title=${live ? "Radar" : "Home"} aria-label=${live ? radarLabel(inbox) : "Home"} aria-current=${active ? "page" : undefined} onClick=${toSessions}>
+        <${NadiMark} size=${20} />
+        ${folded && live && inbox > 0 && html`<span class="rail-count attn" data-part="rail-radar-count">${badgeText(inbox)}</span>`}
+    </button>`;
+}
+
+/** Desktop Home (`/`): renders docked Radar when enabled, or a clean minimal fallback when off. */
+export function Home() {
+    if (!useDesktop()) {
+        return null;
+    }
+
+    const state = store.state;
+    const mod = browserModuleState(RADAR.module);
+    const loading =
+        mod?.status === "loading" ||
+        (mod === undefined && !state.server && state.me?.role === "owner");
+
+    return html`<div class="home-stage" data-part="home">
+        ${isRadarLive() || loading ? html`<${ExtensionPage} target=${RADAR} inPane=${true} />` : html`<${HomeFallback} error=${mod?.status === "failed" ? mod.error : ""} />`}
     </div>`;
 }

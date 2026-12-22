@@ -1,3 +1,4 @@
+import { downloadGeneratedFile } from "/shell/downloads.js";
 import { copyText } from "/shell/ui.js";
 import { TrialArtifactsSection } from "./artifacts.js";
 import { LifecycleActions } from "./lifecycle.js";
@@ -14,7 +15,10 @@ import {
     formatWhen,
     groupRuns,
     honestTrialStatus,
+    isLiveRun,
+    readProgress,
     runStatusLabel,
+    runStatusTone,
     shortHash,
     uniqueFrozenTrials,
 } from "./model.js";
@@ -29,17 +33,11 @@ const TONE_CLASS = {
 };
 
 function exportRunJson(run, summary) {
-    const url = URL.createObjectURL(
-        new Blob([JSON.stringify({ run, summary }, null, 2)], { type: "application/json" }),
-    );
-    const a = document.createElement("a");
-
-    a.href = url;
-    a.download = `${run.name || run.id || "eval-run"}.json`;
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    downloadGeneratedFile({
+        filename: `${run.name || run.id || "eval-run"}.json`,
+        content: JSON.stringify({ run, summary }, null, 2),
+        mime: "application/json",
+    });
 }
 
 function CaseOutcomeText({ html, row }) {
@@ -58,7 +56,7 @@ const RUN_FILTERS = ["Active", "Errors", "Archived"];
 
 function RunStatus({ html, run }) {
     return html`<span class="ev-row-meta">
-        <span class="ev-pill">${runStatusLabel(run)}</span>
+        <span class=${`ev-pill ${runStatusTone(run)}`}>${runStatusLabel(run)}</span>
         ${run.archived && html`<span class="ev-pill">Archived</span>`}
     </span>`;
 }
@@ -69,7 +67,7 @@ function RunLifecycle({ html, nadi, run, archived = run.archived, busy, actions 
         html=${html}
         nadi=${nadi}
         archived=${archived}
-        disabled=${busy || run.state === "running"}
+        disabled=${busy || isLiveRun(run)}
         onArchive=${() => actions.archive(run.id, archived)}
         onDelete=${() => actions.remove(run.id)}
     />`;
@@ -85,19 +83,15 @@ export function RunRow({ html, nadi, run, busy, onOpen, actions }) {
             <span class="ev-row-main">
                 <span class="ev-row-title">${run.subject || run.name || run.id}</span>
                 <span class="ev-row-sub" title=${timestamp}>${stats}</span>
+                <${RunProgress}
+                    html=${html}
+                    state=${run.state}
+                    progress=${{ done: run.finishedTrials ?? 0, total: run.totalTrials ?? 0 }}
+                />
             </span>
             <${RunStatus} html=${html} run=${run} />
         </button>
-        ${
-            actions &&
-            html`<${RunLifecycle}
-                html=${html}
-                nadi=${nadi}
-                run=${run}
-                busy=${busy}
-                actions=${actions}
-            />`
-        }
+        ${actions && html`<${RunLifecycle} ...${{ html, nadi, run, busy, actions }} />`}
     </div>`;
 }
 
@@ -236,16 +230,12 @@ function VerdictSummaryParts({ html, counts }) {
     return parts.map((node, i) => (i === 0 ? node : html`<span key=${`s-${i}`}> · </span>${node}`));
 }
 
-function readProgress(run, summary) {
-    const trials = run.trials ?? [];
-    const total = summary?.totalTrials ?? run.cost?.trials ?? trials.length;
-    const done = summary?.completedTrials ?? trials.filter((t) => t.phase === "done").length;
-
-    return { total, done };
-}
-
 function VerdictHeadline({ html, Spinner, run, model, progress }) {
     const { total, done } = progress;
+
+    if (run.state === "queued") {
+        return html`<span>${runStatusLabel(run)}</span>`;
+    }
 
     if (run.state === "preview") {
         return html`<span>Draft · not run</span>`;
@@ -296,22 +286,23 @@ function VerdictPrimaryAction({ html, Icon, run, model, busy, actions, onJump })
         </button>`;
     }
 
-    if (run.state === "running") {
+    if (run.state === "queued") {
         return html`<button
             type="button"
-            class="button small danger"
+            class="button small"
             disabled=${busy}
-            onClick=${actions.stop}
+            onClick=${actions.dequeue}
         >
-            <${Icon} name="stop" size=${13} /><span>Stop</span>
+            Remove from queue
         </button>`;
     }
 
-    if (run.state === "paused") {
+    if (["running", "paused"].includes(run.state)) {
         const hasPending = (run.trials ?? []).some((t) => t.phase === "pending");
 
         return html`<div class="ev-inline">
             ${
+                run.state === "paused" &&
                 hasPending &&
                 actions.resume &&
                 html`<button
@@ -809,7 +800,8 @@ function CasePrompt({ html, nadi, prompt }) {
 
 function CaseDetailCanvas({ html, nadi, run, model, row, busy, onRateCase }) {
     const showReview =
-        run.state !== "preview" && (row.outcome === "not_judged" || Boolean(row.humanLabel));
+        !["queued", "preview"].includes(run.state) &&
+        (row.outcome === "not_judged" || Boolean(row.humanLabel));
     const currentCode = row.humanLabel?.code ?? "";
 
     return html`<div class="ev-detail flat">
@@ -869,7 +861,7 @@ function RunVerdictForm({ html, nadi, run, busy, onRate }) {
         setNote(run.rating?.note ?? "");
     }, [run.id, run.rating?.verdict, run.rating?.note]);
 
-    if (run.state === "preview") {
+    if (["queued", "preview"].includes(run.state)) {
         return null;
     }
 

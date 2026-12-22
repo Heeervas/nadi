@@ -33,6 +33,7 @@ import {
 } from "../../../storage/docs.ts";
 import { quoted } from "../../../sessions/runs/fence.ts";
 import { callKey } from "../../../sessions/lifecycle/linked-sessions.ts";
+import { namedAgentFile } from "./profile-sessions.ts";
 import { resolveResourceKey, resolveWorkRole, type WorkRole } from "./work-guard.ts";
 import { resolveTaskFolder, type TaskPlacement, workerMemory } from "./worker-context.ts";
 import type { BotProfile } from "../bots.ts";
@@ -324,16 +325,15 @@ export class TeamRouter implements TeamToolApi {
             };
         }
 
-        const files = this.#app.bots.agentFiles();
-        const exact = files.find((each) => each.name.toLowerCase() === wanted);
+        const exact = namedAgentFile(this.#app.bots, wanted);
 
         if (exact !== undefined) {
             return { self: false, profile: exact };
         }
 
-        const stems = files.filter(
-            (each) => basename(each.path).replace(/\.md$/i, "").toLowerCase() === wanted,
-        );
+        const stems = this.#app.bots
+            .agentFiles()
+            .filter((each) => basename(each.path).replace(/\.md$/i, "").toLowerCase() === wanted);
 
         if (stems.length === 1) {
             return { self: false, profile: stems[0] };

@@ -38,6 +38,7 @@ import {
     navigate,
     openSettings,
     openSheet,
+    openShelf,
     scoped,
     sessionOrder,
     signOut,
@@ -114,6 +115,8 @@ function fuzzy(text, query) {
 
     return { score, hits };
 }
+
+const filesActive = () => store.state.filesOpen && store.state.filesTab === "files";
 
 /** The actions that make sense here, as launcher items. */
 function actionItems() {
@@ -222,14 +225,11 @@ function actionItems() {
         conversation && {
             label: "Artifacts",
             icon: "artifact",
-            run: () => openSheet({ type: "artifacts" }),
+            run: () => openShelf({ tab: "artifacts" }),
         },
         conversation &&
             filesAvailable() && {
-                label:
-                    store.state.filesOpen && store.state.filesTab === "files"
-                        ? "Close the files"
-                        : "Files",
+                label: filesActive() ? "Close the files" : "Files",
                 detail: "browse the folder, read files",
                 icon: "folder",
                 keys: "Alt E",
@@ -666,8 +666,8 @@ export function Launcher({ leaving, returnTo, beside = false }) {
         conversationId,
         store.state.pinned,
         store.state.browserOpen,
-        store.state.filesOpen,
-        store.state.filesTab,
+        filesActive(),
+        store.state.shelfOpen,
         store.state.desktopTheme,
         store.state.appearance,
         store.state.me,

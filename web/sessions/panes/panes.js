@@ -38,6 +38,7 @@ import {
     watchRoom,
 } from "../stream/store.js";
 import { GroupTabFaces, tabStatus, tabTitle } from "../tabs/tabs.js";
+import { ShelfButton } from "../settings/shelf.js";
 import { PeopleButton } from "../transcript/chat.js";
 import { Transcript } from "../transcript/transcript.js";
 import {
@@ -77,6 +78,9 @@ let savedJson = JSON.stringify(savedV2);
 let savedV1Json = JSON.stringify(savedV1);
 let lastActive = null;
 let dragMeta = null;
+let paneTreeRev = 0;
+
+export const paneLayoutRev = () => paneTreeRev;
 
 function saveTree(next) {
     const serialized = serializeLayout(next);
@@ -89,6 +93,7 @@ function saveTree(next) {
     }
 
     tree = next;
+    paneTreeRev++;
     savedJson = json;
     savedV1Json = v1Json;
     storeJSON(KEY_V2, serialized);
@@ -99,11 +104,11 @@ function saveTree(next) {
 
 export { canPaneSession };
 
-function pageInfo(id) {
+const pageInfo = (id) => {
     const parsed = parsePageTarget(id);
 
     return parsed ? extensionPageInfo(parsed.module, parsed.id) : null;
-}
+};
 
 function summary(id, sessions) {
     if (isGroupTarget(id)) {
@@ -234,17 +239,16 @@ store.subscribe((state) => {
     });
 });
 
-export function canOpenBeside(id, state = store.state) {
-    return DESKTOP_PANES.matches && available(id, state) && available(routeTarget(state), state);
-}
+export const canOpenBeside = (id, state = store.state) =>
+    DESKTOP_PANES.matches && available(id, state) && available(routeTarget(state), state);
 
-export function openPageBeside(module, id) {
+export const openPageBeside = (module, id) => {
     const target = pageTarget(module, id);
 
     if (target) {
         openBeside(target);
     }
-}
+};
 
 export function openBeside(id) {
     const state = store.state;
@@ -403,26 +407,23 @@ export function switchActivePaneTab(index) {
     return true;
 }
 
-export function paneRow(session, editMode) {
-    return !canPaneSession(session) || editMode ? {} : paneRowFor(session.id);
-}
+export const paneRow = (session, editMode) =>
+    !canPaneSession(session) || editMode ? {} : paneRowFor(session.id);
 
-export function paneRowFor(id) {
-    return {
-        action: {
-            id: "open-beside",
-            icon: "sidebar",
-            label: "Open to the side",
-            className: "session-open-beside",
-            run: () => openBeside(id),
-        },
-        drag: {
-            draggable: true,
-            onDragStart: (event) => dragSession(event, id),
-            onDragEnd: endSessionDrag,
-        },
-    };
-}
+export const paneRowFor = (id) => ({
+    action: {
+        id: "open-beside",
+        icon: "sidebar",
+        label: "Open to the side",
+        className: "session-open-beside",
+        run: () => openBeside(id),
+    },
+    drag: {
+        draggable: true,
+        onDragStart: (event) => dragSession(event, id),
+        onDragEnd: endSessionDrag,
+    },
+});
 
 export function openPanesLauncher(event) {
     const mod = APPLE ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
@@ -541,7 +542,6 @@ export function usePaneLayout(state) {
 function PaneActiveActions({ botSession }) {
     const { view, sessions, conversationId } = store.state;
     const openSession = sessions.find((session) => session.id === conversationId);
-    const artifacts = view.artifacts?.length ?? 0;
     const busySubagents = (view.subagents ?? []).filter((agent) => agent.busy).length;
 
     return html`<span class="pane-active-actions">
@@ -575,16 +575,6 @@ function PaneActiveActions({ botSession }) {
         <${LookButton} botSession=${botSession} />
         <${FilesButton} />
         <${BrowserButton} />
-        <button
-            type="button"
-            class=${`icon-button badge-host ${artifacts > 0 ? "" : "quiet"}`}
-            aria-label="Artifacts"
-            title="Artifacts"
-            onClick=${() => openSheet({ type: "artifacts", roomId: view.conversation?.id, artifacts: view.artifacts })}
-        >
-            <${Icon} name="artifact" size=${16} />
-            ${artifacts > 0 && html`<span class="badge">${artifacts}</span>`}
-        </button>
         <${PeopleButton} />
     </span>`;
 }
@@ -711,6 +701,7 @@ function PaneHeader({ leaf, active, sessions, onTabDragOver, onTabDrop }) {
         <${PaneStrip} leaf=${leaf} active=${active} sessions=${sessions} />
         <div class="pane-head-actions">
             ${isSession && active && html`<${PaneActiveActions} botSession=${botSession} />`}
+            ${isSession && html`<${ShelfButton} roomId=${leaf.active} />`}
             ${isSession && html`<${PaneMenuButton} id=${leaf.active} active=${active} />`}
             <${ClosePane} leafId=${leaf.id} id=${leaf.active} title=${title} />
         </div>
@@ -1188,6 +1179,7 @@ function PaneTabs({ leaves, active, sessions }) {
                 ${
                     isSessionTarget(active) &&
                     html`<${PaneActiveActions} botSession=${profileAnchorOf(current?.chat, sessions)} />
+                        <${ShelfButton} roomId=${active} />
                         <${PaneMenuButton} id=${active} active=${true} />`
                 }
                 <${ClosePane} leafId=${current.leafId} id=${active} title=${current.label} />

@@ -22,6 +22,7 @@ import {
     closeSettings,
     closeSheet,
     navigate,
+    prefillComposer,
     notify,
     onExtensionEvent,
     openSheet,
@@ -38,6 +39,7 @@ import {
     Tabs,
 } from "../shell/controls.js";
 import { PromptActions } from "../sessions/composer/prompt-actions.js";
+import { openArtifact } from "../sessions/settings/artifact-target.js";
 import {
     html,
     Icon,
@@ -102,9 +104,10 @@ const KINDS = [
     "botSection",
     "settingsPage",
     "memoryPanel",
+    "sessionCards",
 ];
 const TITLE_KINDS = new Set(["rail", "page", "sheet", "botSection"]);
-const COMPONENT_KINDS = new Set(["page", "sheet", "botSection"]);
+const COMPONENT_KINDS = new Set(["page", "sheet", "botSection", "sessionCards"]);
 const SETTINGS_PAGE_TEXT = ["group", "about", "info"];
 const MARKDOWN_KINDS = new Set(["fence", "mathInline"]);
 const FENCE_LANG = /^[\w+#.-]{1,24}$/;
@@ -528,8 +531,9 @@ function load(entry) {
         status: "loading",
         error: null,
         adds: Object.fromEntries(KINDS.map((kind) => [kind, new Map()])),
-        // How its own tools' calls show (`nadi.toolCall`), by tool.
+        // How its own tools' calls show (`nadi.toolCall`), and the cards drawn under them (`nadi.toolCard`), by tool.
         calls: new Map(),
+        cards: new Map(),
         // The tools its module installs, whose calls it may describe; none known from a server before that list.
         tools: Array.isArray(entry.tools) ? entry.tools : null,
         disposers: [],
@@ -626,6 +630,8 @@ function teardown(record) {
         record.calls.clear();
         describersChanged();
     }
+
+    record.cards.clear();
 
     record.listeners.clear();
 
@@ -817,6 +823,45 @@ function routeOf(module, path) {
     return `x/${module}/${relative}`;
 }
 
+/** A conversation id a module gave `nadi.<name>`: a positive integer, or its digits. */
+function conversationOf(name, id) {
+    const value = typeof id === "string" && /^[1-9]\d*$/.test(id) ? Number(id) : id;
+
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+        throw new Error(`nadi.${name}: give a positive conversation id`);
+    }
+
+    return value;
+}
+
+/** Words for a conversation's own message box, which the person sends or not; never sent from here. */
+function prefillComposerFor(record, id, text) {
+    tick(record);
+
+    const target = conversationOf("prefillComposer", id);
+
+    if (typeof text !== "string" || text.trim() === "" || text.length > 4000) {
+        throw new Error("nadi.prefillComposer: give the words, up to 4,000 characters");
+    }
+
+    prefillComposer(target, text);
+}
+
+// Only forward an artifact reference. Its metadata and return destination belong to the host.
+const conversationApiFor = (record) => ({
+    openConversation(id) {
+        tick(record);
+        navigate(conversationOf("openConversation", id));
+    },
+    prefillComposer: (id, text) => prefillComposerFor(record, id, text),
+    openArtifact(target) {
+        tick(record);
+        const { conversationId, id, version } = target ?? {};
+
+        return openArtifact({ conversationId, id, version });
+    },
+});
+
 function extensionApiFor(record) {
     const live = () => liveRecord(record);
 
@@ -926,18 +971,7 @@ function extensionApiFor(record) {
 
             return store.state.conversationId;
         },
-        /** Open through the app's normal navigation; the server checks access on connection. */
-        openConversation: (id) => {
-            tick(record);
-
-            const value = typeof id === "string" && /^[1-9]\d*$/.test(id) ? Number(id) : id;
-
-            if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
-                throw new Error("nadi.openConversation: give a positive conversation id");
-            }
-
-            navigate(value);
-        },
+        ...conversationApiFor(record),
         /**
          * Call one of the module's routes: `api("status")` gets, `api("items", { name })` posts, and
          * `api("items/3", undefined, { method: "DELETE" })` deletes. Rejects with an error with the server's words, or
@@ -979,29 +1013,16 @@ function extensionApiFor(record) {
         toolCall(spec) {
             tick(record);
 
-            const current = toolCallOf(record, spec);
-
-            if (current === null) {
-                return Object.freeze({ remove() {} });
-            }
-
-            if (live()) {
-                record.calls.set(current.tool, current);
+            return keepByTool(record, record.calls, toolCallOf(record, spec), () => {
                 describersChanged();
                 redraw();
-            }
-
-            return Object.freeze({
-                remove() {
-                    tick(record);
-
-                    if (live() && record.calls.get(current.tool) === current) {
-                        record.calls.delete(current.tool);
-                        describersChanged();
-                        redraw();
-                    }
-                },
             });
+        },
+        /** A card drawn under each call of one of its tools, outside the folded group of calls. */
+        toolCard(spec) {
+            tick(record);
+
+            return keepByTool(record, record.cards, toolCardOf(record, spec), redraw);
         },
         // Its own page and sheet only, and only while this version is loaded: a timer that outlived it opens or closes
         // nothing, not even the page of the version after it.
@@ -1117,20 +1138,20 @@ function extensionApiFor(record) {
 // ─── Tool calls: how a module's own tools show ───────────────────────────────
 
 /**
- * A copy of what `nadi.toolCall` was given, once it holds; null from a server that does not say which tools are the
- * module's, where calls keep the default display. A module describes only the tools its own module installs, by the
- * very names Pi runs them by, so it never changes how another's calls show (a command shown as something else).
+ * A copy of what `nadi.toolCall` or `nadi.toolCard` (`kind`) was given, for one of the module's tools; null from a
+ * server that does not say which tools are the module's, where calls keep the default display. A module describes only
+ * the tools its own module installs, by the very names Pi runs them by, so it never changes how another's calls show (a
+ * command shown as something else).
  */
-function toolCallOf(record, spec) {
+function ownToolSpec(record, kind, spec) {
     if (typeof spec !== "object" || spec === null) {
-        throw new Error("nadi.toolCall: give it an object");
+        throw new Error(`nadi.${kind}: give it an object`);
     }
 
     const copy = { ...spec };
-    const name = `nadi.toolCall ${String(copy.tool)}`;
 
     if (typeof copy.tool !== "string") {
-        throw new Error("nadi.toolCall: give it the name of one of its tools");
+        throw new Error(`nadi.${kind}: give it the name of one of its tools`);
     }
 
     if (record.tools === null) {
@@ -1138,8 +1159,51 @@ function toolCallOf(record, spec) {
     }
 
     if (!record.tools.includes(copy.tool)) {
-        throw new Error(`${name}: it is not one of this module's tools`);
+        throw new Error(`nadi.${kind} ${copy.tool}: it is not one of this module's tools`);
     }
+
+    return copy;
+}
+
+/** Keep a module's spec for a tool while its version is live, and say so with `changed`; `remove` takes it back. */
+function keepByTool(record, specs, current, changed) {
+    const live = () => liveRecord(record);
+
+    if (current !== null && live()) {
+        specs.set(current.tool, current);
+        changed();
+    }
+
+    return Object.freeze({
+        remove() {
+            tick(record);
+
+            if (current !== null && live() && specs.get(current.tool) === current) {
+                specs.delete(current.tool);
+                changed();
+            }
+        },
+    });
+}
+
+function toolCardOf(record, spec) {
+    const copy = ownToolSpec(record, "toolCard", spec);
+
+    if (copy !== null && typeof copy.render !== "function") {
+        throw new Error(`nadi.toolCard ${copy.tool}: give it a render function`);
+    }
+
+    return copy;
+}
+
+function toolCallOf(record, spec) {
+    const copy = ownToolSpec(record, "toolCall", spec);
+
+    if (copy === null) {
+        return null;
+    }
+
+    const name = `nadi.toolCall ${copy.tool}`;
 
     if (typeof copy.label !== "function") {
         throw new Error(`${name}: give it a label function`);
@@ -1160,22 +1224,62 @@ function toolCallOf(record, spec) {
     return copy;
 }
 
-/** The module that describes a tool's calls, first in the server's order, and what it gave. */
-function describerOf(tool) {
+/** The module that describes a tool's calls (`calls`) or draws its cards (`cards`), first in the server's order. */
+function describerOf(tool, kind = "calls") {
     for (const module of order) {
         const record = modules.get(module);
 
         // Only a tool its module still installs: one a newer version took away is no longer its own.
         if (
             liveRecord(record) &&
-            record.calls.has(tool) &&
+            record[kind].has(tool) &&
             (record.tools === null || record.tools.includes(tool))
         ) {
-            return { record, spec: record.calls.get(tool) };
+            return { record, spec: record[kind].get(tool) };
         }
     }
 
     return undefined;
+}
+
+/**
+ * The cards extensions draw under the calls of their tools (`nadi.toolCard`), from copies of each call that ended
+ * well, each in a Guard: one that fails says so in its place, and the transcript goes on.
+ */
+export function toolCards(steps, results, conversationId, resultOf) {
+    return steps.flatMap(({ block }, index) => {
+        const result =
+            block.type === "toolCall"
+                ? resultOf
+                    ? resultOf(results, block)
+                    : (results.get(block) ?? results.get(block.id))
+                : undefined;
+        const matched =
+            result && !result.isError && (result.name === undefined || result.name === block.name);
+        const found = matched ? describerOf(block.name, "cards") : undefined;
+
+        if (found === undefined) {
+            return [];
+        }
+
+        const props = structuredClone({
+            tool: block.name,
+            call: { id: block.id, args: block.args ?? {} },
+            result: { text: result.text ?? "", details: result.details },
+            conversationId,
+        });
+        const occurrence = result.id ?? `${index}:${block.id}`;
+
+        return [
+            html`<${Guard}
+                key=${`card:${occurrence}:${componentId(found.spec.render)}`}
+                name=${`${found.record.title} card`}
+                reset=${result}
+            >
+                <${Drawn} component=${found.spec.render} props=${props} />
+            <//>`,
+        ];
+    });
 }
 
 /** Describers that failed, said once each in the console: they are asked again at every draw. */
@@ -2132,6 +2236,31 @@ export function ExtensionMemoryPanel({ panel, mode, conversationId, close }) {
             close=${close ?? (() => {})}
         />
     </div>`;
+}
+
+// A hint from the same provider as the slot. Never let a broken hint prevent opening the Shelf.
+export function sessionCardPresence(roomId) {
+    try {
+        return added("sessionCards")[0]?.spec.presence?.(roomId);
+    } catch {
+        return "error";
+    }
+}
+
+export function SessionCardsSlot({ roomId, fallback }) {
+    const entry = added("sessionCards")[0];
+
+    if (entry === undefined) {
+        return synced || safeMode() ? fallback : html`<${Loader} label="Loading cards" />`;
+    }
+
+    return html`<${Body}
+        record=${entry.record}
+        spec=${entry.spec}
+        title=${entry.spec.label}
+        props=${{ conversationId: roomId }}
+        close=${() => {}}
+    />`;
 }
 
 function usePageEscape(enabled, keepsEscape, onClose) {

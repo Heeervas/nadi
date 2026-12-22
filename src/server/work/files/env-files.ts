@@ -243,11 +243,18 @@ const missingPath = (error: FileError) =>
 
 /** The names Pi looks for in each folder, in its order (pi-coding-agent's `loadContextFileFromDir`). */
 const CONTEXT_FILES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
+const GOALS_FILE = "GOALS.md";
+const MAX_GOALS_BYTES = 8 * 1024;
 
 type ContextFile = { path: string; content: string };
 type ContextSources = { stopRoot: string | null; files: ContextFile[] };
 type Paths = typeof posix;
-type ContextOptions = { workspace?: string; agentDir?: string; paths?: Paths };
+type ContextOptions = {
+    workspace?: string;
+    agentDir?: string;
+    paths?: Paths;
+    includeGoals?: boolean;
+};
 
 type FileResult<T> = { ok: true; value: T } | { ok: false; error: FileError };
 
@@ -380,12 +387,65 @@ function settledValue<T>(result: PromiseSettledResult<T>): T {
     return result.value;
 }
 
+async function readGoalsFile(
+    env: ExecutionEnv,
+    folder: string,
+    allowed: (file: string) => boolean,
+    paths: Paths,
+    context: Context,
+    host: boolean,
+): Promise<ContextFile | undefined> {
+    const file = paths.join(folder, GOALS_FILE);
+    const info = await present(env.fileInfo(file, context), host);
+    const candidate = await readContextCandidate(env, file, info, allowed, context, host);
+
+    if (candidate === undefined || candidate.content.trim() === "") {
+        return undefined;
+    }
+
+    if (Buffer.byteLength(candidate.content, "utf8") <= MAX_GOALS_BYTES) {
+        return candidate;
+    }
+
+    const clipped = Buffer.from(candidate.content, "utf8")
+        .subarray(0, MAX_GOALS_BYTES)
+        .toString("utf8");
+
+    return {
+        path: candidate.path,
+        content: `${clipped.trimEnd()}\n\n[Truncated GOALS.md at ${MAX_GOALS_BYTES} bytes; prune closed goals.]`,
+    };
+}
+
+async function appendGoalsFile(
+    files: ContextFile[],
+    opts: {
+        env: ExecutionEnv;
+        goalsFolder: string;
+        global: string | undefined;
+        ignoreGlobal: boolean;
+        paths: Paths;
+        context: Context;
+        host: boolean;
+    },
+): Promise<void> {
+    const { env, goalsFolder, global, ignoreGlobal, paths, context, host } = opts;
+    const goalsAllowed = (file: string) =>
+        containsPath(paths, goalsFolder, file) &&
+        (!ignoreGlobal || !containsPath(paths, global!, file));
+    const goals = await readGoalsFile(env, goalsFolder, goalsAllowed, paths, context, host);
+
+    if (goals !== undefined) {
+        files.push(goals);
+    }
+}
+
 /** Resolve the boundary before reading any context, then read one file per folder, outermost first. */
 export async function contextSourcesIn(
     env: ExecutionEnv,
     cwd: string,
     context: Context,
-    { workspace, agentDir, paths = posix }: ContextOptions = {},
+    { workspace, agentDir, paths = posix, includeGoals = false }: ContextOptions = {},
 ): Promise<ContextSources> {
     context.abortSignal?.throwIfAborted();
     const folder = await present(env.canonicalPath(paths.normalize(cwd), context));
@@ -427,6 +487,18 @@ export async function contextSourcesIn(
         }
     }
 
+    if (includeGoals) {
+        await appendGoalsFile(files, {
+            env,
+            goalsFolder: workspaceRoot ?? folder,
+            global,
+            ignoreGlobal,
+            paths,
+            context,
+            host: agentDir !== undefined,
+        });
+    }
+
     return { stopRoot, files };
 }
 
@@ -436,8 +508,9 @@ export async function contextFilesIn(
     cwd: string,
     context: Context,
     workspace?: string,
+    includeGoals = false,
 ): Promise<ContextFile[]> {
-    return (await contextSourcesIn(env, cwd, context, { workspace })).files;
+    return (await contextSourcesIn(env, cwd, context, { workspace, includeGoals })).files;
 }
 
 /**
@@ -450,15 +523,21 @@ export async function contextSourcesOnHost(
     context: Context,
     workspace?: string,
     home?: string,
+    includeGoals = false,
 ): Promise<ContextSources> {
-    const read = (folder: string, root?: string) => {
+    const read = (folder: string, root?: string, goals = false) => {
         const absolute = path.resolve(folder);
         const env = new NodeExecutionEnv({ cwd: absolute });
 
-        return contextSourcesIn(env, absolute, context, { workspace: root, agentDir, paths: path });
+        return contextSourcesIn(env, absolute, context, {
+            workspace: root,
+            agentDir,
+            paths: path,
+            includeGoals: goals,
+        });
     };
 
-    const project = await read(cwd, workspace);
+    const project = await read(cwd, workspace, home === undefined && includeGoals);
 
     if (home === undefined) {
         return project;
@@ -470,7 +549,7 @@ export async function contextSourcesOnHost(
     const known = new Set(await Promise.all(project.files.map(real)));
     const own: ContextFile[] = [];
 
-    for (const file of (await read(home, home)).files) {
+    for (const file of (await read(home, home, includeGoals)).files) {
         if (!known.has(await real(file))) {
             own.push(file);
         }

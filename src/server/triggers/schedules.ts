@@ -2,10 +2,9 @@
  * Messages to Pi that go out later, or on repeat. Each schedule is a durable task that sleeps until its time, sends
  * its message, and for a repeat goes back to sleep until the next time. A restart while it sleeps continues the
  * sleep, and one that comes after the time sends at once. Each sending has its own request id, so a restart in the
- * middle of one never sends twice. A schedule goes out only while its person may still steer the session and no
- * spend limit is reached; otherwise it is cancelled, with a line in the chat saying why. A repeat whose last message
- * still waits in the session's queue sends no other: that time is skipped, counted on the schedule, and said in the
- * chat, so messages do not pile up behind a session that cannot answer. One in the main bot's conversation
+ * middle of one never sends twice. Losing permission to steer cancels the schedule. A chat or payer spend limit
+ * cancels a one-time message, but a repeat skips that time, as it does when its last message is still queued.
+ * Skips are counted and explained in the chat. One in the main bot's conversation
  * waits while the main bot's session tools are off, and goes out once they are back. A routine may run in another chat
  * (`routine-delivery.ts`), and a script-only one delivers its script's output with no model. The schedules extension
  * (`extensions/schedules.ts`) installs the task and gives Pi a tool to schedule its own follow-ups; while it is off,
@@ -27,6 +26,12 @@ import {
     type Tx,
 } from "@earendil-works/pi-durable";
 import type { NadiApp } from "../app.ts";
+import {
+    radarHost,
+    refreshCards,
+    refreshTarget,
+    updateCards,
+} from "../extensions/nadi-radar/refresh.ts";
 import { addActivity } from "../sessions/collab.ts";
 import { StoredModelUnavailable } from "../sessions/submissions/commands.ts";
 import {
@@ -131,6 +136,7 @@ import {
     ScheduleTiming,
     timingKey,
 } from "./schedule-timing.ts";
+import { passHeld, skipTime, STILL_QUEUED } from "./schedule-skip.ts";
 import { samePrompt, stillDue } from "./schedule-guards.ts";
 import { fitTexts, windowChars } from "../runtime/window-fit.ts";
 
@@ -143,6 +149,9 @@ export const SCHEDULES_EXTENSION = "pocket-schedules";
 const MAX_SCHEDULES = 50;
 /** How many sendings a schedule remembers. */
 const HISTORY = 10;
+
+type RunNowOptions = { owner?: boolean; replaces?: number; attempt?: string; radar?: string };
+type RefreshStatus = "paused" | "running" | "queued" | "failed";
 
 type QuotaHold = { until: number; provider: string | undefined };
 
@@ -485,7 +494,7 @@ function answerOutcome(run: ScheduleRun, answer: AssistantMessage | undefined): 
 }
 
 type ScheduleInput = { scheduleId: string };
-type ScheduleStop = { who: { id: string; name: string }; why: string };
+type ScheduleStop = { who: { id: string; name: string }; why: string; skips?: boolean };
 
 /** What a sending's run failed with (`Schedules.#runFailure`). */
 type RunFailure = { message: string; at: number; provider?: string };
@@ -523,13 +532,29 @@ const finished = { status: "terminal", outcome: { status: "completed", result: n
 /** Who the chat names for a skipped time: no person did it. */
 const SCHEDULER = { id: "pi", name: "Schedules" };
 
-/**
- * Say in the chat that a schedule skipped a time. Times are 10 minutes apart at least, so a session that cannot take
- * its messages for hours would get a line for each: while nothing else is said, the last line counts them instead.
- */
-function sayWhatWasSkipped(chat: { messages: ChatMessage[] }, text: string, now: number): void {
-    const what = `skipped “${snippet(text, 60)}”`;
-    const why = "its last message still waits in the queue.";
+/** Cancel a permanent stop or count a skip. Consecutive identical skips share one chat line. */
+function stopUnsent(
+    items: Record<string, Schedule>,
+    item: Schedule,
+    stopped: ScheduleStop,
+    chat: { messages: ChatMessage[] },
+    now: number,
+) {
+    const text = snippet(item.text, 60);
+    const why = `${stopped.why}.`;
+
+    if (!stopped.skips) {
+        delete items[item.id];
+        addActivity(chat, stopped.who, `scheduled “${text}”, which was cancelled: ${why}`, now);
+
+        return finished;
+    }
+
+    if (!skipTime(item, stopped.why, now)) {
+        return waiting;
+    }
+
+    const what = `skipped “${text}”`;
     const last = chat.messages.at(-1);
     const times = /^skipped “.*” (\d+) times:/s.exec(last?.text ?? "");
 
@@ -537,18 +562,18 @@ function sayWhatWasSkipped(chat: { messages: ChatMessage[] }, text: string, now:
         last?.kind === "event" &&
         last.userId === SCHEDULER.id &&
         last.name === SCHEDULER.name &&
-        last.text.startsWith(`${what}`) &&
+        last.text.startsWith(what) &&
         last.text.endsWith(why)
     ) {
         const count = (times === null ? 1 : Number(times[1])) + 1;
 
         last.text = `${what} ${count} times: ${why}`;
         last.at = now;
-
-        return;
+    } else {
+        addActivity(chat, SCHEDULER, `${what}: ${why}`, now);
     }
 
-    addActivity(chat, SCHEDULER, `${what}: ${why}`, now);
+    return waiting;
 }
 
 export type ScheduleRequest = {
@@ -668,6 +693,7 @@ async function finalStatus(tx: Tx, item: Schedule) {
 }
 
 export class Schedules {
+    readonly radar: ReturnType<typeof radarHost>;
     readonly #app: NadiApp;
     /** By conversation: the task of the schedule whose sending's run failed last, until the failure is pushed. */
     readonly #failedSendings = new Map<ConversationId, { task: string; error: string }>();
@@ -705,6 +731,7 @@ export class Schedules {
 
     constructor(app: NadiApp) {
         this.#app = app;
+        this.radar = radarHost(app);
         this.task = defineTask<ScheduleInput, ScheduleState, null>({
             name: "pocket.schedule",
             version: 1,
@@ -784,8 +811,8 @@ export class Schedules {
 
             const now = runtime.now();
 
-            if (stillDue(item, observed, now) && this.#needsHold(home, item)) {
-                item.next = now + this.holdMs;
+            if (stillDue(item, observed, now)) {
+                passHeld(item, this.#app.pausedAll, this.#needsHold(home, item), now, this.holdMs);
             }
 
             return waiting;
@@ -896,8 +923,8 @@ export class Schedules {
             return this.#passOwnerHeld(id, runtime, context);
         }
 
-        // Keep the occurrence and its request id until session tools or the moved bot are back.
-        if (this.#needsHold(conversationId, schedule)) {
+        // Keep the occurrence and its request id until session tools or the moved bot are back; Stop all skips repeats.
+        if (this.#app.pausedAll || this.#needsHold(conversationId, schedule)) {
             return this.#hold(schedule, runtime, context);
         }
 
@@ -1041,7 +1068,11 @@ export class Schedules {
         });
     }
 
-    #pushScript(delivered: Awaited<ReturnType<typeof commitScriptRun>>, gate: string): void {
+    #pushScript(
+        delivered: Awaited<ReturnType<typeof commitScriptRun>>,
+        gate: string,
+        provenance: { home: ConversationId; scheduleId: string },
+    ): void {
         const { ran, chat, name, push } = delivered;
 
         if (push === undefined) {
@@ -1051,7 +1082,7 @@ export class Schedules {
         const sent =
             ran.outcome === "failed"
                 ? this.#app.alerts.pushGateNotice(chat, gate, push)
-                : this.#app.alerts.pushScriptOutput(chat, name, push);
+                : this.#app.alerts.pushScriptOutput(chat, name, push, provenance);
 
         void sent.catch((error: unknown) => this.#app.log(`push failed: ${describe(error)}`));
     }
@@ -1146,7 +1177,7 @@ export class Schedules {
         if (stopped !== undefined) {
             const ticks = sendingRequest(schedule, `g${String(schedule.gateTicks ?? 0)}`);
 
-            return this.#cancelStoppedGated(id, stopped, ticks, runtime, context);
+            return this.#stopGated(id, stopped, ticks, runtime, context);
         }
 
         const lock = `${String(home)}/${id}`;
@@ -1191,7 +1222,7 @@ export class Schedules {
                 this.#app.noteScriptRunFinished(delivered.chat, delivered.ran, at);
             }
 
-            this.#pushScript(delivered, schedule.gate!);
+            this.#pushScript(delivered, schedule.gate!, { home, scheduleId: schedule.id });
         }
     }
 
@@ -1316,7 +1347,7 @@ export class Schedules {
                 this.#app.noteScriptRunFinished(delivered.chat, delivered.ran, deliveredAt);
             }
 
-            this.#pushScript(delivered, schedule.gate!);
+            this.#pushScript(delivered, schedule.gate!, { home, scheduleId: schedule.id });
 
             return delivered.ran;
         } finally {
@@ -1556,9 +1587,7 @@ export class Schedules {
         }
 
         if (stopped !== undefined) {
-            await this.#cancelStoppedGated(id, stopped, step.requestId, runtime, context);
-
-            return;
+            return this.#stopGated(id, stopped, step.requestId, runtime, context);
         }
 
         const held = await this.#quotaHeld(
@@ -1748,7 +1777,7 @@ export class Schedules {
             return this.#resolveAgain(runtime, context);
         }
 
-        if (this.#needsHold(home, latest)) {
+        if (this.#app.pausedAll || this.#needsHold(home, latest)) {
             return this.#hold(latest, runtime, context);
         }
 
@@ -1764,7 +1793,7 @@ export class Schedules {
         }
 
         if (stopped !== undefined) {
-            return this.#cancelStoppedGated(id, stopped, requestId, runtime, context);
+            return this.#stopGated(id, stopped, requestId, runtime, context);
         }
 
         return this.#sendDecided(bound, decision, requestId, runtime, context);
@@ -1858,7 +1887,7 @@ export class Schedules {
         }, context);
     }
 
-    async #cancelStoppedGated(
+    async #stopGated(
         id: string,
         stopped: ScheduleStop,
         requestId: string,
@@ -1881,15 +1910,9 @@ export class Schedules {
                 return { status: "running", checkpoint: { phase: "wait" } } as const;
             }
 
-            delete doc.items[id];
-            addActivity(
-                await tx.doc(ChatDoc, conversationId),
-                stopped.who,
-                `scheduled “${snippet(item.text, 60)}”, which was cancelled: ${stopped.why}.`,
-                runtime.now(),
-            );
+            const activity = await tx.doc(ChatDoc, conversationId);
 
-            return finished;
+            return stopUnsent(doc.items, item, stopped, activity, runtime.now());
         }, context);
     }
 
@@ -1985,15 +2008,9 @@ export class Schedules {
                 stopped !== undefined &&
                 (await tx.submissionByRequest(chat, requestId)) === undefined
             ) {
-                delete doc.items[id];
-                addActivity(
-                    await tx.doc(ChatDoc, conversationId),
-                    stopped.who,
-                    `scheduled “${snippet(item.text, 60)}”, which was cancelled: ${stopped.why}.`,
-                    runtime.now(),
-                );
+                const activity = await tx.doc(ChatDoc, conversationId);
 
-                return finished;
+                return stopUnsent(doc.items, item, stopped, activity, runtime.now());
             }
 
             delete item.runAllocation;
@@ -2421,13 +2438,10 @@ export class Schedules {
         return record !== undefined && (any || record.status === "queued");
     }
 
-    /**
-     * Skip this time of a repeat whose last message still waits in the queue: count it on the schedule, say so in the
-     * chat (one line, updated while the skips go on), and wait for the next time. `runs` stays, so the message that
-     * waits keeps its request id and the next check finds it.
-     */
+    /** Keep the queued message's request id so the next check finds it. */
     async #skip(id: string, runtime: Runtime, context: Context): Promise<void> {
         const conversationId = runtime.conversationId;
+        const queued = { who: SCHEDULER, why: STILL_QUEUED, skips: true };
 
         await runtime.commit(async (tx) => {
             const doc = await tx.doc(ScheduleDoc, conversationId);
@@ -2437,24 +2451,12 @@ export class Schedules {
                 return finished;
             }
 
-            const now = runtime.now();
+            const chat = await tx.doc(ChatDoc, conversationId);
 
-            item.skipped = (item.skipped ?? 0) + 1;
-            item.skippedAt = now;
-
-            // A one-time message has no next time; it never has a message of its own waiting either.
-            if (item.every === undefined) {
-                item.next = now;
-            } else {
-                advanceDue(item, now);
-            }
-
-            sayWhatWasSkipped(await tx.doc(ChatDoc, conversationId), item.text, now);
-
-            return { status: "running", checkpoint: { phase: "wait" } };
+            return stopUnsent(doc.items, item, queued, chat, runtime.now());
         }, context);
         this.#app.log?.(
-            `Schedule ${id} in session ${String(conversationId)} skipped a time: its last message still waits in the queue.`,
+            `Schedule ${id} in session ${String(conversationId)} skipped a time: ${STILL_QUEUED}.`,
         );
     }
 
@@ -2500,7 +2502,7 @@ export class Schedules {
             (home === conversationId ? undefined : this.#app.spend.heldBack(home, userId)) ??
             this.#app.spend.routineHeldBack(home);
 
-        return why === undefined ? undefined : { who, why };
+        return why === undefined ? undefined : { who, why, skips: schedule.every !== undefined };
     }
 
     /** Who the chat names for a schedule: the person who set it, or Pi, which set it for one. */
@@ -2547,8 +2549,15 @@ export class Schedules {
 
     /** Why a schedule would not go out now, were it its time: a spend limit, or nobody left to steer. */
     held(conversationId: ConversationId, schedule: Schedule): string | undefined {
+        return this.holdStatus(conversationId, schedule).held;
+    }
+
+    holdStatus(
+        conversationId: ConversationId,
+        schedule: Schedule,
+    ): { held?: string; skips?: true } {
         if (schedule.ended !== undefined) {
-            return undefined;
+            return {};
         }
 
         const chat = runChatOf(this.#app, conversationId, schedule);
@@ -2557,7 +2566,13 @@ export class Schedules {
                 ? this.#barred(chat, schedule)
                 : this.#stopped(chat, schedule, conversationId);
 
-        return stopped?.why ?? schedule.admissionError;
+        const held = stopped?.why ?? schedule.admissionError;
+
+        if (held === undefined) {
+            return {};
+        }
+
+        return stopped?.skips ? { held, skips: true } : { held };
     }
 
     /** whether a schedule of the main bot's waits for the session tools to be back, rather than going out at its time. */
@@ -3018,8 +3033,8 @@ export class Schedules {
     async runNow(
         conversationId: ConversationId,
         scheduleId: string,
-        options?: { owner?: boolean; replaces?: number; attempt?: string },
-    ): Promise<(Schedule & { ran?: ScriptOutcome }) | undefined> {
+        options?: RunNowOptions,
+    ): Promise<(Schedule & { ran?: ScriptOutcome; refreshStatus?: RefreshStatus }) | undefined> {
         const schedule = (await this.list(conversationId)).find((item) => item.id === scheduleId);
 
         if (schedule === undefined) {
@@ -3028,6 +3043,10 @@ export class Schedules {
 
         if (schedule.program) {
             return this.#queueProgram(conversationId, schedule, options);
+        }
+
+        if (options?.radar) {
+            return undefined;
         }
 
         const { owner, replaces, attempt = randomUUID() } = options ?? {};
@@ -3131,11 +3150,7 @@ export class Schedules {
         item.programAttempt = { at, requestId: sendingRequest(item, key, true) };
     }
 
-    async #queueProgram(
-        home: ConversationId,
-        schedule: Schedule,
-        options?: { owner?: boolean; replaces?: number; attempt?: string },
-    ) {
+    async #queueProgram(home: ConversationId, schedule: Schedule, options?: RunNowOptions) {
         if (schedule.program?.trigger) {
             throw new HttpError(409, "Only webhook posts trigger this program.");
         }
@@ -3151,32 +3166,28 @@ export class Schedules {
             true,
         );
 
-        await app.harness.commit(async (tx) => {
+        const refreshStatus = await app.harness.commit(async (tx): Promise<RefreshStatus> => {
             const item = (await tx.doc(ScheduleDoc, home)).items[schedule.id];
 
             if (!item?.program || item.program.version !== schedule.program?.version) {
                 throw new HttpError(409, "Program changed");
             }
 
-            if (
-                item.programAttempt?.requestId === requestId ||
-                item.history?.some((r) => r.requestId === requestId)
-            ) {
-                return;
+            const status = await this.#programStatus(tx, home, item, requestId, options.radar);
+
+            if (status) {
+                return status;
             }
 
-            this.#requireRunnable(home, item);
+            if (options.radar) {
+                const cards = await refreshCards(tx, app, home, item, options.radar);
+
+                if (!cards.length || refreshTarget(requestId) !== options.radar) {
+                    return "failed";
+                }
+            }
+
             const at = app.now();
-
-            if (
-                item.paused ||
-                item.programAttempt ||
-                item.next <= at ||
-                (await gateTurnActive(tx, home, item, at))
-            ) {
-                throw new HttpError(409, "Program paused, already due or running");
-            }
-
             const replaced = options.replaces;
 
             if (replaced !== undefined) {
@@ -3191,9 +3202,49 @@ export class Schedules {
                 now: true,
                 ...(replaced === undefined ? {} : { replaced }),
             };
+
+            return "queued";
         }, context);
 
-        return schedule;
+        return options.radar ? { ...schedule, refreshStatus } : schedule;
+    }
+
+    async #programStatus(
+        tx: Tx,
+        home: ConversationId,
+        item: Schedule,
+        requestId: string,
+        radar?: string,
+    ): Promise<RefreshStatus | undefined> {
+        if (radar && item.paused) {
+            return "paused";
+        }
+
+        const prior = item.history?.find((r) => r.requestId === requestId);
+
+        if (prior) {
+            return prior.program?.delivery === "failed" ? "failed" : "queued";
+        }
+
+        if (item.programAttempt?.requestId === requestId) {
+            return "running";
+        }
+
+        this.#requireRunnable(home, item);
+        const now = this.#app.now();
+
+        if (
+            item.paused ||
+            item.programAttempt ||
+            item.next <= now ||
+            (await gateTurnActive(tx, home, item, now))
+        ) {
+            if (radar) {
+                return "running";
+            }
+
+            throw new HttpError(409, "Program paused, already due or running");
+        }
     }
 
     async #runProgram(schedule: Schedule, runtime: Runtime, ctx: Context) {
@@ -3588,7 +3639,26 @@ export class Schedules {
                   ? await this.#programRetainedChat(tx, home, item)
                   : undefined;
 
-        return commitScriptRun(tx, this.#app, home, item, passive, opts.now, undefined, directChat);
+        const content = result.kind === "skip" && result.card;
+        const target = refreshTarget(item.programAttempt!.requestId);
+        const cards = content ? await refreshCards(tx, this.#app, home, item, target) : [];
+
+        if (target && !cards.length) {
+            return undefined;
+        }
+
+        const note = await commitScriptRun(
+            tx,
+            this.#app,
+            home,
+            item,
+            passive,
+            opts.now,
+            undefined,
+            directChat,
+        );
+
+        return { ...note, cards: content ? updateCards(cards, content, opts.now) : undefined };
     }
 
     async #commitProgramFinishInTx(
@@ -3641,7 +3711,11 @@ export class Schedules {
         const freshChat = freshReport
             ? await startRunChat(app, home, schedule, run.requestId, false, { passive: true })
             : undefined;
-        let note: Awaited<ReturnType<typeof commitScriptRun>> | undefined;
+        let note:
+            | (Awaited<ReturnType<typeof commitScriptRun>> & {
+                  cards?: ReturnType<typeof updateCards>;
+              })
+            | undefined;
         let deliveredAt = 0;
         let dropped = false;
 
@@ -3665,12 +3739,14 @@ export class Schedules {
             return committed.next;
         }, ctx);
 
+        this.radar.publish(run.requestId, note?.cards);
+
         if (note) {
             if (note.noted === true && (!dropped || note.chat !== home)) {
                 app.noteScriptRunFinished(note.chat, note.ran, deliveredAt);
             }
 
-            this.#pushScript(note, note.name);
+            this.#pushScript(note, note.name, { home, scheduleId: schedule.id });
         }
     }
 

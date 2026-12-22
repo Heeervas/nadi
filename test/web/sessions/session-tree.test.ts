@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 // @ts-expect-error: a browser module, without types.
 import * as sessionTree from "../../../web/sessions/list/session-tree.js";
+// @ts-expect-error: a browser module, without types.
+import * as visibility from "../../../web/sessions/list/session-visibility.js";
 
 const {
     compactFolder,
@@ -259,4 +261,167 @@ test("delegatedActionsOf unifies Stop, Reply, and Accept across quick, session, 
 
     assert.equal(released.canAccept, false);
     assert.equal(released.canReply, false);
+});
+
+test("quiet delegation visibility filters orphans/anchors/shelf-extracted idle kids, keeps N3/M2/D5 nested forks", () => {
+    const plain = { id: 1, updatedAt: 10, cwd: "/a" };
+    const idleChild = { id: 2, updatedAt: 99, cwd: "/a", delegatedFrom: { id: 1 } };
+    const bot = { id: 3, updatedAt: 20, cwd: "/a", bot: { id: "work" } };
+    const botIdle = { id: 4, updatedAt: 90, cwd: "/a", delegatedFrom: { id: 3 } };
+    const shelfIdle = { id: 5, updatedAt: 80, cwd: "/a", linkedFrom: { id: 999 } };
+    const otherDirIdle = { id: 6, updatedAt: 70, cwd: "/b", delegatedFrom: { id: 1 } };
+    const isHot = (row: { busy?: boolean; failed?: boolean }) =>
+        row.busy === true || row.failed === true;
+    const isActionable = (s: { id: number; busy?: boolean; failed?: boolean }) =>
+        visibility.isActionableDelegation(s, {
+            currentId: null,
+            pinned: new Set(),
+            isHot,
+            needsAttention: () => false,
+        });
+    const quiet = visibility.filterQuietBucket(
+        [plain, idleChild, bot, botIdle, shelfIdle, otherDirIdle],
+        { folders: true, isActionable },
+    );
+
+    assert.deepEqual(
+        quiet.kept.map((s: { id: number }) => s.id),
+        [1, 2],
+    );
+    assert.equal(visibility.countVisibleSessions(quiet.kept, quiet.idleDelegationIds), 1);
+    assert.deepEqual(
+        [
+            ...visibility.quietFoldsFor(
+                quiet.kept,
+                { expandedLinked: [], collapsedLinked: {} },
+                new Set(),
+                quiet.actionableAncestors,
+            ),
+        ],
+        [1],
+    );
+    const { roots } = sessionForest([plain, idleChild, { id: 8, updatedAt: 50, cwd: "/a" }], {
+        excludeRecencyIds: quiet.idleDelegationIds,
+    }) as { roots: { id: number }[] };
+
+    assert.deepEqual(
+        roots.map((r) => r.id),
+        [8, 1],
+        "N3: idle delegation timestamp does not bump old parent",
+    );
+    const ws = visibility.quietWorkspaceOrder(
+        {
+            sessions: [plain, idleChild, bot, botIdle],
+            pinned: [],
+            unread: [],
+            conversationId: null,
+            expandedLinked: [],
+            collapsedLinked: {},
+        },
+        isHot,
+        new Set(),
+    );
+
+    assert.deepEqual(
+        ws.map((s: { id: number }) => s.id),
+        [3, 1],
+        "M2: Infinite bot session stays in workspaceOrder while idle delegations stay hidden",
+    );
+    const forks = new Map([
+        [1, [{ id: 10, updatedAt: 15, cwd: "/a", forkedFrom: { id: 1 } }]],
+        [10, [{ id: 11, updatedAt: 16, cwd: "/a", forkedFrom: { id: 10 } }]],
+    ]);
+
+    assert.equal(
+        visibility.groupVisibleCount(
+            [{ session: plain }, { session: idleChild }],
+            forks,
+            new Set([2]),
+        ),
+        3,
+        "D5: groupVisibleCount includes nested grandchildren forks and excludes idle delegations",
+    );
+});
+
+test("M1 manual collapse of auto-opened parent prunes on clear and re-opens on new reply/failure", () => {
+    const plain = { id: 1, updatedAt: 10, cwd: "/a" };
+    const reviewChild = {
+        id: 7,
+        updatedAt: 60,
+        cwd: "/a",
+        delegatedFrom: { id: 1 },
+        delegationReview: true,
+    };
+    const isHot = (row: { failed?: boolean }) => row.failed === true;
+    const isActionable = (s: { id: number; failed?: boolean }) =>
+        visibility.isActionableDelegation(s, {
+            currentId: null,
+            pinned: new Set(),
+            isHot,
+            needsAttention: () => false,
+        });
+    const first = visibility.filterQuietBucket([plain, reviewChild], { isActionable });
+    const sig = first.actionableAncestors.get(1);
+
+    assert.equal(
+        visibility
+            .quietFoldsFor(
+                first.kept,
+                { expandedLinked: [], collapsedLinked: {} },
+                new Set(),
+                first.actionableAncestors,
+            )
+            .has(1),
+        false,
+    );
+    const manual = visibility.nextFoldState(
+        { sessions: first.kept, sessionsLoaded: true, expandedLinked: [], collapsedLinked: {} },
+        1,
+        { defaultFolded: true, autoSig: sig },
+    );
+
+    assert.equal(manual.persistExpanded, false);
+    assert.equal(
+        visibility
+            .quietFoldsFor(
+                first.kept,
+                { expandedLinked: [], collapsedLinked: manual.collapsedLinked },
+                new Set(),
+                first.actionableAncestors,
+            )
+            .has(1),
+        true,
+    );
+    assert.deepEqual(
+        visibility.pruneWorkspaceCollapsed(
+            {
+                sessions: [plain, { ...reviewChild, delegationReview: false }],
+                pinned: [],
+                unread: [],
+                conversationId: null,
+                expandedLinked: [],
+                collapsedLinked: manual.collapsedLinked,
+            },
+            isHot,
+        ),
+        {},
+        "clearing pending result prunes ephemeral collapse",
+    );
+    const failed = visibility.filterQuietBucket(
+        [plain, { ...reviewChild, delegationReview: false, failed: true }],
+        { isActionable },
+    );
+
+    assert.equal(
+        visibility
+            .quietFoldsFor(
+                failed.kept,
+                { expandedLinked: [], collapsedLinked: manual.collapsedLinked },
+                new Set(),
+                failed.actionableAncestors,
+            )
+            .has(1),
+        false,
+        "new delegation failure auto-opens previously collapsed parent",
+    );
 });

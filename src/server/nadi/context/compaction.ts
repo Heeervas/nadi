@@ -46,6 +46,7 @@ import { levelFor } from "../../models/providers/models.ts";
 import { configuredFunctionModel, functionModelsFor } from "../function-models/function-models.ts";
 import { fitTexts, windowChars } from "../../runtime/window-fit.ts";
 import { citationSource, type SummaryInput } from "./citations.ts";
+import { factProfile, flushFacts } from "./pre-compact-facts.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -239,6 +240,8 @@ export function summarySystem(bot = "the bot"): string {
 }
 
 export const SUMMARY_SYSTEM = summarySystem();
+
+const FACT_RULES = `\n- After the notes, optionally select up to three new, durable owner facts, explicit decisions or standing preferences for private memory. Use exactly: Durable #123: verbatim sentence (copy the [#id] of a new message from the owner and one complete standalone sentence, 12–80 characters, in its original language). Skip secrets, quotes, tools, reports, short-lived tasks/status, earlier notes and anything uncertain. Otherwise add nothing.`;
 
 /** The summary's request: the conversation, then what to write and the rules for what came from elsewhere. */
 export function summaryPrompt(
@@ -561,6 +564,15 @@ export class NadiCompaction {
 
             made = await this.#make(api, hookContext, model, write);
 
+            if (source.flush) {
+                void source
+                    .flush(made.summary)
+                    .catch(() =>
+                        this.#app.log("Skipped pre-compaction facts: memory unavailable."),
+                    );
+                made.summary = made.summary.replace(/^Durable #.*$/gm, "").trim() || made.summary;
+            }
+
             made.summary = source.finish(made.summary, fitted!, this.#limit(id, "summaryChars"));
 
             made = await api.memo<Made>(SUMMARY_MEMO, made, hookContext);
@@ -656,13 +668,19 @@ export class NadiCompaction {
             return {
                 text: summarySource(input.messages, limit),
                 rules: "",
+                flush: undefined,
                 finish: (notes: string) => notes,
             };
         }
 
-        return citationSource(input, await this.#app.conversation(id), ctx, (message) =>
+        const chat = await this.#app.conversation(id);
+        const source = await citationSource(input, chat, ctx, (message) =>
             summarySource([message], limit),
         );
+        const profile = factProfile(this.#app, id);
+        const flush = profile && flushFacts.bind(null, this.#app, id, profile, input.entries);
+
+        return { ...source, rules: source.rules + (flush ? FACT_RULES : ""), flush };
     }
 
     /** The source a summary model takes, after room for its reply and the instructions around it. */

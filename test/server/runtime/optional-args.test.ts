@@ -25,7 +25,8 @@ import {
 } from "@earendil-works/pi-durable";
 import { arr, bool, map, num, obj, oneOf, opt, str, unknown } from "@earendil-works/pi-schema";
 import { withNormalizedArguments } from "../../../src/server/extension-runtime/output-limits.ts";
-import { RunsDoc, saveTemplate } from "../../../src/server/extensions/nadi-evals/runner.ts";
+import { RunsDoc } from "../../../src/server/extensions/nadi-evals/queue.ts";
+import { saveTemplate } from "../../../src/server/extensions/nadi-evals/runner.ts";
 import {
     evalMarkdown,
     exampleMarkdown,

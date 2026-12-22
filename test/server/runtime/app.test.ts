@@ -531,9 +531,10 @@ test("long polling delivers the stream's events, resends until acknowledged, and
 
         assert.deepEqual(
             first.events.slice(0, 2).map((each) => each.event),
-            ["hello", "sessions"],
+            ["hello", "view"],
         );
-        assert.ok(first.events.some((each) => each.event === "view" && each.data.full === true));
+        assert.equal(first.events[1]!.data.full, true);
+        assert.ok(first.events.some((each) => each.event === "sessions"));
         // Each answer says how long the server holds a poll, so the tab knows when one has hung.
         assert.equal(first.hold, 25_000);
         // Without an acknowledgement, the same events come again (a debounced update may follow them).

@@ -1317,7 +1317,7 @@ async function quit(code: number): Promise<void> {
             await exited;
         } else {
             proc.kill("SIGTERM");
-            const timer = setTimeout(() => proc.kill("SIGKILL"), 10_000);
+            const timer = setTimeout(() => proc.kill("SIGKILL"), 19_000); // > 18s server stop, < 20s systemd
 
             await exited;
             clearTimeout(timer);

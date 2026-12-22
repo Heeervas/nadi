@@ -20,8 +20,59 @@ import { checkRoutineSpeed, routineSelector } from "./routine-model.ts";
 import { checkDelegationPair, type DelegationPick } from "../nadi/bots/profile-model.ts";
 import { startProfileSession } from "../nadi/bots/coordination/profile-sessions.ts";
 import { HttpError } from "../runtime/errors.ts";
-import { ScheduleDoc, SessionsDoc, type Schedule, type SessionMeta } from "../storage/docs.ts";
+import {
+    chatIsArchived,
+    ScheduleDoc,
+    SessionsDoc,
+    type Schedule,
+    type SessionMeta,
+} from "../storage/docs.ts";
 import { isDeletedInTx, MAX_SESSIONS } from "../sessions/lifecycle/session-cleanup.ts";
+
+const LATEST_RUN_CHATS = 5;
+
+/** Every routine's run chats by `<home>:<schedule>`, found in one pass over the sessions. */
+export function indexRunChats(catalogue: Readonly<Record<string, SessionMeta>>) {
+    const runChats = new Map<string, [string, SessionMeta][]>();
+
+    for (const [id, meta] of Object.entries(catalogue)) {
+        const run = meta.routineRun;
+
+        // A run settled quietly left an empty chat, archived (`Schedules.quietEnded`): nothing to open.
+        if (run?.admitted === true && !(meta.routineQuiet !== undefined && chatIsArchived(meta))) {
+            const key = `${run.home}:${run.schedule}`;
+            const chats = runChats.get(key);
+
+            if (chats === undefined) {
+                runChats.set(key, [[id, meta]]);
+            } else {
+                chats.push([id, meta]);
+            }
+        }
+    }
+
+    return runChats;
+}
+
+export type RunChats = ReturnType<typeof indexRunChats>;
+
+/** A routine's latest run chats, as its row shows them. */
+export function runChatsOf(index: RunChats, home: string, schedule: Schedule) {
+    const runChats = (index.get(`${home}:${schedule.id}`) ?? [])
+        .sort(([aId, a], [bId, b]) => b.createdAt - a.createdAt || Number(bId) - Number(aId))
+        .slice(0, LATEST_RUN_CHATS)
+        .map(([id, meta]) => ({
+            sessionId: Number(id),
+            title: meta.title ?? "Run",
+            createdAt: meta.createdAt,
+            ...(meta.archived === true ? { archived: true as const } : {}),
+        }));
+
+    return {
+        ...(schedule.perRun === undefined ? {} : { perRun: true as const }),
+        ...(runChats.length === 0 ? {} : { runChats }),
+    };
+}
 
 /** Capture the current pair without refreshing sign-ins or substituting a profile default. */
 export async function routineModelPin(app: NadiApp, tx: Tx, chat: ConversationId) {

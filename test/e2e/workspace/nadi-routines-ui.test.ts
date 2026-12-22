@@ -853,17 +853,14 @@ async function runAndFollowLink(home: ConversationId) {
     `);
     const toggle = '[data-part="routine-run-chats"] .routine-runs-fold';
 
-    assert.ok(await page.waitFor({ selector: toggle }));
-    assert.equal(
-        await page.evaluate(`document.querySelector('${toggle}').getAttribute('aria-expanded')`),
-        "false",
+    assert.ok(
+        await page.waitFor({ selector: link }),
+        "latest run is directly clickable in 1 click",
     );
-    await page.evaluate(`document.querySelector('${toggle}').focus()`);
-    await page.press(" ");
-    assert.ok(await page.waitFor({ selector: link }));
     assert.equal(
-        await page.evaluate(`document.querySelector('${toggle}').getAttribute('aria-expanded')`),
+        await page.evaluate(`document.querySelector('${toggle}') === null`),
         "true",
+        "a single run shows no fold button",
     );
     await captureRoutineViews('[data-part="routine-run-chats"]', "links");
     await page.evaluate(`document.querySelector(${JSON.stringify(link)}).click()`);
@@ -944,7 +941,11 @@ async function foldAndFollowRuns(home: ConversationId) {
         `document.querySelector('[data-part="pane-tabs"] button[aria-label="Routines"]').click()`,
     );
     await show();
-    assert.deepEqual(await hrefs(), [], "all links fold away, including the newest");
+    assert.deepEqual(
+        await hrefs(),
+        [`/s/${latest}`],
+        "latest run is visible directly; older runs fold",
+    );
     assert.equal(
         await inPage(
             `return JSON.stringify(document.querySelector(${JSON.stringify(fold)}).getAttribute('aria-expanded'));`,
@@ -987,11 +988,7 @@ async function foldAndFollowRuns(home: ConversationId) {
     const beforeTap = await hrefs();
 
     await page.click({ selector: fold });
-    assert.equal((await hrefs()).length, beforeTap.length === 0 ? runs.length : 0);
-
-    if (beforeTap.length) {
-        await page.click({ selector: fold });
-    }
+    assert.equal((await hrefs()).length, beforeTap.length === 1 ? runs.length : 1);
 
     await page.click({ selector: `${group} a[href="/s/${latest}"]` });
     await waitForRunChat(latest);
@@ -1510,12 +1507,11 @@ test("routine refresh updates untouched fields and Back saves the edited title",
     assert.ok(await page.waitFor({ selector: title }));
     await page.type({ selector: title }, "Edited title");
     await page.evaluate(`
-        const {actions} = await import('/sessions/stream/store.js');
-        const list = await actions.routines();
-        const row = list.cron.find(item => item.sessionId === ${home});
-        row.text = 'Server prompt';
-        row.times = 3;
-        actions.routines = async () => list;
+        const {actions, api} = await import('/sessions/stream/store.js');
+        const row = {...await api('routines/${home}'), text: 'Server prompt', times: 3};
+        const real = window.fetch;
+        window.fetch = (url, init) => String(url).startsWith('/api/routines/${home}')
+            ? Promise.resolve(Response.json(row)) : real(url, init);
         actions.editRoutine = async (home,id,body) => { window.saved = body; };
         window.dispatchEvent(new Event('nadi:routines-changed'));
     `);

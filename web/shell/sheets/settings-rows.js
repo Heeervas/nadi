@@ -1,5 +1,13 @@
 // The rows Settings pages are made of: a setting's name with its control, and the fields of a page's draft
 // (`useSettingsDraft`, in `settings-form.js`) that wait for the page's Save.
+import { useRef, useState } from "preact/hooks";
+import {
+    BotModelPickerModal,
+    ModelPickerControls,
+    ModelPickerTrigger,
+    pickerCapabilities,
+} from "../../bots/settings/bot-model.js";
+import { adjustedThinking, modelKey } from "../../models/model-picker.js";
 import { SwitchLine } from "../controls.js";
 import { html } from "../ui.js";
 import { FieldError } from "./settings-form.js";
@@ -45,6 +53,133 @@ export function modelPatch(edits, timeouts = {}) {
     }
 
     return { patch, errors };
+}
+
+function rowControlProps(form, field, thinkingField, speedField, models, current) {
+    const selected = current ? models.find((item) => modelKey(item) === current) : null;
+    const thinkingVal = thinkingField ? form.value(thinkingField) || null : null;
+    const speedVal = speedField ? form.value(speedField) || null : null;
+    const inherited = current === null;
+    const caps = pickerCapabilities({
+        model: selected,
+        inherited,
+        thinking: thinkingVal,
+        speed: speedVal,
+        allowThinking: Boolean(thinkingField),
+        allowSpeed: Boolean(speedField),
+    });
+    const note = !inherited
+        ? null
+        : speedField
+          ? "Actual thinking is clamped per bot at runtime; Fast applies only on models that support it."
+          : "Actual thinking is clamped to each bot’s model at runtime.";
+
+    return {
+        thinkingVal,
+        effectiveSpeed: caps.effectiveSpeed,
+        controls:
+            (thinkingField || speedField) &&
+            html`<${ModelPickerControls}
+                speedId=${field}
+                note=${note}
+                speed=${
+                    speedField && {
+                        value: speedVal,
+                        supported: caps.fastSupported,
+                        defaultLabel: "Default speed",
+                        resetLabel: "Use Normal",
+                        resetDisabled: form.saving || speedVal === null,
+                        onChange: (next) => form.set(speedField, next),
+                        onReset: () => form.set(speedField, ""),
+                    }
+                }
+                thinking=${{
+                    reasoning: caps.reasoning,
+                    levels: caps.levels,
+                    value: thinkingVal,
+                    supported: caps.supported,
+                    disabled: form.saving,
+                    allowDefault: true,
+                    onChange: (next) => form.set(thinkingField, next),
+                    onReset: () => form.set(thinkingField, ""),
+                }}
+            />`,
+    };
+}
+
+/** A searchable single-model picker row on a Settings page draft (`useSettingsDraft`). */
+export function ModelPickerRow({
+    form,
+    field,
+    thinkingField,
+    speedField,
+    title,
+    label = typeof title === "string" ? title : field,
+    about,
+    models,
+    defaultLabel = "Use bot’s model",
+}) {
+    const [open, setOpen] = useState(false);
+    const triggerRef = useRef(null);
+    const current = form.value(field) || null;
+    const { thinkingVal, effectiveSpeed, controls } = rowControlProps(
+        form,
+        field,
+        thinkingField,
+        speedField,
+        models,
+        current,
+    );
+
+    const onPick = (key) => {
+        form.set(field, key ?? "");
+        const next = key !== null ? models.find((item) => modelKey(item) === key) : null;
+
+        if (thinkingField && thinkingVal !== null && next) {
+            form.set(thinkingField, adjustedThinking(next.levels, thinkingVal));
+        }
+    };
+
+    let trigger = html`<${ModelPickerTrigger}
+        models=${models}
+        value=${current}
+        defaultLabel=${defaultLabel}
+        thinking=${thinkingVal}
+        effectiveSpeed=${effectiveSpeed}
+        label=${label}
+        setting=${field}
+        disabled=${form.saving}
+        triggerRef=${triggerRef}
+        onOpen=${() => setOpen(true)}
+    />`;
+
+    for (const extra of [thinkingField, speedField]) {
+        if (extra) {
+            trigger = html`<div data-setting=${extra}>${trigger}</div>`;
+        }
+    }
+
+    return html`<div class="settings-rows">
+        <${Row} title=${title} about=${about} />
+        ${trigger}
+        <${FieldError} form=${form} name=${field} />
+        ${thinkingField && html`<${FieldError} form=${form} name=${thinkingField} />`}
+        ${speedField && html`<${FieldError} form=${form} name=${speedField} />`}
+        ${
+            open &&
+            html`<${BotModelPickerModal}
+                models=${models}
+                current=${current}
+                allowDefault=${true}
+                defaultLabel=${defaultLabel}
+                subtitle=${label}
+                returnFocusTo=${triggerRef}
+                onPick=${onPick}
+                onClose=${() => setOpen(false)}
+                controls=${controls}
+            />`
+        }
+    </div>`;
 }
 
 /** A model, language or text setting of a page's draft: it waits for the page's Save. */
@@ -139,10 +274,6 @@ export function offModelOptions(saved, listed) {
     return [["", "Off"], ...(saved && !listed ? [[saved, `${saved} (unavailable)`]] : [])];
 }
 
-export const COMPACTION_LEVELS = [
-    ["", "Model default"],
-    ...["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => [level, level]),
-];
 export const VISION_MODES = [
     ["describe", "Describe"],
     ["on-demand", "On-demand"],

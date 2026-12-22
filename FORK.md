@@ -159,7 +159,7 @@ Left for the owner to decide: Interrupt as a send mode (Pi has none), Simplified
 - Long sessions open fast: the newest entries first in a light form, then whole; earlier ones load on demand.
 - The time under each of Pi's replies (drawn in `AnswerActions`, since noid has no `reply` slot, so it cannot be hidden or moved).
 
-Nadi still reports version 0.16.0, so ported members carry upstream's `@since 0.20.0` but extensions must feature-detect (`typeof host.fetchPublic === "function"`), not compare `host.pocketVersion`.
+Nadi reports version 0.17.0 (0.16.0 plus releases), so ported members carry upstream's `@since 0.20.0` but extensions must feature-detect (`typeof host.fetchPublic === "function"`), not compare `host.pocketVersion`.
 
 Reviewed and left as upstream has them: `loadEarlier` chaining onto a failed load, Find waiting on the whole context, a silent jump when `loadEarlier` loads nothing, and a `fetchPublic` Agent that is never closed.
 

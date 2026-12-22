@@ -46,7 +46,6 @@ import {
     skillSourceTarget,
     type SkillSourceScan,
 } from "../skills/skill-source.ts";
-
 import { fitsSkillList } from "../skills/skills.ts";
 import { describe } from "../../runtime/errors.ts";
 import {
@@ -59,6 +58,7 @@ import {
     type WorkKey,
 } from "./origin-escalation.ts";
 import {
+    CAPABILITY_REQUEST_TOOL,
     SESSION_DISPATCH_TOOLS,
     MAIN_TOOLS,
     SYSTEM,
@@ -88,7 +88,7 @@ type SourceCtx = {
 const MAX_SKILL_SOURCE_PATHS = 8;
 
 export const CAPABILITY_REQUEST_EXTENSION = "nadi-capability-request";
-export const CAPABILITY_REQUEST_TOOL = "request_capability";
+export { CAPABILITY_REQUEST_TOOL } from "./policy-types.ts";
 
 const MAX_TEMP_COUNT_KEYS = 200;
 

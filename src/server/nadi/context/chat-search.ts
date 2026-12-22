@@ -531,8 +531,8 @@ export class ChatSearch {
     #tool() {
         return defineTool({
             name: CHAT_SEARCH_TOOL,
-            description:
-                "Search this conversation, including before compaction, rather than guessing. A query alone returns user and assistant excerpts. Use mode 'search' for paged hits including tool results, then mode 'read' with entryId for the original stored text. Both explicit modes stop at the last reset. Every word must match; newest first.",
+            description: `Search this conversation, including before compaction, rather than guessing. A query alone returns user and assistant excerpts. Use mode 'search' for paged hits including tool results, then mode 'read' with entryId for the original stored text. Both explicit modes stop at the last reset. Every word must match; newest first.
+Allowed keys by mode ("legacy" means omit mode). Omit keys from other modes. ${JSON.stringify(fields)}`,
             parameters,
             // Pi's coercing validator independently drops optional nulls even after preserveEmpty.
             prepareArguments(input) {

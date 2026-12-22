@@ -518,6 +518,17 @@ async function stubLineage(tree: unknown, match = "/lineage") {
     `);
 }
 
+/** Trigger a family-scoped lineage refresh for `id` after stubbing `/lineage` in a mounted page. */
+async function pokeFamily(id: number) {
+    await page.evaluate(`
+        const { store } = await import("/sessions/stream/store.js");
+        store.set((state) => ({
+            sessions: state.sessions.map((s) => (s.id === ${id} ? { ...s, endedAt: (s.endedAt ?? 0) + 1 } : s)),
+        }));
+        1
+    `);
+}
+
 const counts = (working: number, waiting: number, failed: number, delegations: number) => ({
     forks: 0,
     linked: 0,
@@ -576,11 +587,7 @@ test(
             overflowTruncated: true,
             counts: counts(2, 1, 1, 4),
         });
-        await page.evaluate(`
-            const { store } = await import("/sessions/stream/store.js");
-            store.set((state) => ({ sessionsRevision: state.sessionsRevision + 1 }));
-            1
-        `);
+        await pokeFamily(Number(id));
         await until(
             () =>
                 inPage<boolean>(
@@ -1084,11 +1091,7 @@ test("a busy subagent nested under a hand-off ticks its elapsed time", real, asy
         },
         counts: counts(1, 0, 0, 1),
     });
-    await page.evaluate(`
-        const { store } = await import("/sessions/stream/store.js");
-        store.set((state) => ({ sessionsRevision: state.sessionsRevision + 1 }));
-        1
-    `);
+    await pokeFamily(Number(id));
     await until(
         () =>
             inPage<boolean>(
@@ -1173,11 +1176,7 @@ test(
             },
             counts: counts(2, 0, 0, 3),
         });
-        await page.evaluate(`
-        const { store } = await import("/sessions/stream/store.js");
-        store.set((state) => ({ sessionsRevision: state.sessionsRevision + 1 }));
-        1
-    `);
+        await pokeFamily(Number(id));
         await until(
             () =>
                 inPage<boolean>(
@@ -1297,9 +1296,7 @@ test(
                 "antigravity viewer loaded",
             );
             await stubLineage(hostRunTree(Number(id)));
-            await page.evaluate(
-                `(await import("/sessions/stream/store.js")).store.set({ sessionsRevision: Date.now() }); 1`,
-            );
+            await pokeFamily(Number(id));
             await until(
                 () =>
                     inPage<boolean>(
@@ -1432,9 +1429,7 @@ test(
             "session ready",
         );
         await stubLineage(reusedHostReceiptsTree(Number(id)));
-        await page.evaluate(
-            `(await import("/sessions/stream/store.js")).store.set({ sessionsRevision: Date.now() }); 1`,
-        );
+        await pokeFamily(Number(id));
         await until(
             () =>
                 inPage<boolean>(
@@ -1560,9 +1555,7 @@ async function openClutteredPopover(
         "session ready",
     );
     await stubLineage(tree);
-    await page.evaluate(
-        `(await import("/sessions/stream/store.js")).store.set({ sessionsRevision: Date.now() }); 1`,
-    );
+    await pokeFamily(currentId);
     await until(
         () =>
             inPage<boolean>(

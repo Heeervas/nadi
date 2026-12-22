@@ -18,7 +18,7 @@ import { after, before, test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { keptPart } from "../../../src/server/http/events.ts";
-import { fingerprint } from "../../../web/text-hash.js";
+import { fingerprint, prefixKey } from "../../../web/text-hash.js";
 
 const faux = scriptedModel();
 let app: App;
@@ -98,6 +98,16 @@ const haveOf = (kept: Kept, from = 0, build = app.build) => ({
     key: fingerprint(kept.order.join(",")),
     build,
 });
+
+/** What a tab of protocol 7 names (`prefixKey`), its entries as they came over the wire. */
+function namedByContent(kept: Kept, build: string, from = 0) {
+    const entries = kept.order.map((id) =>
+        JSON.parse(JSON.stringify(kept.entries.get(id) ?? null)),
+    ) as Entry[];
+    const key = prefixKey(kept.order, from, kept.order.length, (index) => entries[index])!;
+
+    return { from, count: kept.order.length, key, build };
+}
 
 /** Open a session as a tab of protocol 6 that kept nothing, and what it then has. */
 async function freshly(id: ConversationId): Promise<Kept> {
@@ -353,6 +363,11 @@ test("a restart is another run: what a tab kept before it is not used, even with
         const hello = await first.hello(owner(first));
 
         assert.equal(hello.server.build, first.build);
+        assert.equal(
+            hello.server.protocol,
+            7,
+            "a tab may keep the instructions an update leaves out",
+        );
 
         const after = fakeTab(id, owner(first), 6);
 
@@ -362,6 +377,117 @@ test("a restart is another run: what a tab kept before it is not used, even with
         assert.equal(views(after)[0]!.orderFrom, undefined, "a whole view");
     } finally {
         await first.close();
+    }
+});
+
+test("protocol 7 across a restart: unchanged entries need not come again, and anything else comes whole", async () => {
+    const dataDir = join(root, "restart-content");
+    let on = await openApp(faux, dataDir);
+    const [id, other] = [await newSession(on), await newSession(on)];
+
+    await say(on, id, "one “quoted” \u2028 ünïcode 🙂");
+    await say(on, id, "two");
+    await say(on, other, "another session's words");
+    const tab = fakeTab(id, owner(on), 7);
+
+    await opened(tab, on);
+    on.detach(tab.client);
+    const kept = viewOf(tab);
+    const build = on.build;
+
+    await on.close();
+    on = await openApp(faux, dataDir);
+
+    const first = async (have: Tab["client"]["have"], session = id, user = owner(on)) => {
+        const again = fakeTab(session, user, 7);
+
+        again.client.have = have;
+        await on.attach(again.client);
+        on.detach(again.client);
+
+        return again;
+    };
+
+    try {
+        for (const from of [0, 1]) {
+            const have = namedByContent(kept, build, from);
+            const view = views(await first(have))[0]!;
+
+            assert.equal(view.orderFrom, kept.order.length, "it holds");
+            assert.deepEqual((view as { kept?: object }).kept, { from, key: have.key });
+            assert.deepEqual(view.order, []);
+            assert.deepEqual(
+                view.entries.map((each) => each.id),
+                kept.order.slice(0, from),
+                "only what the tab lacks",
+            );
+        }
+
+        const [a, b] = [kept.order[0]!, kept.order.at(-1)!];
+        const edited = new Map(kept.entries).set(a, { ...kept.entries.get(a)!, text: "edited" });
+        const reused = new Map(kept.entries).set(a, { ...kept.entries.get(b)!, id: a });
+
+        for (const [what, have, session] of [
+            ["an edited entry", namedByContent({ ...kept, entries: edited }, build)],
+            ["the same id for another entry", namedByContent({ ...kept, entries: reused }, build)],
+            ["ids alone, as protocol 6 names them", haveOf(kept, 0, build)],
+            ["another session's", namedByContent(kept, build), other],
+        ] as const) {
+            const view = views(await first(have, session))[0]!;
+
+            assert.equal(view.orderFrom, undefined, what);
+            assert.equal((view as { kept?: object }).kept, undefined, what);
+        }
+
+        // Someone it is not shared with hears that alone, whatever they name.
+        const { user } = on.config.addUser("Scoped", "guest", [Number(other)] as never);
+        const refused = await first(namedByContent(kept, build), id, user);
+
+        assert.equal(views(refused).length, 0);
+        assert.ok(refused.last("missing"));
+
+        // A new context: the order the tab kept is no longer the active one.
+        await on.commands.reset(id, owner(on), "carry on");
+        assert.equal(views(await first(namedByContent(kept, build)))[0]!.orderFrom, undefined);
+    } finally {
+        await on.close();
+    }
+});
+
+test("a tab hears hello, then its open chat, then the session list; and stamps that tell only of change", async () => {
+    const id = await newSession(app);
+
+    const order = async (session: ConversationId) => {
+        const tab = fakeTab(session, owner(app), 7);
+
+        await app.attach(tab.client);
+        app.detach(tab.client);
+
+        return [...new Set(tab.events.map((each) => each.event))].filter((event) =>
+            ["hello", "view", "missing", "sessions"].includes(event),
+        );
+    };
+
+    assert.deepEqual(await order(id), ["hello", "view", "sessions"]);
+    assert.deepEqual(await order(999_999 as never), ["hello", "missing", "sessions"]);
+
+    const guest = app.config.addUser("Stamps", "guest").user;
+    const revs = async (user = owner(app)) =>
+        (await app.hello(user)).revs as Record<string, string>;
+    const before = await revs();
+
+    assert.deepEqual(await revs(), before, "nothing changed");
+    assert.equal("groups" in (await revs(guest)), false, "Groups are the owner's alone");
+    assert.notEqual((await revs(guest)).uiState, before.uiState);
+    app.groups.committed();
+    app.revisions.bump("uiState", guest.id);
+    const after = await revs();
+
+    assert.notEqual(after.groups, before.groups);
+    assert.equal(after.uiState, before.uiState, "another person's change is not told");
+
+    for (const stamp of Object.values(after)) {
+        assert.match(stamp, /^[\w-]{16}$/);
     }
 });
 

@@ -10,14 +10,17 @@ import {
     actions,
     attempt,
     canSteer,
+    clearPrefilled,
     collab,
     drafts,
     navigateUp,
+    neutralizeCommand,
     notify,
     openSheet,
     store,
     storeJSON,
     storedJSON,
+    takePrefilled,
     takeProfileHandoff,
     typing,
     uid,
@@ -31,7 +34,7 @@ import { InstallHint } from "./install-hint.js";
 import { dismissOmMoveErrors } from "../../onboarding/state.js";
 import { OnboardingReminder } from "../../onboarding/reminder.js";
 import { prefs, setPrefs } from "../../appearance/theme.js";
-import { DictationControls, join, useDictation, VoiceStrip } from "./voice.js";
+import { cancelVoiceAutoSend, DictationControls, join, useDictation, VoiceStrip } from "./voice.js";
 import {
     dropRequest,
     forgetPreviews,
@@ -85,6 +88,8 @@ let openedByAlt = null;
 export const openingByAlt = (id) => (openedByAlt = APPLE ? id : null);
 /** The newest "Send to Pi" text already put into a message box (see `insertIntoComposer`). */
 let insertedUpTo = 0;
+/** The newest `prefillComposer` already shown in its conversation's box. */
+let prefilledUpTo = 0;
 
 /** Pasted text this long goes into the box as a placeholder; the message goes out with the text in its place. */
 const PASTE_LINES = 20;
@@ -97,22 +102,16 @@ const MENTIONS_FILE = /(?:^|[\s([{])@(?:"[^"\n]+"|[^\s"]*[./][^\s"]*)/;
 
 const pasteKey = (id) => `pocket.pastes.${id ?? "home"}`;
 
-/**
- * Each conversation's message on its way: the box as it went. Kept here, not in the box, which is made anew for each
- * session: back on one whose message is still going, Send waits for it, and the words that went leave that session's
- * draft, never another's (pi-pocket f5d693ee).
- */
 const onTheWay = new Map();
-/** Each conversation's files in its box: one switched away from keeps them, and an upload ends in its own (rakazo c13a8ea50). */
 const unsent = new Map();
-/** The boxes shown, told when a conversation's send or files change. */
 const boxListeners = new Set();
+const changed = (id) => boxListeners.forEach((listener) => listener(id));
 
-const changed = (id) => {
-    for (const listener of boxListeners) {
-        listener(id);
+drafts.onChange((key) => {
+    if (key === "home" || /^\d+$/.test(key)) {
+        changed(key === "home" ? null : Number(key));
     }
-};
+});
 
 function changeFiles(id, change) {
     const next = change(unsent.get(id) ?? []);
@@ -141,7 +140,13 @@ function endSend(id, was, went) {
 
         dropRequest(id);
         const now = drafts.get(id);
-        const left = remainingDraft(now, was);
+        const hadPrefill = takePrefilled(id);
+        const rawLeft = remainingDraft(now, was);
+        const left = hadPrefill
+            ? neutralizeCommand(
+                  rawLeft === now ? remainingDraft(now, neutralizeCommand(was)) : rawLeft,
+              )
+            : rawLeft;
 
         if (left !== now) {
             drafts.set(id, left);
@@ -565,6 +570,34 @@ function useProfileHandoff({ conversationId, setFiles, setText, setCaret }) {
     });
 }
 
+/**
+ * Words put in this conversation's own draft from elsewhere (`prefillComposer`), shown in its box (never another's),
+ * with the caret after them. Gives how to put the caret at the end.
+ */
+function usePrefill(conversationId, box, update) {
+    const prefill = store.state.composerPrefill;
+    const toEnd = () =>
+        requestAnimationFrame(() => {
+            const element = box.current;
+
+            element?.focus();
+            element?.setSelectionRange(element.value.length, element.value.length);
+        });
+
+    useEffect(() => {
+        if (prefill?.id !== conversationId || prefill.n <= prefilledUpTo) {
+            return;
+        }
+
+        prefilledUpTo = prefill.n;
+        cancelVoiceAutoSend(conversationId);
+        update(drafts.get(conversationId));
+        toEnd();
+    }, [prefill?.n, conversationId]);
+
+    return toEnd;
+}
+
 export function Composer() {
     // The chat this box sends to: the open one, or a room beside it (`ConversationView`).
     const conv = useConversation();
@@ -673,9 +706,9 @@ export function Composer() {
                 boxNow.current = draft;
                 setText(draft);
                 setCaret(draft.length);
+                setPastes(loadPastes(id));
 
                 if (draft === "") {
-                    setPastes(loadPastes(id));
                     setBrowsing(null);
                 }
             }
@@ -710,6 +743,7 @@ export function Composer() {
     // once: the message box is made again for every session, and must not add the same text there. Shared files are
     // attached the same way.
     const insert = store.state.composerInsert;
+    const toEnd = usePrefill(conversationId, box, (value) => update(value));
 
     useProfileHandoff({ conversationId, setFiles, setText, setCaret });
     useEffect(() => {
@@ -734,16 +768,7 @@ export function Composer() {
                 ? insert.text
                 : `${current.replace(/\s+$/, "")}${insert.inline ? " " : "\n\n"}${insert.text}`,
         );
-        requestAnimationFrame(() => {
-            const element = box.current;
-
-            if (!element) {
-                return;
-            }
-
-            element.focus();
-            element.setSelectionRange(element.value.length, element.value.length);
-        });
+        toEnd();
     }, [insert?.n]);
     useEffect(() => {
         const fit = () => fitBox(box.current);
@@ -769,6 +794,11 @@ export function Composer() {
         setText(value);
         setCaret(at);
         drafts.set(conversationId, value);
+
+        if (value === "") {
+            clearPrefilled(conversationId);
+        }
+
         setPick(0);
 
         if (!value.startsWith("/") || value === "/") {

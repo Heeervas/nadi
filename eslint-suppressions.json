@@ -1,9 +1,4 @@
 {
-  "src/server/app.ts": {
-    "max-depth": {
-      "count": 1
-    }
-  },
   "src/server/browser/code-fields.ts": {
     "max-params": {
       "count": 1
@@ -277,11 +272,6 @@
   "test/web/sessions/session-cache.test.ts": {
     "max-nested-callbacks": {
       "count": 2
-    }
-  },
-  "web/app.js": {
-    "max-nested-callbacks": {
-      "count": 1
     }
   },
   "web/bots/settings/bot-move.js": {

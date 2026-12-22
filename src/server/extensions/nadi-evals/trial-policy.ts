@@ -23,6 +23,7 @@ const STUB_GROUPS = {
         (op) => `samsk_${op}`,
     ),
     "noid-feedback": ["report_feedback"],
+    "noid-radar": ["radar_card"],
     "noid-session-title": ["session_title"],
     "noid-chat-search": ["chat_search"],
 };

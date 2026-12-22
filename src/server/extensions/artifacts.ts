@@ -151,7 +151,7 @@ function publishedArtifact(
 // Short: the tool schema says the rest (pp 1f1b1243).
 const GUIDE = `Use a closed html fence for a small example in a reply. The preview has scripts off until the user taps Run. Use the artifact tool for standalone or versioned work: demos, games, visualizations, charts, diagrams and formatted reports. Keep actual project files in the workspace; write them and link to them.
 - HTML artifacts open in a sandboxed frame on the user's device (often a phone) and cannot reach this app, its cookies, or the parent page. Make them self-contained, responsive (a viewport meta tag), and touch-friendly, with visible loading and error states (window.onerror).
-- Load libraries from a CDN with full URLs (https://esm.sh, https://cdn.jsdelivr.net). For ES modules that import bare specifiers (three.js addons import "three"), add an import map.
+- Load libraries from a CDN with full URLs (https://esm.sh, https://cdn.jsdelivr.net). For ES modules that import bare specifiers (three.js addons import "three"), add an import map. Exception: Radar HTML widgets run offline (connect-src 'none') — inline code/styles only, no CDNs.
 - For small fixes, send edits instead of the whole content.
 - To publish an existing local file without repeating it, give path. Everyone who can see the conversation can open the copy.`;
 

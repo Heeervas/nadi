@@ -9,6 +9,7 @@ import {
     evalSummary,
     runSummary,
 } from "./report.ts";
+import { queueFields, type RunView } from "./run-record.ts";
 import { dockerApprovalBudget, type Run, type Template, type Trial } from "./runner.ts";
 import {
     detectEV1bRequirements,
@@ -90,7 +91,7 @@ export function clampInt(
 
 export function formatList(
     allTemplates: readonly Template[],
-    allRuns: readonly Run[],
+    allRuns: readonly RunView[],
     kind: "all" | "templates" | "runs",
     limit: number,
 ) {
@@ -117,6 +118,7 @@ export function formatList(
                 name: base.name,
                 templateId: base.templateId,
                 state: base.state,
+                ...queueFields(run),
                 executorVersion: base.executorVersion,
                 totalTrials: base.totalTrials,
                 finishedTrials: base.finishedTrials,
@@ -223,7 +225,7 @@ function trialSummaryRow(run: Run, trial: Trial, limit: LimitReader) {
     };
 }
 
-export function formatRunSummary(run: Run, limit: LimitReader = defaultLimit) {
+export function formatRunSummary(run: RunView, limit: LimitReader = defaultLimit) {
     const detail = limit("evalDetailChars");
     const most = limit("evalViewBytes");
     const effects = dimensionEffects(run).map((effect) => ({
@@ -237,6 +239,7 @@ export function formatRunSummary(run: Run, limit: LimitReader = defaultLimit) {
             id: run.id,
             name: run.name,
             subject: run.spec.subject,
+            ...queueFields(run),
             state: run.state,
             executorVersion: run.executorVersion,
             templateId: run.templateId,
@@ -522,11 +525,12 @@ export type EvalCard = {
     trials: number;
     mode: "computer" | "prompt";
     network: "allow" | "deny";
+    queuePosition?: number;
     state: Run["state"] | "denied" | "timed_out";
     previewOnly: boolean;
 };
 
-export function evalCardOf(run: Run): EvalCard {
+export function evalCardOf(run: RunView): EvalCard {
     return {
         runId: run.id,
         manifestHash: run.manifestHash,
@@ -538,6 +542,7 @@ export function evalCardOf(run: Run): EvalCard {
         trials: run.trials.length,
         mode: run.executorVersion === "ev1b-v1" ? "computer" : "prompt",
         network: run.trials.some(({ ev1b }) => ev1b?.network === "allow") ? "allow" : "deny",
+        ...queueFields(run),
         state: run.state,
         previewOnly: false,
     };
@@ -557,10 +562,11 @@ function trialCardResult(run: Run, trial: Trial) {
     return outcome === "not_judged" ? "unjudged" : "error";
 }
 
-export function evalCardProgress(run: Run) {
+export function evalCardProgress(run: RunView) {
     const finished = run.state === "done";
 
     return {
+        ...queueFields(run),
         state: run.state,
         startedAt: run.trials.find(({ startedAt }) => startedAt !== undefined)?.startedAt,
         total: run.trials.length,

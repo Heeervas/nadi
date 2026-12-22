@@ -1,5 +1,7 @@
 // The open sheet: which component shows it. The sheets themselves load lazily on first open so boot stays light.
 import { ExtensionSheet, onExtensionsGone } from "./extension-ui.js";
+import { ArtifactPanel } from "../sessions/settings/viewers.js";
+import { ArtifactsSheet } from "../sessions/settings/shelf.js";
 import { ModelPicker } from "../models/model.js";
 import { ProfileSessionsSheet } from "../sessions/settings/profile-sessions.js";
 import { RenameSheet } from "../sessions/settings/rename.js";
@@ -19,7 +21,7 @@ const ChatSheet = lazyView(
     (mod) => mod.ChatSheet,
 );
 const NotificationsSheet = lazyView(
-    () => import("../triggers/notify.js"),
+    () => import("../triggers/notify-sheet.js"),
     (mod) => mod.NotificationsSheet,
 );
 const ShareSheet = lazyView(
@@ -142,14 +144,6 @@ const TextSheet = lazyView(
     () => import("../shell/sheets/text.js"),
     (mod) => mod.TextSheet,
 );
-const ArtifactsSheet = lazyView(
-    () => import("../sessions/settings/viewers.js"),
-    (mod) => mod.ArtifactsSheet,
-);
-const ArtifactPanel = lazyView(
-    () => import("../sessions/settings/viewers.js"),
-    (mod) => mod.ArtifactPanel,
-);
 const ImageViewer = lazyView(
     () => import("../sessions/settings/viewers.js"),
     (mod) => mod.ImageViewer,
@@ -186,7 +180,15 @@ const trail = [];
 let trailIn = store.state.conversationId;
 
 store.subscribe(({ sheet, conversationId }) => {
-    if (!sheet || conversationId !== trailIn) {
+    const previous = trail.at(-1)?.sheet;
+    const replacesViewer = sheet?.type === "chat" && trail.some((step) => step.sheet.shelfReturn);
+
+    if (
+        !sheet ||
+        conversationId !== trailIn ||
+        replacesViewer ||
+        (sheet.shelfReturn && previous !== sheet)
+    ) {
         trailIn = conversationId;
 
         for (const step of trail.splice(0)) {
@@ -290,7 +292,7 @@ export function Sheets() {
         store.state.onboarding?.open === true;
     const auth = store.state.auth && !inPlace ? html`<${AuthDialog} />` : null;
 
-    if (!sheet) {
+    if (!sheet || (leaving && sheet.shelfReturn)) {
         return auth;
     }
 
@@ -344,16 +346,10 @@ export function sheetBody(sheet) {
             body = html`<${CwdSheet} mode=${sheet.mode} />`;
             break;
         case "artifacts":
-            body = html`<${ArtifactsSheet}
-                artifacts=${sheet.artifacts}
-                roomId=${sheet.roomId}
-                title=${sheet.title}
-            />`;
+            body = html`<${ArtifactsSheet} artifacts=${sheet.artifacts} title=${sheet.title} />`;
             break;
         case "viewer":
-            body = sheet.target
-                ? html`<${ArtifactPanel} target=${sheet.target} artifact=${sheet.artifact} onClose=${closeSheet} />`
-                : null;
+            body = sheet.target ? html`<${ArtifactPanel} sheet=${sheet} />` : null;
             break;
         case "providers":
             body = html`<${ProvidersSheet} />`;

@@ -34,7 +34,7 @@ const pinsOf = (value) =>
         : [];
 
 function shared({
-    sidebarLayout: { pinned, pinnedSessions, folders, topOrder },
+    sidebarLayout: { pinned, pinnedSessions, pinnedRoutines, pinnedPulses, folders, topOrder },
     botOrder,
     pinned: sessionPins,
     unread,
@@ -47,6 +47,8 @@ function shared({
                 .sort()
                 .map((id) => [id, pinnedSessions[id]]),
         ),
+        pinnedRoutines: pinnedRoutines ?? [],
+        pinnedPulses: pinnedPulses ?? [],
         folders: folders.map(({ id, name, items, separatorAfter }) => ({
             id,
             name,
@@ -104,6 +106,12 @@ function rebase(before, local, remote) {
     }
 
     next.sessionPins = mergePins(before.sessionPins, local.sessionPins, remote.sessionPins);
+    next.pinnedRoutines = mergePins(
+        before.pinnedRoutines,
+        local.pinnedRoutines,
+        remote.pinnedRoutines,
+    );
+    next.pinnedPulses = mergePins(before.pinnedPulses, local.pinnedPulses, remote.pinnedPulses);
     next.pinnedSessions = { ...remote.pinnedSessions };
 
     for (const bot of Object.keys({ ...before.pinnedSessions, ...local.pinnedSessions })) {
@@ -124,6 +132,69 @@ function rebase(before, local, remote) {
     return next;
 }
 
+function optInSnapshot(layout) {
+    return {
+        pinnedRoutines: [...(layout?.pinnedRoutines ?? [])],
+        pinnedPulses: [...(layout?.pinnedPulses ?? [])],
+    };
+}
+
+function mergeOptInConflict(base, local, remote) {
+    const routinesChanged =
+        JSON.stringify(base.pinnedRoutines) !== JSON.stringify(local.pinnedRoutines);
+    const pulsesChanged = JSON.stringify(base.pinnedPulses) !== JSON.stringify(local.pinnedPulses);
+
+    if (!routinesChanged && !pulsesChanged) {
+        return { layout: remote, dirty: false };
+    }
+
+    const pinnedRoutines = routinesChanged
+        ? mergePins(base.pinnedRoutines, local.pinnedRoutines, remote.pinnedRoutines ?? [])
+        : (remote.pinnedRoutines ?? []);
+    const pinnedPulses = pulsesChanged
+        ? mergePins(base.pinnedPulses, local.pinnedPulses, remote.pinnedPulses ?? [])
+        : (remote.pinnedPulses ?? []);
+    const dirty =
+        JSON.stringify(pinnedRoutines) !== JSON.stringify(remote.pinnedRoutines ?? []) ||
+        JSON.stringify(pinnedPulses) !== JSON.stringify(remote.pinnedPulses ?? []);
+
+    return { layout: { ...remote, pinnedRoutines, pinnedPulses }, dirty };
+}
+
+function resolveReceivedLayout({ ack, queued, dirty, sent, local, value, optInBase, echoOptIns }) {
+    if (queued) {
+        return { layout: rebase(sent.layout, local, value.layout), dirty: true };
+    }
+
+    if (ack) {
+        return { layout: value.layout, dirty: false };
+    }
+
+    if (echoOptIns) {
+        const mergedLocal = {
+            ...local,
+            pinnedRoutines: mergePins(
+                echoOptIns.base.pinnedRoutines,
+                local.pinnedRoutines,
+                echoOptIns.sent.pinnedRoutines,
+            ),
+            pinnedPulses: mergePins(
+                echoOptIns.base.pinnedPulses,
+                local.pinnedPulses,
+                echoOptIns.sent.pinnedPulses,
+            ),
+        };
+
+        return mergeOptInConflict(echoOptIns.base, mergedLocal, value.layout);
+    }
+
+    if (!dirty) {
+        return { layout: value.layout, dirty: false };
+    }
+
+    return mergeOptInConflict(optInBase, local, value.layout);
+}
+
 export class SidebarSync {
     #io;
     #meta = null;
@@ -132,6 +203,8 @@ export class SidebarSync {
     #ready = false;
     #sending = null;
     #unconfirmed = null;
+    #optInBase = optInSnapshot(null);
+    #echoOptIns = null;
 
     constructor(io) {
         this.#io = io;
@@ -146,6 +219,8 @@ export class SidebarSync {
         this.#unconfirmed = null;
         this.#meta = null;
         this.#state = blank();
+        this.#optInBase = optInSnapshot(null);
+        this.#echoOptIns = null;
 
         if (user != null) {
             this.#load(user);
@@ -170,6 +245,10 @@ export class SidebarSync {
 
         if (disk?.user === user) {
             this.#meta = disk;
+
+            if (!disk.dirty) {
+                this.#optInBase = optInSnapshot(sidebarLayout);
+            }
         } else {
             this.#io.save(META, this.#meta);
         }
@@ -257,9 +336,20 @@ export class SidebarSync {
 
         // A failed backup leaves the base behind; do not unlock sync on this same hello.
         if (this.#enabled && value.rev <= this.#meta?.rev) {
-            this.#meta.dirty ||= ["unread", "collapsedBots"].some(
-                (key) => !value.layout?.[key] && this.#state[key].length,
-            );
+            if (value.layout) {
+                this.#optInBase = optInSnapshot(value.layout);
+            }
+
+            const optInsDirty =
+                (!value.layout?.pinnedRoutines &&
+                    this.#state.sidebarLayout.pinnedRoutines.length > 0) ||
+                (!value.layout?.pinnedPulses && this.#state.sidebarLayout.pinnedPulses.length > 0);
+
+            this.#meta.dirty ||=
+                optInsDirty ||
+                ["unread", "collapsedBots"].some(
+                    (key) => !value.layout?.[key] && this.#state[key].length,
+                );
             this.resume();
         }
     }
@@ -307,11 +397,26 @@ export class SidebarSync {
 
         const local = shared(this.#state);
         const queued = ack && sent.snapshot !== JSON.stringify(local);
-        const layout = queued ? rebase(sent.layout, local, value.layout) : value.layout;
+        const resolved = resolveReceivedLayout({
+            ack,
+            queued,
+            dirty: this.#meta.dirty === true,
+            sent,
+            local,
+            value,
+            optInBase: this.#optInBase,
+            echoOptIns: this.#echoOptIns,
+        });
+        const layout = resolved.layout;
         const sidebar = parseSidebarLayout(JSON.stringify(layout));
 
+        this.#echoOptIns =
+            ack && value.accepted === undefined
+                ? { base: this.#optInBase, sent: optInSnapshot(sent.layout) }
+                : null;
+        this.#optInBase = optInSnapshot(value.layout);
         this.#meta.rev = value.rev;
-        this.#meta.dirty = queued;
+        this.#meta.dirty = resolved.dirty;
         this.#paint({
             sidebarLayout: withView(sidebar, this.#state.sidebarLayout),
             botOrder: layout.botOrder,

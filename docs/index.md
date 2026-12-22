@@ -42,6 +42,8 @@ A drop-in extension stays when Nadi updates, and the owner can turn it off in th
 - [extensions/web/themes.md](extensions/web/themes.md): how to make a theme, which changes how the app looks and is laid out. Every token and part is in [extensions/reference/theme-surface.md](extensions/reference/theme-surface.md).
 - [extensions/policies/](extensions/policies/index.md): the rules for extensions and changes to Nadi: what belongs in core, the public API and how it changes, the security model for authors, and the gallery's review.
 - [systemd.md](systemd.md): how to run Nadi as a persistent user service on Linux.
+- [remote-desktop-noca.md](ops/remote-desktop-noca.md): how to connect standalone NVIDIA/NOCA remote desktop controllers (Windows, macOS, or Linux) to Nadi via an OpenAPI-to-MCP gateway.
+- [releases/v0.17.0.md](releases/v0.17.0.md): release notes and post-update setup review prompt for `v0.17.0` (version-by-version upgrade prompts live in `prompts/nadi/upgrade-*.md`).
 - [claude-code.md](design/claude-code.md): what a request costs when Claude runs through Claude Code: what is sent and kept, how to read its usage in the log, and what only Anthropic's meter decides.
 - [self-editing.md](maintaining/self-editing.md): how to change Nadi's code while it runs, check the change, and undo a change that breaks it.
 - [map.md](maintaining/map.md): where each part of the code is, and how to add the usual things.

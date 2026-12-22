@@ -336,6 +336,36 @@ export async function turnFacts(
     };
 }
 
+// Keep the cached prefix only for declarations whose handlers independently refuse withheld calls.
+const CALL_TIME_ENFORCED = new Set([
+    "samsk_add",
+    "samsk_update",
+    "background",
+    "report_feedback",
+    "external_history_search",
+    "external_history_read",
+]);
+
+/** `withheld` already passed the chat policy. Keep only the head declarations, never grant a call. */
+export async function retainedHeadTools(
+    app: NadiApp,
+    id: ConversationId,
+    taskId: TaskId,
+    withheld: readonly string[],
+) {
+    const retained = withheld.filter((name) => CALL_TIME_ENFORCED.has(name));
+
+    if (!retained.length || app.rootOf(id) !== id || app.sessionMeta(id)?.program) {
+        return [];
+    }
+
+    const facts = await app.turnFacts(id, taskId, "generation");
+
+    return facts?.automation === true && facts.written === false && facts.receipts.length === 0
+        ? retained
+        : [];
+}
+
 export type ToolExposure = "direct" | "tool_search" | "codemode" | "unavailable" | "unknown";
 
 /**

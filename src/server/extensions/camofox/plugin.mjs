@@ -1,6 +1,6 @@
 import { dirname, join } from "node:path";
 import { rm } from "node:fs/promises";
-import { actions } from "./controls.mjs";
+import { actions, ControlRejected } from "./controls.mjs";
 import { registerCheckpoints } from "./checkpoints.mjs";
 import {
     captureDownloads,
@@ -105,6 +105,7 @@ function newChat(root, userId) {
         downloadSeq: 0,
         logs: [],
         logSeq: 0,
+        dialogSeq: 0,
         viewport: undefined,
         loading: false,
         loads: 0,
@@ -246,6 +247,20 @@ function tabGroup(session, tabId) {
     return [...(session?.tabGroups.entries() ?? [])].find(([, group]) => group.has(tabId));
 }
 
+function watchDialogs(page, chat) {
+    // Preserve any existing dialog listener; if none is registered, keep Playwright's default auto-dismiss.
+    const hadHandler = (page.listenerCount?.("dialog") ?? 0) > 0;
+
+    page.on("dialog", (dialog) => {
+        logLine(chat, "dialog", `${dialog.type()}: ${dialog.message()}`);
+        chat.dialogSeq = chat.logSeq;
+
+        if (!hadHandler) {
+            void dialog.dismiss().catch(() => {});
+        }
+    });
+}
+
 function watchTabs(ctx, chats, manualGroups, profileRoot) {
     ctx.events.on("tab:created", ({ userId, tabId, page }) => {
         const [groupKey, group] = tabGroup(ctx.sessions.get(userId), tabId) ?? [];
@@ -275,6 +290,7 @@ function watchTabs(ctx, chats, manualGroups, profileRoot) {
         page.on("response", (response) => noteSignIn(page, response));
         page.on("console", (msg) => logLine(chat, msg.type(), msg.text()));
         page.on("pageerror", (error) => logLine(chat, "error", error.message));
+        watchDialogs(page, chat);
         page.on("framenavigated", (frame) => {
             if (frame === page.mainFrame()) {
                 logLine(chat, "nav", shown(frame.url()));
@@ -377,6 +393,7 @@ async function status(page, chat) {
         loading: chat.loading,
         ...(signInOf(page) === undefined ? {} : { auth: signInOf(page) }),
         logSeq: chat.logSeq,
+        dialogSeq: chat.dialogSeq,
         logs: chat.logs,
         downloads: Array.from(chat.downloads.values(), ({ item }) => item),
     };
@@ -545,7 +562,9 @@ function replyBusy(res, chat, op) {
 
 function replyError(res, op, startedAt, error, aborted, trace) {
     // Never log upstream errors with payloads (for example text typed into a login form).
-    const rejected = error instanceof UploadRejected;
+    const uploadRejected = error instanceof UploadRejected;
+    const controlRejected = error instanceof ControlRejected;
+    const rejected = uploadRejected || controlRejected;
 
     if (!rejected) {
         emitDiagnostic({
@@ -559,7 +578,12 @@ function replyError(res, op, startedAt, error, aborted, trace) {
 
     if (!res.destroyed) {
         res.status(rejected ? 422 : 502).json({
-            error: rejected ? "Invalid workspace upload" : `Camofox ${op} failed.`,
+            error: uploadRejected
+                ? "Invalid workspace upload"
+                : controlRejected
+                  ? String(error.message || "Control rejected.").slice(0, 300)
+                  : `Camofox ${op} failed.`,
+            ...(controlRejected ? { rejected: true } : {}),
         });
     }
 }

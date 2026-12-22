@@ -19,13 +19,21 @@ export function ChipPick({
     disabled = false,
     title,
     tone,
+    mixed = false,
     children,
 }) {
+    // `mixed`: several things share the chip and only some have it.
+    let pressed = on ? "true" : "false";
+
+    if (mixed && !on) {
+        pressed = "mixed";
+    }
+
     return html`<button
         type="button"
-        class=${`chip pick ${on ? "on" : ""} ${tone ?? ""}`}
+        class=${`chip pick ${on ? "on" : ""} ${tone ?? ""} ${mixed ? "mixed" : ""}`}
         data-key=${dataKey}
-        aria-pressed=${on ? "true" : "false"}
+        aria-pressed=${pressed}
         title=${title}
         disabled=${disabled}
         onClick=${() => onToggle(!on)}

@@ -1,6 +1,6 @@
 import { tabPanelId } from "/shell/controls.js";
 import { ArtifactPreviewSheet } from "./artifacts.js";
-import { STARTER_MARKDOWN, clampConcurrency, normalizeSettings } from "./model.js";
+import { STARTER_MARKDOWN, clampConcurrency, isLiveRun, normalizeSettings } from "./model.js";
 import { RunsView } from "./runs-view.js";
 import { SettingsSheet } from "./settings-sheet.js";
 import { SuitesView } from "./suites-view.js";
@@ -278,6 +278,7 @@ function createRunActions(nadi, state, setters) {
     return {
         approve: () => mutate("approve", approval),
         stop: () => mutate("stop", {}),
+        dequeue: () => mutate("dequeue", {}),
         resume: unavailable.resume
             ? null
             : () =>
@@ -485,7 +486,7 @@ function useRunLoadAndPolls(nadi, state, setters) {
 
     usePoll(
         nadi,
-        !state.busy && Boolean(runId && state.detail?.run?.state === "running"),
+        !state.busy && Boolean(runId && isLiveRun(state.detail?.run)),
         async (signal) => {
             const data = await fetchRunById(nadi, state.selectedRunId, signal);
 
@@ -500,18 +501,16 @@ function useRunLoadAndPolls(nadi, state, setters) {
                 setters.applyLists(lists);
             }
 
-            return data?.run?.state === "running";
+            return isLiveRun(data?.run);
         },
         [runId, state.detail?.run?.state, state.busy],
     );
 
-    const otherRunning = state.runs.some(
-        (r) => r.state === "running" && r.id !== state.selectedRunId,
-    );
+    const otherLive = state.runs.some((r) => isLiveRun(r) && r.id !== state.selectedRunId);
 
     usePoll(
         nadi,
-        !state.busy && otherRunning,
+        !state.busy && otherLive,
         async (signal) => {
             const data = await fetchEvalLists(nadi, signal);
 
@@ -519,13 +518,14 @@ function useRunLoadAndPolls(nadi, state, setters) {
                 setters.applyLists(data);
             }
 
-            return data.runs.some((r) => r.state === "running");
+            return data.runs.some(isLiveRun);
         },
-        [otherRunning, state.busy],
+        [otherLive, state.busy],
     );
 }
 
-function EvalTopBar({ html, Icon, Tabs, state, onTab, onSettings, onRefresh }) {
+function EvalTopBar({ html, Icon, Tabs, state, onTab, onSettings, onRefresh, onClear }) {
+    const queuedCount = state.runs.filter((run) => run.state === "queued").length;
     const tabs = [
         {
             id: "suites",
@@ -555,6 +555,19 @@ function EvalTopBar({ html, Icon, Tabs, state, onTab, onSettings, onRefresh }) {
             >
                 <${Icon} name="sliders" size=${14} /><span>Settings</span>
             </button>
+            ${
+                queuedCount > 0 &&
+                html`<button
+                    type="button"
+                    class="icon-button ev-bar-icon"
+                    disabled=${state.busy}
+                    title="Clear queue"
+                    aria-label="Clear queue"
+                    onClick=${onClear}
+                >
+                    <${Icon} name="trash" size=${15} />
+                </button>`
+            }
             <button
                 type="button"
                 class="icon-button ev-bar-icon"
@@ -569,11 +582,15 @@ function EvalTopBar({ html, Icon, Tabs, state, onTab, onSettings, onRefresh }) {
     </header>`;
 }
 
-function refreshEvals(nadi, state, setters) {
+function refreshEvals(nadi, state, setters, clearQueue = false) {
     return void runAction(
         setters,
         (msg) => setters.setErr("list", msg),
         async () => {
+            if (clearQueue) {
+                await nadi.api("queue/clear", {});
+            }
+
             const [lists, cfg] = await Promise.all([fetchEvalLists(nadi), fetchEvalSettings(nadi)]);
 
             setters.applyLists(lists);
@@ -660,6 +677,7 @@ function EvalsPage({ nadi, params }) {
             onTab=${switchTab}
             onSettings=${() => settingsOpen(!state.settingsState.open)}
             onRefresh=${() => refreshEvals(nadi, state, setters)}
+            onClear=${() => refreshEvals(nadi, state, setters, true)}
         />
         ${
             state.errors.list &&

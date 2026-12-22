@@ -19,6 +19,8 @@ import { after, test, type TestContext } from "node:test";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { type GenerationHooks, type HookApi, UsageDoc } from "@earendil-works/pi-durable";
+import { createServer } from "node:http";
+import { createHandler } from "../../../../src/server/http.ts";
 import { functionModelsFor } from "../../../../src/server/nadi/function-models/function-models.ts";
 import { toolVisionHook } from "../../../../src/server/models/functions/tool-vision.ts";
 
@@ -125,6 +127,80 @@ test("Settings saves on-demand and restores it after reopening", async (t) => {
 
     t.after(() => reopened.close());
     assert.equal((await reopened.hello(owner(reopened))).server.visionMode, "on-demand");
+});
+
+test("Proactivity model saves through Settings, alone or batched, is owner-only and survives a reopen", async (t) => {
+    const dir = join(root, "proactivity-model");
+    const app = await openApp(scriptedModel(), dir);
+    const server = createServer(
+        createHandler({
+            app,
+            localOwner: true,
+            listen: { host: "127.0.0.1", port: 0 },
+            restart: () => {},
+        }),
+    );
+
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const save = (body: object) =>
+        fetch(`${base}/api/settings`, {
+            method: "POST",
+            headers: { "x-nadi": "1", origin: base, "content-type": "application/json" },
+            body: JSON.stringify(body),
+        });
+
+    const tuple = (s: {
+        proactivityModel?: unknown;
+        proactivityThinking?: unknown;
+        proactivitySpeed?: unknown;
+    }) => [s.proactivityModel, s.proactivityThinking, s.proactivitySpeed];
+
+    try {
+        assert.deepEqual(tuple((await app.hello(owner(app))).server), [null, null, null]);
+        const set = {
+            proactivityModel: "faux/faux-1",
+            proactivityThinking: "medium",
+            proactivitySpeed: "fast",
+        };
+
+        assert.equal((await save(set)).status, 200);
+        assert.deepEqual(tuple(app.config.functionModels), ["faux/faux-1", "medium", "fast"]);
+        assert.equal((await save({ proactivityThinking: "bogus" })).status, 400);
+        assert.equal((await save({ proactivitySpeed: "turbo" })).status, 400);
+        const clear = {
+            proactivityModel: null,
+            proactivityThinking: "",
+            proactivitySpeed: "",
+            titleModel: null,
+        };
+
+        assert.equal((await save(clear)).status, 200);
+        assert.deepEqual(tuple(app.config.functionModels), [undefined, undefined, undefined]);
+        assert.equal(
+            (await save({ ...set, proactivityThinking: "high", proactivitySpeed: "normal" }))
+                .status,
+            200,
+        );
+        assert.deepEqual(tuple(functionModelsFor(app, await newSession(app))), [
+            undefined,
+            undefined,
+            undefined,
+        ]);
+    } finally {
+        server.closeAllConnections();
+        server.close();
+        await app.close();
+    }
+
+    const reopened = await openApp(scriptedModel(), dir);
+
+    t.after(() => reopened.close());
+    assert.deepEqual(tuple((await reopened.hello(owner(reopened))).server), [
+        "faux/faux-1",
+        "high",
+        "normal",
+    ]);
 });
 
 function writeScreenshotTool(dir: string, images: string[]) {

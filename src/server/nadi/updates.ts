@@ -3,10 +3,11 @@
  * with `nadi update`, once this server has stopped. What it remembers is in update.json, as for the CLI.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, readFileSync } from "node:fs";
 import { lstat, readdir, rm } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { inspectZipArchive } from "../../launcher/recovery/update.ts";
 import {
     checkForUpdate,
@@ -81,6 +82,21 @@ interface ReleaseBotAdvisory extends CustomBotAdvisory {
     since: string;
 }
 
+const BUILTIN_PROMPTS_DIR = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    "../../../prompts/nadi",
+);
+
+function readUpgradePrompt(id: string, fallback: string): string {
+    try {
+        const raw = readFileSync(join(BUILTIN_PROMPTS_DIR, `${id}.md`), "utf8");
+
+        return raw.replace(/^---\n[\s\S]*?\n---\n*/, "").trim() || fallback;
+    } catch {
+        return fallback;
+    }
+}
+
 const CUSTOM_BOT_ADVISORIES: readonly ReleaseBotAdvisory[] = [
     {
         id: "orchestration-unification-0.16",
@@ -95,6 +111,17 @@ const CUSTOM_BOT_ADVISORIES: readonly ReleaseBotAdvisory[] = [
             "3. Propose concrete diffs or setting changes only where a custom bot benefits (for example adding `team` on coordinators: it runs both quick workers and linked sessions) or still references retired tools (`subagent`, `bot_intercom`, `session_start`, `session_send`).",
             "4. Wait for my confirmation before applying any edits.",
         ].join("\n"),
+    },
+    {
+        id: "setup-review-0.17",
+        since: "0.17.0",
+        title: "Review your setup after updating to v0.17.0",
+        summary:
+            "Proactivity v2 (Test mode removed, cost & model controls), Vitals/sidebar pins, bulk bot settings, and Computer AT-SPI2 (recreate image if used). Also available in Prompts → Upgrade review (v0.17).",
+        prompt: readUpgradePrompt(
+            "upgrade-0.17",
+            "Review my setup after updating to Nadi v{version} (Proactivity v2, Vitals, bulk bot settings, Computer AT-SPI2) and propose obvious fixes plus a short decision questionnaire.",
+        ),
     },
 ];
 

@@ -39,11 +39,17 @@ const apiCalls: { path: string; body: Record<string, unknown> }[] = [];
 const voiceCleanups: (() => void)[] = [];
 const voiceNotices: unknown[][] = [];
 const voiceOpenedSettings: unknown[] = [];
-const voiceStore: { state: { server: { transcription: Record<string, unknown> } } } = {
+const voiceStore: {
+    state: {
+        server: { transcription: Record<string, unknown> };
+        composerPrefill?: { id: number; n: number } | null;
+    };
+} = {
     state: {
         server: {
             transcription: { baseUrl: "http://127.0.0.1:8786/v1", model: "parakeet-tdt-0.6b-v3" },
         },
+        composerPrefill: null,
     },
 };
 const page = {
@@ -510,4 +516,56 @@ test("Send with caret at start of command draft inserts without auto-sending", a
 
     assert.equal(box.value, "Hola mundo!status");
     assert.equal(sends.length, 0);
+});
+
+test("Prefilling the destination during delayed transcription downgrades voice-send to insert-only", async () => {
+    resetEnv();
+    voiceStore.state.composerPrefill = null;
+    let finishApi!: (value: unknown) => void;
+
+    apiHandler = () =>
+        new Promise((resolve) => {
+            finishApi = resolve;
+        });
+    const { box, dictation, sends } = mount("Existing", 1);
+
+    dictation.toggle();
+    await flush();
+    nowMs += 2000;
+    recorders.at(-1)!.pushBytes(2048);
+    dictation.send();
+    await flush();
+
+    // Widget proposal inserted while transcription is in flight.
+    box.value = "Existing\nImputa 35 min";
+    box.setSelectionRange(box.value.length, box.value.length);
+    voice.cancelVoiceAutoSend(1);
+    finishApi({ text: "spoken note", model: "parakeet-tdt-0.6b-v3", ms: 20, heard: true });
+    await flush();
+
+    assert.equal(box.value, "Existing\nImputa 35 min spoken note");
+    assert.equal(sends.length, 0);
+
+    // Even if transcription resolves before composer effect updates box, composerPrefill bumps block auto-send.
+    resetEnv();
+    voiceStore.state.composerPrefill = null;
+    const second = mount("Start", 2);
+
+    apiHandler = () =>
+        new Promise((resolve) => {
+            finishApi = resolve;
+        });
+    second.dictation.toggle();
+    await flush();
+    nowMs += 2000;
+    recorders.at(-1)!.pushBytes(2048);
+    second.dictation.send();
+    await flush();
+
+    voiceStore.state.composerPrefill = { id: 2, n: 1 };
+    finishApi({ text: "more", model: "parakeet-tdt-0.6b-v3", ms: 20, heard: true });
+    await flush();
+
+    assert.equal(second.box.value, "Start more");
+    assert.equal(second.sends.length, 0);
 });

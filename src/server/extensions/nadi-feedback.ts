@@ -62,7 +62,7 @@ export default function feedbackExtension(host: NadiHost, web: ExtensionWeb) {
             defineTool({
                 name: NAME,
                 description:
-                    "File tool failures, unattended env/credential/silent blockers, or owner-requested feedback in private turns.",
+                    "File tool failures, unattended env/credential/silent blockers, or owner-requested feedback in private turns. Use one canonical tool name or scope per report, never a comma-separated list. Omit both attachRecentFailure and callId for manual/env reports or if that exact tool has not failed earlier in this session.",
                 callers: ["model", "tools"],
                 replay: "unsafe",
                 parameters,

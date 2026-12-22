@@ -1,7 +1,7 @@
 #!/bin/sh
 # A stand-in for `claude -p` in Om's Claude Code provider tests: it answers --version as Claude Code does, and a
 # request (one stream-json message on stdin) with stream-json lines ending in a result. The first turn calls bash; once
-# a tool result is in the conversation, it answers with the result's last line. "slow" takes 30 s (to be stopped);
+# a tool result is in the conversation, it answers with the result's last line. "slow" takes 30 s (to be stopped); "in pieces" exits only once a file "may-exit" is there, and leaves "exited";
 # "fail please" fails; "as your own" calls Bash as its own tool, as Claude does, hears Claude Code refuse it, and gives
 # up only 30 s later (by then the call should have been taken). It records its arguments, folder, environment, and input for the test to read,
 # and in calls.txt a line for each request: whether it began a session, resumed one or kept none, the session's id, and
@@ -40,6 +40,15 @@ case "$input" in
   *"Tool result for call"*)
     last=$(printf '%s' "$input" | sed 's/.*from-bash.*/from-bash/' | tail -c 200)
     echo '{"type":"result","is_error":false,'"$used"',"structured_output":{"text":"bash said: from-bash","tool_calls":[]}}' ;;
+  *"in pieces"*)
+    # A refused structured answer, then the real one, its line and its "ö" cut in two; it exits once told to.
+    echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"preamble"}]}}'
+    echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"StructuredOutput","input":{"text":"dropped"}}]}}'
+    echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"Output does not match required schema"}]}}'
+    printf '{"type":"result","is_error":false,'"$used"',"structured_output":{"text":"w\303'; sleep 0.2
+    printf '\266rld\\nend ","tool_calls":[{"name":"bash","arguments":{"command":"ls"}}]}}\n'
+    for _ in $(seq 100); do [ -e "$dir/may-exit" ] && break; sleep 0.1; done
+    : > "$dir/exited" ;;
   *"two requests"*)
     echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Thinking."}],"usage":{"input_tokens":10,"cache_read_input_tokens":5000,"cache_creation_input_tokens":1000,"output_tokens":50}}}'
     echo '{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":5,"cache_read_input_tokens":6000,"cache_creation_input_tokens":100,"output_tokens":30}}}'

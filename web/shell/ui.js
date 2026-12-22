@@ -546,35 +546,39 @@ DOMPurify.addHook("afterSanitizeAttributes", (node) => {
 });
 
 const markdownCache = new Map();
+const MD_MAX = 500;
+const MD_MAX_CHARS = 8_000_000;
+let mdChars = 0;
 
-const MARKDOWN_CACHE = 500;
-
-/**
- * Markdown as sanitized parts (`partsOf`). Cached, least recently used out first: a transcript renders its rows in
- * order, and evicting the oldest insert would miss on every row once a thread outgrew the cache. Text still changing
- * (`cache` false) is not kept, and its long code blocks are not folded while they grow. With `breaks`, a single line
- * break is a new line rather than a space.
- */
+/** Sanitized parts (`partsOf`), LRU-capped by count and chars; growing (`cache: false`) text is not cached. */
 function markdownParts(text, settings) {
-    const { conversationId, base, breaks, interactive, cache } = settings;
-    const key = `${markdownRevision()}\u0000${conversationId ?? ""}\u0000${base ?? ""}\u0000${breaks ? "br" : ""}\u0000${interactive ? "i" : "s"}\u0000${text}`;
-    let out = markdownCache.get(key);
+    const key = `${markdownRevision()}\u0000${settings.conversationId ?? ""}\u0000${settings.base ?? ""}\u0000${settings.breaks ? "br" : ""}\u0000${settings.interactive ? "i" : "s"}\u0000${text}`;
+    const hit = markdownCache.get(key);
 
-    if (out !== undefined) {
+    if (hit !== undefined) {
         markdownCache.delete(key);
-        markdownCache.set(key, out);
+        markdownCache.set(key, hit);
 
-        return out;
+        return hit.parts;
     }
 
-    out = renderParts(fencePage(text), settings);
+    const out = renderParts(fencePage(text), settings);
+    const chars = settings.cache
+        ? out.reduce((n, p) => n + (p.html?.length ?? 0) + (p.source?.length ?? 0), key.length)
+        : 0;
 
-    if (cache) {
-        if (markdownCache.size >= MARKDOWN_CACHE) {
-            markdownCache.delete(markdownCache.keys().next().value);
+    if (chars > 0 && chars <= MD_MAX_CHARS) {
+        for (const [old, entry] of markdownCache) {
+            if (markdownCache.size < MD_MAX && mdChars + chars <= MD_MAX_CHARS) {
+                break;
+            }
+
+            mdChars -= entry.chars;
+            markdownCache.delete(old);
         }
 
-        markdownCache.set(key, out);
+        markdownCache.set(key, { parts: out, chars });
+        mdChars += chars;
     }
 
     return out;
@@ -686,32 +690,28 @@ function htmlFenceLanguage(token) {
     return !fenceFor(lang) && richKind(lang, token.text) === "html" ? lang : null;
 }
 
-/** Separate HTML fences using the lexer, never attributes found in untrusted rendered markup. */
-function inlineHtmlParts(text, settings) {
-    const { breaks, cache } = settings;
-    // Keep the existing whole-page preview for an explicitly ended page, but never invent a close while streaming.
-    const source = cache && /<\/html>\s*$/i.test(text) ? fencePage(text) : text;
+const HTML_FENCE =
+    /^ {0,3}(?:`{3,}|~{3,})[ \t]*(?:(?:html|htm|xhtml)(?=\s|$)|\r?\n\s*(?:<!doctype html|<html[\s>]))/im;
 
-    if (!/^ {0,3}(?:`{3,}|~{3,})/m.test(source)) {
+function inlineHtmlParts(text, settings) {
+    const source = settings.cache && /<\/html>\s*$/i.test(text) ? fencePage(text) : text;
+
+    if (!HTML_FENCE.test(source)) {
         return null;
     }
 
     let tokens;
 
     try {
-        tokens = marked.lexer(source, { ...marked.defaults, breaks });
+        tokens = marked.lexer(source, { ...marked.defaults, breaks: settings.breaks });
     } catch (error) {
         return plainParts(source, error);
     }
 
     const parts = [];
     let from = 0;
-
-    const rest = (end) => {
-        if (from < end) {
-            parts.push(...renderParts(source, settings, tokens.slice(from, end)));
-        }
-    };
+    const rest = (end) =>
+        from < end && parts.push(...renderParts(source, settings, tokens.slice(from, end)));
 
     for (const [index, token] of tokens.entries()) {
         const lang = htmlFenceLanguage(token);
@@ -721,8 +721,7 @@ function inlineHtmlParts(text, settings) {
         }
 
         rest(index);
-        // A delimiter at a live end of line is provisional until the newline arrives.
-        const stable = cache || index < tokens.length - 1 || token.raw.endsWith("\n");
+        const stable = settings.cache || index < tokens.length - 1 || token.raw.endsWith("\n");
 
         parts.push({
             kind: "html",
@@ -1468,6 +1467,7 @@ const ICONS = {
     mic: "M12 3a3 3 0 00-3 3v6a3 3 0 006 0V6a3 3 0 00-3-3zM19 11a7 7 0 01-14 0M12 18v3",
     clip: "M21 11.5l-8.6 8.6a5 5 0 01-7.1-7.1l8.6-8.6a3.3 3.3 0 014.7 4.7l-8.6 8.6a1.7 1.7 0 01-2.4-2.4l7.9-7.9",
     plus: "M12 5v14M5 12h14",
+    shelf: "M5 5a2 2 0 012-2h10a2 2 0 012 2v14a2 2 0 01-2 2H7a2 2 0 01-2-2V5zM9 3v7l2.5-1.8L14 10V3M9 15h6",
     artifact: "M4 5h16v14H4zM4 9h16M8 5v4",
     folder: "M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z",
     file: "M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8zM14 3v5h5",
@@ -1555,6 +1555,7 @@ const ICONS = {
     calendar:
         "M4 6a2 2 0 012-2h12a2 2 0 012 2v12a2 2 0 01-2 2H6a2 2 0 01-2-2zM16 2v4M8 2v4M4 10h16",
     bolt: "M13 2L4 14h7l-1 8 9-12h-7z",
+    radar: "M19.07 4.93a10 10 0 100 14.14M15.54 8.46a5 5 0 100 7.07M12 12l6-6M12 12h.01",
 };
 
 /** How far each key scrolls a sheet's body, by its height. */
@@ -1913,8 +1914,8 @@ export class Boundary extends Component {
     }
 }
 
-/** The parts of the store a streaming answer changes several times a second: the open conversation's, and PiP's. */
-const VIEWS = new Set(["view", "pipView"]);
+/** The parts of the store a streaming answer changes several times a second: the open conversation's, and side panes'. */
+const VIEWS = new Set(["view", "rooms"]);
 
 /**
  * Whether the store changed between two states only in the views (`VIEWS`). Nothing changed at all is no: `store.set({})`

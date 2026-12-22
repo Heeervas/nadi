@@ -1,6 +1,28 @@
-# Copyable bot-home AGENTS.md
+# Copyable bot-home micro-templates (`AGENTS.md` & `GOALS.md`)
 
-Copy the block when setting up a home you are authorized to edit. Fill in the placeholders, name only the locations this bot actually uses, and omit anything that does not apply. If the home already has an `AGENTS.md`, keep its instructions and propose the smallest useful addition instead of replacing it.
+Nadi loads `AGENTS.md` and non-empty `GOALS.md` from a bot's workspace root. Keep both tiny to protect prompt tokens; omit sections that do not apply. If `AGENTS.md` already exists, keep its instructions and propose the smallest addition instead of replacing it.
+
+## Minimal `AGENTS.md` (starter)
+
+```markdown
+# <Bot role>
+
+Own: <responsibilities and folders this bot maintains>.
+Refer to: <authoritative external systems; never duplicate>.
+Boundaries: <what requires owner approval; keep drafts in outbox/>.
+```
+
+## Minimal `GOALS.md` (create lazily when a multi-day goal arises)
+
+```markdown
+# Goals
+
+<!-- Multi-day owner outcomes only. Max 5-8 active; prune done/abandoned >14d; never create a polling routine per goal. -->
+
+- [active] <goal title> | outcome: <desired result> | done when: <criterion> | state: <current state> | next: <next step> | updated: <YYYY-MM-DD>
+```
+
+## Expanded `AGENTS.md` (when a bot uses multiple folders)
 
 ```markdown
 # <Bot role>

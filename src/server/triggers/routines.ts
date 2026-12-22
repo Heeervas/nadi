@@ -34,8 +34,9 @@ import { snippet } from "../sessions/records/projection.ts";
 import { admittedUnsettled, archiveRoutineHome, SCHEDULED_PREFIX } from "./schedules.ts";
 import { parseRoutineModel, validateRoutineModel, type RoutineModel } from "./routine-model.ts";
 import { chosenChat, ownerDeliveryView, parseRunIn, refusedChat } from "./routine-delivery.ts";
-import { routineModelPin } from "./routine-run.ts";
+import { indexRunChats, routineModelPin, type RunChats, runChatsOf } from "./routine-run.ts";
 import { describeRepeat, parseWhen, type Repeat } from "../runtime/when.ts";
+import { skipView } from "./schedule-skip.ts";
 import { skippedAs, upcomingTimes } from "./schedule-timing.ts";
 
 const ATTEMPT_RE = /^[\w-]{1,128}$/;
@@ -54,6 +55,7 @@ export type RoutineScheduleView = {
     by?: string;
     skipped?: number;
     skippedAt?: number;
+    skipReason?: string;
     admissionError?: string;
     gate?: string;
     gateLog?: GateLogEntry[];
@@ -152,9 +154,7 @@ export function ownerScheduleView(schedule: Schedule): RoutineScheduleView {
         runs: schedule.runs,
         ...(schedule.every === undefined ? {} : { repeat: describeRepeat(schedule.every) }),
         ...(schedule.by === undefined ? {} : { by: schedule.by }),
-        ...(schedule.skipped === undefined
-            ? {}
-            : { skipped: schedule.skipped, skippedAt: schedule.skippedAt }),
+        ...skipView(schedule),
         ...(schedule.admissionError === undefined
             ? {}
             : { admissionError: schedule.admissionError }),
@@ -1166,37 +1166,6 @@ function deliveryFields(
     };
 }
 
-const LATEST_RUN_CHATS = 5;
-
-function runChatsOf(
-    catalogue: Readonly<Record<string, SessionMeta>>,
-    home: string,
-    schedule: Schedule,
-) {
-    const runChats = Object.entries(catalogue)
-        .filter(
-            ([, meta]) =>
-                meta.routineRun?.home === Number(home) &&
-                meta.routineRun.schedule === schedule.id &&
-                meta.routineRun.admitted === true &&
-                // A run settled quietly left an empty chat, archived (`Schedules.quietEnded`): nothing to open.
-                !(meta.routineQuiet !== undefined && chatIsArchived(meta)),
-        )
-        .sort(([aId, a], [bId, b]) => b.createdAt - a.createdAt || Number(bId) - Number(aId))
-        .slice(0, LATEST_RUN_CHATS)
-        .map(([id, meta]) => ({
-            sessionId: Number(id),
-            title: meta.title ?? "Run",
-            createdAt: meta.createdAt,
-            ...(meta.archived === true ? { archived: true as const } : {}),
-        }));
-
-    return {
-        ...(schedule.perRun === undefined ? {} : { perRun: true as const }),
-        ...(runChats.length === 0 ? {} : { runChats }),
-    };
-}
-
 function routineSpent(app: NadiApp, home: ConversationId, budget: RoutineBudget): number {
     const total = app.spend.routineTotal(home);
 
@@ -1218,10 +1187,11 @@ function routineHoldFields(app: NadiApp, chat: ConversationId, schedule: Schedul
 function cronRoutineRow(
     app: NadiApp,
     catalogue: Readonly<Record<string, SessionMeta>>,
+    runChats: RunChats,
     idStr: string,
-    meta: SessionMeta,
     schedule: Schedule,
 ): CronRoutineRow {
+    const meta = catalogue[idStr]!;
     const conversationId = Number(idStr) as unknown as ConversationId;
     const anchor =
         meta.profileSession === undefined
@@ -1252,7 +1222,7 @@ function cronRoutineRow(
         runs: schedule.runs,
         gate: schedule.gate,
         ...deliveryFields(app, schedule),
-        ...runChatsOf(catalogue, idStr, schedule),
+        ...runChatsOf(runChats, idStr, schedule),
         ...(budget === undefined
             ? {}
             : { budget, spent: routineSpent(app, conversationId, budget) }),
@@ -1490,13 +1460,18 @@ export async function editRoutine(
     return ownerScheduleView(saved);
 }
 
-/** Same owner and catalogue rules for the sidebar and the timed calendar. */
-export async function* routineSchedules(app: NadiApp, user: User) {
+/** Same owner and catalogue rules for the sidebar, the timed calendar and, with `only`, one session's page. */
+export async function* routineSchedules(app: NadiApp, user: User, only?: ConversationId) {
     unscopedOwner(app, user);
     const catalogue = app.sessionCatalogue();
+    const runChats = indexRunChats(catalogue);
 
     for (const [idStr, meta] of Object.entries(catalogue)) {
         const conversationId = Number(idStr) as unknown as ConversationId;
+
+        if ((only ?? conversationId) !== conversationId || !app.mayHaveSchedules(conversationId)) {
+            continue;
+        }
 
         for (const schedule of await app.schedules.list(conversationId)) {
             if (
@@ -1508,17 +1483,39 @@ export async function* routineSchedules(app: NadiApp, user: User) {
                     schedule.finished === undefined &&
                     schedule.times !== 0)
             ) {
-                yield { row: cronRoutineRow(app, catalogue, idStr, meta, schedule), schedule };
+                yield { row: cronRoutineRow(app, catalogue, runChats, idStr, schedule), schedule };
             }
         }
     }
+}
+
+/** What the owner's pages add to a routine's row, beyond what every reader of the list gets. */
+type OwnerFields = (row: CronRoutineRow, schedule: Schedule) => Promise<void>;
+
+/** Owner-only: one routine, as its row in `listRoutines`; without `scheduleId`, the routine that `home` is for. */
+export async function readRoutine(
+    app: NadiApp,
+    user: User,
+    routine: { home: ConversationId; scheduleId?: string },
+    ownerFields: OwnerFields,
+): Promise<CronRoutineRow> {
+    for await (const { row, schedule } of routineSchedules(app, user, routine.home)) {
+        if (row.routine && (routine.scheduleId ?? row.scheduleId) === row.scheduleId) {
+            Object.assign(row, ownerTimingFields(schedule));
+            await ownerFields(row, schedule);
+
+            return row;
+        }
+    }
+
+    throw new HttpError(404, "No such routine");
 }
 
 /** Owner-only: Cron routines, upcoming in-session Schedules, and Hooks summary for the sidebar Routines section. */
 export async function listRoutines(
     app: NadiApp,
     user: User,
-    ownerFields?: (row: CronRoutineRow, schedule: Schedule) => Promise<void>,
+    ownerFields?: OwnerFields,
 ): Promise<RoutinesListResponse> {
     const actor = unscopedOwner(app, user);
     const cron: CronRoutineRow[] = [];

@@ -22,6 +22,13 @@ import {
 } from "../../subagents/subagents.js";
 import { useConversation } from "../stream/conversation-view.js";
 import { api, attempt, canSteer, navigate, notify, openTool, store } from "../stream/store.js";
+import {
+    groupLineageSignature,
+    hasGroupLineageNodes,
+    hasLineageInput,
+    hasShapedRelations,
+    sessionLineageSignature,
+} from "./lineage-key.js";
 import { fromServer } from "./seen.js";
 import { sessionMark } from "./session-state.js";
 import {
@@ -1602,30 +1609,6 @@ export function GroupRoomStrip() {
     </div>`;
 }
 
-/** Receipt and subagent changes invalidate the tree for the open chat. */
-function sessionLineageSignature(delegations, agents, sessionsRevision, open) {
-    const delegationSig = delegations
-        .map((d) => `${d.id}:${d.state}:${d.status}:${d.reviewPending ? "r" : ""}`)
-        .join(",");
-    const subagentSig = agents
-        .map((a) =>
-            [
-                a.conversationId,
-                a.busy,
-                a.reporting,
-                a.failed,
-                a.stopped,
-                a.hidden,
-                a.dealt,
-                a.askedAt,
-                a.answeredAt,
-            ].join(":"),
-        )
-        .join(",");
-
-    return `${delegationSig}|${subagentSig}|${sessionsRevision}|${open ? "open" : "closed"}`;
-}
-
 function useLineageOpen(conversationId, main, subagentsOpen) {
     const [openedId, setOpenedId] = useState(null);
     const open =
@@ -1661,10 +1644,22 @@ function onlyFinishedSubagents(root, conversationId, tree, overflow) {
 
 const spendOf = (here, view) => (here ? view.conversation?.spend : undefined);
 
+const emptyTree = (conversationId) => ({
+    currentId: conversationId,
+    root: {
+        id: conversationId,
+        nodeKey: `session:${conversationId}`,
+        edge: "root",
+        state: "idle",
+        children: [],
+    },
+    counts: {},
+});
+
 /** A 1:1 chat's bar: its lineage, hand-offs and subagents. The top bar's count of working subagents unfolds it. */
 export function LinkedSessions() {
     const { id: conversationId, view, main } = useConversation();
-    const { sessions, sessionsLoaded, sessionsRevision, subagentsOpen } = store.state;
+    const { sessions, sessionsLoaded, subagentsOpen } = store.state;
     const [, setAwayTick] = useState(0);
     const here = view.conversation?.id === conversationId;
     const delegations = here ? (view.delegations ?? []) : [];
@@ -1676,10 +1671,19 @@ export function LinkedSessions() {
             : null;
     const [fetched, refresh, failed] = useLineage(
         path,
-        sessionLineageSignature(delegations, agents, sessionsRevision, open),
+        sessionLineageSignature({
+            path,
+            conversationId,
+            view,
+            here,
+            delegations,
+            agents,
+            sessions,
+            open,
+        }),
     );
 
-    if (path === null) {
+    if (path === null || !hasLineageInput(fetched, conversationId, agents, delegations)) {
         return null;
     }
 
@@ -1687,28 +1691,11 @@ export function LinkedSessions() {
     const loaded = fetched !== null && fetched.currentId === conversationId;
     // Work runs and its lineage cannot be read: Retry, as the tasks' Stop come only with it.
     const unavailable = failed && !loaded && (delegations.length > 0 || agents.length > 0);
-    const tree = loaded
-        ? fetched
-        : {
-              currentId: conversationId,
-              root: {
-                  id: conversationId,
-                  nodeKey: `session:${conversationId}`,
-                  edge: "root",
-                  state: "idle",
-                  children: [],
-              },
-              counts: {},
-          };
+    const tree = loaded ? fetched : emptyTree(conversationId);
     const shaped = shape({ tree, currentId: conversationId, agents, away, sessions, delegations });
     const { root, overflow } = shaped;
-    const relations =
-        root.id !== conversationId ||
-        root.children.length > 0 ||
-        tree.hiddenParent === true ||
-        overflow.length > 0;
 
-    if (!relations) {
+    if (!hasShapedRelations(root, conversationId, tree, overflow)) {
         return unavailable ? html`<${LineageUnavailable} onRetry=${refresh} />` : null;
     }
 
@@ -1736,14 +1723,12 @@ export function LinkedSessions() {
 
 /** A Group's bar, under its head: what its rooms handed out, their subagents and Host runs, nested, with Stop. */
 export function GroupLineageBar({ group, onRefresh }) {
-    const { groupsRevision, sessions } = store.state;
+    const { sessions } = store.state;
     const [open, setOpen] = useState(false);
-    const tasksSig = (group?.tasks ?? []).map((task) => `${task.id}:${task.state}`).join(",");
-    const liveSig = (group?.live ?? []).map((row) => `${row.botId}:${row.messageId}`).join(",");
     const path = group?.id ? `groups/${group.id}/lineage` : null;
     const [tree, refresh, failed] = useLineage(
         path,
-        `${tasksSig}|${liveSig}|${groupsRevision}|${open ? "open" : "closed"}`,
+        groupLineageSignature({ group, sessions, open }),
     );
 
     useEffect(() => setOpen(false), [group?.id]);
@@ -1755,6 +1740,10 @@ export function GroupLineageBar({ group, onRefresh }) {
         return failed && active
             ? html`<${LineageUnavailable} group=${true} onRetry=${refresh} />`
             : null;
+    }
+
+    if (!hasGroupLineageNodes(tree)) {
+        return null;
     }
 
     const shaped = shape({ tree, currentId: undefined, sessions });

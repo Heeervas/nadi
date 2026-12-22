@@ -315,6 +315,7 @@ test("a session lists them as /skill: commands and in its system prompt", async 
             "everywhere",
             "here",
             "om",
+            "radar-design",
             "skill-optimizer",
             "source-backed-research",
             "systematic-debugging",

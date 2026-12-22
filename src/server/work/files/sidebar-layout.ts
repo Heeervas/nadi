@@ -19,6 +19,17 @@ const fields = (value: Record<string, unknown>, names: string[]) =>
     Object.keys(value).length === names.length && names.every((name) => Object.hasOwn(value, name));
 const id = (value: unknown) =>
     typeof value === "string" && /^[\w.:-]{1,128}$/.test(value) && !reserved.has(value);
+
+const routineKey = (value: unknown) => {
+    if (typeof value !== "string") {
+        return false;
+    }
+
+    const at = value.indexOf(":");
+
+    return at > 0 && /^[1-9]\d{0,11}$/.test(value.slice(0, at)) && id(value.slice(at + 1));
+};
+
 const keys = (value: unknown, prefixes: string[]) =>
     list(
         value,
@@ -46,11 +57,18 @@ function folder(value: unknown) {
     );
 }
 
-function validExtras({ unread, collapsedBots }: Record<string, unknown>) {
+function validExtras({
+    unread,
+    collapsedBots,
+    pinnedRoutines,
+    pinnedPulses,
+}: Record<string, unknown>) {
     return (
         (unread === undefined || sessions(unread)) &&
         (collapsedBots === undefined ||
-            list(collapsedBots, (key) => typeof key === "string" && id(key.replace(/^!/, ""))))
+            list(collapsedBots, (key) => typeof key === "string" && id(key.replace(/^!/, "")))) &&
+        (pinnedRoutines === undefined || list(pinnedRoutines, routineKey, 128)) &&
+        (pinnedPulses === undefined || list(pinnedPulses, id, 128))
     );
 }
 
@@ -65,7 +83,9 @@ function validLayout(value: unknown): value is SidebarState {
             "topOrder",
             "botOrder",
             "sessionPins",
-            ...["unread", "collapsedBots"].filter((key) => Object.hasOwn(value, key)),
+            ...["unread", "collapsedBots", "pinnedRoutines", "pinnedPulses"].filter((key) =>
+                Object.hasOwn(value, key),
+            ),
         ]) &&
         Buffer.byteLength(JSON.stringify(value)) <= MAX_LAYOUT_BYTES &&
         items(value.pinned) &&

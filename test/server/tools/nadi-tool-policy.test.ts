@@ -27,7 +27,11 @@ import {
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { after, before, test, type TestContext } from "node:test";
+import type { Model, TranscriptContext } from "@earendil-works/pi-ai";
+import { streamSimple } from "@earendil-works/pi-ai/api/openai-responses";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { installSharedPromptCache } from "../../../src/server/models/providers/shared-prompt-cache.ts";
+import { ownRequest, requestFor } from "../../../src/server/sessions/submissions/requests.ts";
 import { AgentDoc, type ConversationId, type TaskId } from "@earendil-works/pi-durable";
 import {
     BotPoliciesDoc,
@@ -294,6 +298,7 @@ const BUILT_IN_SKILLS = [
     "agent-team-orchestration",
     "channel-copywriting",
     "code-review-and-change-brief",
+    "radar-design",
     "skill-optimizer",
     "source-backed-research",
     "systematic-debugging",
@@ -710,6 +715,7 @@ test("a mixed Save writes nadi: only; existing owner chats follow tools but keep
         "channel-copywriting",
         "code-review-and-change-brief",
         "om",
+        "radar-design",
         "skill-optimizer",
         "source-backed-research",
         "systematic-debugging",
@@ -2162,6 +2168,7 @@ test("preview resolves the full follower binding or stays closed", () => {
 });
 
 type CapturedRequest = {
+    transcript: TranscriptContext;
     tag: string;
     tools: string[];
     sections: Record<string, string>;
@@ -2181,10 +2188,20 @@ function upfrontScriptedModel(capturedRequests: CapturedRequest[]) {
         const last = lastText(req);
 
         capturedRequests.push({
+            transcript: req,
             tag: last.text,
             tools: (system?.toolsAdded ?? []).map((each) => each.name),
             sections: system?.sections ?? {},
         });
+
+        if (last.role === "user" && ["warm", "update"].includes(last.text)) {
+            const call =
+                last.text === "warm"
+                    ? fauxToolCall("samsk_add", { kind: "fact", rule: "Automatic write" })
+                    : fauxToolCall("samsk_update", { id: "m-0123456789abcdef", rule: "Change" });
+
+            return fauxAssistantMessage([call], { stopReason: "toolUse" });
+        }
 
         if (last.role === "user" && last.text.startsWith("delegate-to-peer")) {
             return fauxAssistantMessage(
@@ -2218,7 +2235,7 @@ function upfrontScriptedModel(capturedRequests: CapturedRequest[]) {
     });
 }
 
-async function setupUpfrontToolsFixture(t: TestContext) {
+async function setupUpfrontToolsFixture(t: TestContext, modelId = "faux-1") {
     const data = mkdtempSync(join(root, "upfront-tools-"));
     const capturedRequests: CapturedRequest[] = [];
     const fx = await openApp(upfrontScriptedModel(capturedRequests), data);
@@ -2226,7 +2243,7 @@ async function setupUpfrontToolsFixture(t: TestContext) {
     t.after(() => fx.close());
     const me = owner(fx);
 
-    fx.config.lastModel = { provider: "faux", modelId: "faux-1", thinkingLevel: "off" };
+    fx.config.lastModel = { provider: "faux", modelId, thinkingLevel: "off" };
 
     await fx.setExtensionEnabled(me, "nadi-external-history.ts", true);
     await fx.setExtensionEnabled(me, "nadi-feedback.ts", true);
@@ -2261,7 +2278,7 @@ async function setupUpfrontToolsFixture(t: TestContext) {
     });
 
     await fx.toolPolicies.save(me, peerChat, {
-        tools: ["read", "report_feedback"],
+        tools: ["read", "report_feedback", "samsk_add"],
         delegates: "all",
     });
 
@@ -2276,8 +2293,122 @@ async function setupUpfrontToolsFixture(t: TestContext) {
         return capturedRequests.at(-1)!;
     };
 
-    return { fx, me, bot, peer, botChat, capturedRequests, sayTag };
+    const submit = async (requestId: string, content = requestId) => {
+        const chat = await fx.conversation(botChat);
+        const start = capturedRequests.length;
+
+        await (await chat.submit({ type: "input", content, requestId }, context)).wait(context);
+
+        return capturedRequests[start]!;
+    };
+
+    return { fx, me, bot, peer, botChat, capturedRequests, sayTag, submit };
 }
+
+async function routePayload(request: CapturedRequest, midConvo: boolean) {
+    const models = { streamSimple } as Parameters<typeof installSharedPromptCache>[0];
+
+    installSharedPromptCache(models, () => true);
+    const route: Model<"openai-responses"> = {
+        ...scriptedModel().getModel("faux-1")!,
+        api: "openai-responses",
+        provider: "custom-route",
+        reasoning: true,
+        id: "codex/gpt-6.1-luna-282kcontext",
+        baseUrl: "http://127.0.0.1:0/v1",
+        compat: {
+            supportsToolSearch: true,
+            supportsAdditionalTools: true,
+            supportsMidConvoSystemMessages: midConvo,
+            supportsStrictMode: true,
+        },
+    };
+    let body = "";
+
+    await models
+        .streamSimple(route, request.transcript, {
+            apiKey: "test",
+            sessionId: "cache-chat",
+            fetch: async (_url, init) => {
+                body = String(init?.body);
+
+                return new Response(
+                    'data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}\n\n',
+                    {
+                        headers: { "content-type": "text/event-stream" },
+                    },
+                );
+            },
+        })
+        .result();
+
+    return JSON.parse(body) as { input: { role?: string }[]; prompt_cache_key: string };
+}
+
+test("private automatic turns preserve the serialized Route prefix and refuse withheld calls", async (t) => {
+    const chat = await setupUpfrontToolsFixture(t, "faux-native");
+    const direct = await chat.submit(ownRequest(chat.me.id, "owner-cache"));
+    const warm = await chat.submit(requestFor(chat.me.id, `warm-${chat.botChat}-1`), "warm");
+    const ownerWire = await routePayload(direct, true);
+    const autoWire = await routePayload(warm, true);
+    const collapsed = await routePayload(warm, false);
+    const prefix = ownerWire.input.length;
+
+    assert.match(JSON.stringify(ownerWire.input[0]), /samsk_add/);
+    assert.match(ownerWire.prompt_cache_key, /^nw3:/);
+    assert.equal(autoWire.prompt_cache_key, ownerWire.prompt_cache_key);
+    assert.equal(JSON.stringify(autoWire.input.slice(0, prefix)), JSON.stringify(ownerWire.input));
+    assert.match(JSON.stringify(autoWire.input.slice(prefix)), /<turn_limits>.*samsk_add/s);
+    const firstUser = collapsed.input.findIndex((i) => i.role === "user");
+
+    assert.ok(firstUser > 0);
+    assert.match(JSON.stringify(collapsed.input.slice(0, firstUser)), /<turn_limits>.*samsk_add/s);
+    assert.match(chat.capturedRequests.at(-1)!.tag, /Samskara writes reach only/);
+});
+
+test("only private automatic turns keep withheld declarations", async (t) => {
+    const { fx, me, botChat, submit, sayTag, capturedRequests } = await setupUpfrontToolsFixture(t);
+
+    await fx.toolPolicies.save(me, botChat, {
+        tools: ["read", "samsk_add", "samsk_update", "report_feedback"],
+        delegates: [],
+    });
+    const direct = await sayTag(botChat, "written");
+
+    assert.match(direct.sections.turn_limits ?? "", /samsk_update/);
+    assert.ok(!direct.tools.includes("samsk_update"));
+
+    for (const id of [
+        requestFor(me.id, "pulse-1-2"),
+        requestFor(me.id, "summary-2026-12-21"),
+        ownRequest(me.id, "schedule-1-0"),
+    ]) {
+        const auto = await submit(id, "update");
+
+        assert.match(capturedRequests.at(-1)!.tag, /Samskara writes reach only/);
+        assert.match(auto.sections.turn_limits ?? "", /bot_delegate, samsk_add, samsk_update/);
+        assert.ok(auto.tools.includes("samsk_add") && auto.tools.includes("samsk_update"));
+        assert.ok(!auto.tools.includes("bot_delegate"));
+    }
+
+    assert.ok(!(await submit(requestFor("guest", "pulse-1-3"))).tools.includes("samsk_add"));
+    fx.config.addInvite("share", {
+        createdBy: me.id,
+        expiresAt: fx.now() + 60_000,
+        role: "guest",
+        session: String(botChat),
+    });
+    assert.ok(!(await submit(requestFor(me.id, "pulse-1-4"))).tools.includes("samsk_add"));
+    fx.config.removeInvite("share");
+    await fx.harness.commit(async (tx) => {
+        (await tx.doc(SessionsDoc)).items[String(botChat)]!.program = {
+            root: 42 as TaskId,
+            inputHash: "test",
+            grantHash: "test",
+        };
+    }, context);
+    assert.ok(!(await submit(requestFor(me.id, "pulse-1-5"))).tools.includes("samsk_add"));
+});
 
 test("upfront tool availability filters direct and Codemode catalogs and emits turn_limits only when withheld", async (t) => {
     const { fx, me, bot, peer, botChat, capturedRequests, sayTag } =
@@ -2309,6 +2440,8 @@ test("upfront tool availability filters direct and Codemode catalogs and emits t
     const delegatedReq = capturedRequests.find((r) => r.tag.includes("delegated-rf-check"))!;
 
     assert.ok(delegatedReq.tools.includes("report_feedback"));
+    assert.match(delegatedReq.sections.turn_limits ?? "", /samsk_add/);
+    assert.ok(!delegatedReq.tools.includes("samsk_add"));
 
     const group = await fx.groups.create(me, {
         name: "Upfront Group",
@@ -2321,6 +2454,8 @@ test("upfront tool availability filters direct and Codemode catalogs and emits t
 
     assert.ok(groupReq.tools.includes("bot_delegate"));
     assert.ok(groupReq.tools.includes("report_feedback"));
+    assert.match(groupReq.sections.turn_limits ?? "", /samsk_add/);
+    assert.ok(!groupReq.tools.includes("samsk_add"));
 
     // 3. Subagent withholds bot_delegate, report_feedback, external_history_* in beforeRequest + turn_limits.
     await sayTag(botChat, "spawn-subagent");
@@ -2354,7 +2489,9 @@ test("upfront tool availability filters direct and Codemode catalogs and emits t
     assert.ok(!shared.tools.includes("background"));
     assert.doesNotMatch(shared.sections.codemode ?? "", /external_history_search/);
     assert.doesNotMatch(shared.sections.codemode ?? "", /samsk_context/);
-    assert.match(shared.sections.turn_limits ?? "", /Unavailable in this turn or chat:/);
+    const warning = /Unavailable in this turn \(do not call — calls will be refused\):/;
+
+    assert.match(shared.sections.turn_limits ?? "", warning);
     assert.match(shared.sections.turn_limits ?? "", /external_history_search/);
     assert.match(shared.sections.turn_limits ?? "", /report_feedback/);
     assert.match(shared.sections.turn_limits ?? "", /samsk_context/);

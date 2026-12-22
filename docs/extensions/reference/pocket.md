@@ -348,6 +348,26 @@ Since 0.16.0 · Stable
 
 Open a positive integer conversation id through normal app navigation. This closes the extension page and keeps normal Back behavior. Sheets close when changing conversations; call `nadi.closeSheet()` first to close your own sheet even when that conversation is already open. The server still checks access; an id grants no access. Invalid ids throw. Use a bound start's `session` or a human list item's `conversationId`, not a private app URL.
 
+### `prefillComposer`
+
+```ts
+prefillComposer(id: number | string, text: string): void;
+```
+
+Since 0.32.0 · Experimental
+
+Open a conversation, as `openConversation` does, with `text` added to that conversation's own message box: after the draft already there, on a new line, and in no other conversation's box. The person reads it and sends it or not; nothing is sent. Into an empty box, text that starts with `/` or `!` (a command there) goes in quoted (`> /…`), as an ordinary message. Invalid ids, and text that is empty or longer than 4,000 characters, throw.
+
+### `openArtifact`
+
+```ts
+openArtifact(target: { conversationId: number; id: string; version?: number }): boolean;
+```
+
+Since 0.30.0 · Stable
+
+Open an artifact's viewer, as a link to it in a chat does: the conversation that holds it, its id and, optionally, a version (the latest without one). The server still checks access; a reference grants none. It returns `false` and opens nothing when the conversation is not a positive integer, the id is not an artifact id, or the version is not a positive integer.
+
 ## Routes and events
 
 ### `api`
@@ -466,6 +486,16 @@ Since 0.29.0 · Stable
 
 Registers a memory engine panel shown in Settings → Memory and the conversation ⋯ → Memory sheet. Provide `renderSettings`, `renderConversation`, or both; each gets `{ mode, conversationId, close }`. When one memory engine is active it renders directly; when two or more are active the app shows tabs. See [`MemoryPanelSpec`](#memorypanelspec) and [`MemoryPanelProps`](#memorypanelprops).
 
+### `sessionCards`
+
+```ts
+sessionCards(spec: SessionCardsSpec): Added<SessionCardsSpec>;
+```
+
+Since 0.31.0 · Experimental
+
+Draws a chat's cards in its Session shelf's Cards tab, for the owner. The component gets [`SessionCardsProps`](#sessioncardsprops); the first module's to add one shows, and without one the tab says the cards are unavailable. See [`SessionCardsSpec`](#sessioncardsspec).
+
 ### `fence`
 
 ```ts
@@ -495,6 +525,16 @@ toolCall<A = Record<string, unknown>>(spec: ToolCallSpec<A>): { remove(): void }
 Since 0.14.0 · Stable
 
 Sets how the calls of one of the module's own tools show in transcripts and peek tiles. Without it, a call shows as the tool's name, with its arguments as JSON. It goes with the version that added it. See [`ToolCallSpec`](#toolcallspec). [How tool calls show](../session/tool-calls.md) tells you more.
+
+### `toolCard`
+
+```ts
+toolCard<A = Record<string, unknown>>(spec: ToolCardSpec<A>): { remove(): void };
+```
+
+Since 0.30.0 · Experimental
+
+Draws a card under each call of one of the module's own tools that ended well, outside the folded group of calls. It goes with the version that added it. See [`ToolCardSpec`](#toolcardspec) and [Cards under calls](../session/tool-calls.md#cards-under-calls).
 
 ## Opening and closing
 
@@ -791,6 +831,32 @@ Since 0.16.0 · Stable
 - `title`: the section's heading.
 - `component`: what the section shows in Edit bot → Extensions. If a section save fails, the sheet stays open.
 
+### `SessionCardsSpec`
+
+```ts
+interface SessionCardsSpec {
+    id: string;
+    label: string;
+    component: ComponentType<SessionCardsProps>;
+}
+```
+
+Since 0.31.0 · Experimental
+
+A chat's cards in its Session shelf's Cards tab: its `id` in the module, a `label`, and the `component` the tab shows.
+
+### `SessionCardsProps`
+
+```ts
+interface SessionCardsProps extends PageProps {
+    conversationId: number;
+}
+```
+
+Since 0.31.0 · Experimental
+
+Props passed to the Cards tab's component: the chat's `conversationId`, with `nadi` and `close`.
+
 ### `MemoryPanelSpec`
 
 ```ts
@@ -913,6 +979,35 @@ How the calls of one tool show, from their arguments.
 - `icon`, `iconPath`: the call's icon in peek tiles, as for a rail button.
 
 Each function gets a copy of the call's arguments. What it returns shows as one line of text, never as HTML. When a function throws, or returns something that is not text, the call shows the default way. The browser's console has the error.
+
+### `ToolCardSpec`
+
+```ts
+interface ToolCardSpec<A = Record<string, unknown>> {
+    tool: string;
+    render: (props: ToolCardProps<A>) => ComponentChildren;
+}
+```
+
+Since 0.30.0 · Experimental
+
+- `tool`: the tool's name, exactly as Pi calls it, one the module's own extensions install. With a server that is too old to list the module's tools, `toolCard` does nothing.
+- `render`: draws the card from [`ToolCardProps`](#toolcardprops), as a Preact component; `null` draws none.
+
+### `ToolCardProps`
+
+```ts
+interface ToolCardProps<A = Record<string, unknown>> {
+    tool: string;
+    call: { id: string; args: A };
+    result: { text: string; details?: unknown };
+    conversationId: number;
+}
+```
+
+Since 0.30.0 · Experimental
+
+Copies of the call and of its result, with the tool's `details`, and the conversation the transcript shows.
 
 ### `CallSummary`
 

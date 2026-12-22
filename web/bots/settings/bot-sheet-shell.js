@@ -6,18 +6,22 @@ import { closeSheet } from "../../sessions/stream/store.js";
 import { botSectionEntries, ExtensionBotSectionItem } from "../../extensions/extension-ui.js";
 import { toggleLocal, toggleLocalBatch } from "./bot-tools.js";
 
-export function useBotSheetClose({ editing, dirty, saving }) {
+export function useBotSheetClose({
+    editing,
+    dirty,
+    saving,
+    question = "Discard unsaved bot edits?",
+}) {
     const guardBack = useContext(SheetInfo)?.guardBack;
     const draft = useRef(null);
 
-    draft.current = { editing, dirty, saving };
+    draft.current = { editing, dirty, saving, question };
     // Sheet's Escape listener stays installed while the draft changes; every close reads the latest draft.
     const canClose = useCallback(() => {
         const state = draft.current;
 
         return (
-            !state.editing ||
-            (!state.saving && (!state.dirty || window.confirm("Discard unsaved bot edits?")))
+            !state.editing || (!state.saving && (!state.dirty || window.confirm(state.question)))
         );
     }, []);
 
@@ -262,7 +266,11 @@ export const BOT_SAVE_FIELDS = {
         hint: "Enter a folder.",
     },
     instructions: { label: "Instructions", selector: ".bot-instructions-row" },
-    model: { label: "Model", selector: ".bot-model-trigger", hint: "Choose an available model." },
+    model: {
+        label: "Model",
+        selector: '[data-part="bot-model"] .bot-model-trigger',
+        hint: "Choose an available model.",
+    },
     thinking: {
         label: "Thinking",
         selector: ".bot-thinking-field button",

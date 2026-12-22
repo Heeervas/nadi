@@ -105,16 +105,13 @@ function formatCheckedAt(checkedAt) {
 }
 
 function stateDiagnostic(snapshot) {
-    const state = snapshot?.state || "unconfigured";
-    const net = snapshot?.appNetwork;
-
-    switch (state) {
+    switch (snapshot?.state) {
         case "detached":
             return {
                 tone: "err",
                 label: "Detached",
                 title: "Computer detached from app network",
-                network: net,
+                network: snapshot.appNetwork,
             };
         case "stopped":
             return {
@@ -128,7 +125,6 @@ function stateDiagnostic(snapshot) {
                 label: "Image outdated",
                 title: "Computer image needs recreation",
             };
-        case "unconfigured":
         default:
             return {
                 tone: "warn",
@@ -148,6 +144,127 @@ function dotTone(slot) {
     }
 
     return "free";
+}
+
+function listenersReady(snapshot) {
+    return (
+        snapshot.state === "ready" &&
+        snapshot.ports.every(
+            (slot) =>
+                !slot.enrolled ||
+                slot.status === "open" ||
+                (slot.deadline !== null && slot.deadline * 1000 <= snapshot.checkedAt),
+        )
+    );
+}
+
+async function waitForApps(api, leaving, onSnapshot) {
+    const signal = AbortSignal.any([leaving, AbortSignal.timeout(20_000)]);
+
+    while (!signal.aborted) {
+        const data = await api("status?fresh=1", undefined, { signal }).catch(() => undefined);
+
+        if (data && !signal.aborted) {
+            onSnapshot(data.snapshot);
+
+            if (listenersReady(data.snapshot)) {
+                return;
+            }
+
+            if (!["ready", "stopped"].includes(data.snapshot.state)) {
+                throw new Error(
+                    "Apps are unavailable. Check the Computer status below, then retry.",
+                );
+            }
+        }
+
+        if (!signal.aborted) {
+            await new Promise((resolve) => setTimeout(resolve, 750));
+        }
+    }
+
+    throw new Error("Apps did not become ready in time. Retry to check their listeners again.");
+}
+
+function useAppsWake({ api, useState, useEffect, useRef }, beforeWake, onSnapshot) {
+    const [recovery, setRecovery] = useState({});
+    const wake = useRef(null);
+
+    async function recover() {
+        if (wake.current) {
+            return;
+        }
+
+        beforeWake();
+        const controller = new AbortController();
+        const { signal } = controller;
+
+        wake.current = controller;
+        setRecovery({ busy: "Starting Computer…" });
+
+        try {
+            await api("start", {}, { signal });
+            signal.throwIfAborted();
+            setRecovery({ busy: "Waiting for apps…" });
+            await waitForApps(api, signal, onSnapshot);
+            signal.throwIfAborted();
+            setRecovery({});
+        } catch (error) {
+            if (!signal.aborted) {
+                setRecovery({
+                    error:
+                        error?.status === 404
+                            ? "Start a Computer bot chat, then refresh Apps. This server cannot start it from here."
+                            : `${error.message || "Could not start Computer."} Check Computer settings if retry fails.`,
+                });
+            }
+        } finally {
+            wake.current = null;
+        }
+    }
+
+    useEffect(() => () => wake.current?.abort(), []);
+
+    return { ...recovery, recover, pending: () => Boolean(wake.current) };
+}
+
+function AppsActions({ html, status, hostOpen, toggleHost, activeHostLabel }) {
+    const { wake, canStart, state, refreshing, fetchStatus, loadError, anyRestarting } = status;
+    const showWake = wake.busy || wake.error || (canStart && state === "stopped");
+
+    return html`
+        <div class="na-hero-actions">
+            ${
+                showWake &&
+                html`<button
+                    type="button"
+                    class="button"
+                    disabled=${Boolean(wake.busy) || anyRestarting}
+                    onClick=${wake.recover}
+                >
+                    ${wake.busy || (wake.error ? "Retry" : "Start Computer")}
+                </button>`
+            }
+            <button
+                type="button"
+                class="button"
+                disabled=${refreshing || Boolean(wake.busy)}
+                onClick=${() => !wake.pending() && fetchStatus(true)}
+            >
+                ${refreshing ? "Refreshing…" : "Refresh"}
+            </button>
+            <button
+                type="button"
+                class="button"
+                aria-expanded=${String(hostOpen)}
+                onClick=${toggleHost}
+            >
+                <span class="na-mono">Host: ${activeHostLabel}</span>
+            </button>
+        </div>
+        ${loadError && html`<p class="na-inline-error" role="alert">${loadError}</p>`}
+        ${wake.error && html`<p class="error" role="alert">${wake.error}</p>`}
+    `;
 }
 
 export default function registerNadiApps(nadi) {
@@ -265,7 +382,7 @@ export default function registerNadiApps(nadi) {
         ></span>`;
     }
 
-    function OfflineBanner({ snapshot }) {
+    function OfflineBanner({ snapshot, canStart }) {
         const diag = stateDiagnostic(snapshot);
 
         return html`<section
@@ -300,8 +417,9 @@ export default function registerNadiApps(nadi) {
                             }
                             ${
                                 snapshot.state === "stopped" &&
-                                html`The shared Computer is currently stopped. Start a Computer bot
-                                chat (or enable always-on Computer) to bring apps up.`
+                                (canStart
+                                    ? "Start Computer to bring enrolled apps up."
+                                    : "Start a Computer bot chat, then refresh this page.")
                             }
                             ${
                                 snapshot.state === "image-outdated" &&
@@ -437,6 +555,7 @@ export default function registerNadiApps(nadi) {
         const [loading, setLoading] = useState(true);
         const [loadError, setLoadError] = useState("");
         const [refreshing, setRefreshing] = useState(false);
+        const [canStart, setCanStart] = useState(false);
 
         const [hostOpen, setHostOpen] = useState(false);
         const [hostDraft, setHostDraft] = useState("");
@@ -449,6 +568,16 @@ export default function registerNadiApps(nadi) {
 
         const mountedRef = useRef(true);
         const activeAbortRef = useRef(null);
+
+        const wake = useAppsWake(
+            nadi,
+            () => {
+                activeAbortRef.current?.abort();
+                setRefreshing(false);
+                setLoadError("");
+            },
+            setSnapshot,
+        );
 
         const fetchStatus = async (fresh = false) => {
             activeAbortRef.current?.abort();
@@ -469,6 +598,7 @@ export default function registerNadiApps(nadi) {
                 }
 
                 setSnapshot(data.snapshot);
+                setCanStart(data.canStart === true);
                 const nextHost = data.settings?.publicHost || "";
 
                 setPublicHost(nextHost);
@@ -493,7 +623,7 @@ export default function registerNadiApps(nadi) {
             fetchStatus(false);
 
             const timer = setInterval(() => {
-                if (document.visibilityState === "visible") {
+                if (document.visibilityState === "visible" && !wake.pending()) {
                     fetchStatus(false);
                 }
             }, AUTO_REFRESH_MS);
@@ -662,26 +792,13 @@ export default function registerNadiApps(nadi) {
                         </div>`
                     }
 
-                    <div class="na-hero-actions">
-                        <button
-                            type="button"
-                            class="button primary small"
-                            disabled=${refreshing}
-                            onClick=${() => fetchStatus(true)}
-                        >
-                            ${refreshing ? "Refreshing..." : "Refresh"}
-                        </button>
-                        <button
-                            type="button"
-                            class="button small"
-                            aria-expanded=${String(hostOpen)}
-                            onClick=${() => setHostOpen((v) => !v)}
-                        >
-                            <span class="na-mono">Host: ${activeHostLabel}</span>
-                        </button>
-                    </div>
-
-                    ${loadError && html`<p class="na-inline-error" role="alert">${loadError}</p>`}
+                    <${AppsActions}
+                        html=${html}
+                        status=${{ wake, canStart, state: snapshot?.state, refreshing, fetchStatus, loadError, anyRestarting }}
+                        hostOpen=${hostOpen}
+                        toggleHost=${() => setHostOpen((v) => !v)}
+                        activeHostLabel=${activeHostLabel}
+                    />
                     ${
                         hostOpen &&
                         html`<form
@@ -744,7 +861,7 @@ export default function registerNadiApps(nadi) {
                 </div>
             </section>
 
-            ${!isReady && html`<${OfflineBanner} snapshot=${snapshot} />`}
+            ${!isReady && html`<${OfflineBanner} snapshot=${snapshot} canStart=${canStart} />`}
             ${
                 !isReady &&
                 html`<section class="na-grid-section" aria-label="App slots 12100 to 12109">

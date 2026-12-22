@@ -7,12 +7,11 @@ import {
     formatBytes,
     html,
     Icon,
-    Sheet,
     SheetBack,
     timeAgo,
     useMatches,
 } from "../../shell/ui.js";
-import { closeSheet, store } from "../stream/store.js";
+import { closeSheet, openShelf, store } from "../stream/store.js";
 import {
     artifactPath,
     artifactVersions,
@@ -47,13 +46,18 @@ function themeQuery() {
     })}`;
 }
 
-export function ArtifactsSheet({ artifacts: supplied, roomId, title = "Artifacts" } = {}) {
-    const artifacts = supplied ?? store.state.view.artifacts ?? [];
+export function updatedAtLabel(at) {
+    const age = timeAgo(at);
+
+    return `updated ${age}${/^[0-9]+[mhd]$/.test(age) ? " ago" : ""}`;
+}
+
+export function ArtifactGrid({ artifacts, roomId }) {
     const items = [...artifacts].sort(
         (a, b) => (b.versions.at(-1)?.createdAt ?? 0) - (a.versions.at(-1)?.createdAt ?? 0),
     );
 
-    return html`<${Sheet} title=${title} onClose=${closeSheet} wide=${true}>
+    return html`
         ${
             items.length === 0 &&
             html`<p class="muted">
@@ -63,15 +67,14 @@ export function ArtifactsSheet({ artifacts: supplied, roomId, title = "Artifacts
         <div class="artifact-grid">
             ${items.map((artifact) =>
                 [...artifact.versions].reverse().map((version) => {
-                    const conversationId =
-                        artifact.roomId ?? roomId ?? store.state.view.conversation?.id;
+                    const conversationId = artifact.roomId ?? roomId;
                     const svg = artifact.type === "svg" && conversationId !== undefined;
                     const metaBits = [
                         artifact.type
                             ? `${artifact.type} v${version.version}`
                             : `v${version.version}`,
                         version.size !== undefined ? formatBytes(version.size) : "",
-                        version.createdAt ? timeAgo(version.createdAt) : "",
+                        version.createdAt ? updatedAtLabel(version.createdAt) : "",
                     ].filter(Boolean);
 
                     return html`<button
@@ -106,8 +109,7 @@ export function ArtifactsSheet({ artifacts: supplied, roomId, title = "Artifacts
                     </button>`;
                 }),
             )}
-        </div>
-    <//>`;
+        </div>`;
 }
 
 function ViewerVersions({ versions, shown, onPick }) {
@@ -165,7 +167,20 @@ function useArtifactVersion(target) {
     return { shown, setShown, pending };
 }
 
-function ArtifactViewer({ target, artifact, phone, expanded, onExpand, onClose }) {
+function ShelfReturn({ destination }) {
+    if (!destination) {
+        return null;
+    }
+
+    return html`<button
+        type="button"
+        class="text-action shelf-return"
+        aria-label="Back to shelf"
+        onClick=${() => openShelf(destination)}
+    >← Shelf</button>`;
+}
+
+function ArtifactViewer({ target, artifact, phone, expanded, onExpand, onClose, shelfReturn }) {
     const { shown, setShown, pending } = useArtifactVersion(target);
     const [nonce, setNonce] = useState(0);
     const { conversationId, id } = target;
@@ -194,6 +209,7 @@ function ArtifactViewer({ target, artifact, phone, expanded, onExpand, onClose }
     return html`<div class="viewer inline">
         <header class="viewer-head">
             ${phone && html`<${ViewerIcon} label="Back" name="back" onClick=${onClose} />`}
+            <${ShelfReturn} destination=${shelfReturn} />
             <div class="viewer-title">
                 <strong>${title}</strong>
                 ${subtitle && html`<span class="muted small">${subtitle}</span>`}
@@ -293,10 +309,11 @@ function panelMetadata(target, artifact) {
 }
 
 /** Sheets supplies history; layout only moves/resizes the wrapper, never the live frame's parent. */
-export function ArtifactPanel({ target, artifact, onClose = closeSheet }) {
+export function ArtifactPanel({ sheet }) {
+    const { target, artifact, shelfReturn } = sheet;
     const ref = useRef(null);
     const back = useContext(SheetBack);
-    const close = back ?? onClose;
+    const close = back ?? closeSheet;
     const phone = useMatches(BOTTOM_SHEETS);
     const [expanded, setExpanded] = useState(false);
     const limit = useDockLimit(ref);
@@ -338,6 +355,7 @@ export function ArtifactPanel({ target, artifact, onClose = closeSheet }) {
             key=${target.opening}
             target=${target}
             artifact=${metadata}
+            shelfReturn=${shelfReturn}
             phone=${phone}
             expanded=${expanded}
             onExpand=${() => setExpanded(!expanded)}

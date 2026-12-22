@@ -133,7 +133,7 @@ _(The screenshots come from a throwaway demo copy with a scripted model; every p
 
 ## Main features
 
-- **Bot teams, Om and starter packs.** **Om** (`~/.agents/agents/om.md`) delegates and does hands-on work; opt-in starter packs (**Skills**, **Developer**, **Marketing**, **Home**) ship curated bots, automatic sidebar folders and 9 built-in skills, and Markdown files in `~/.agents/agents/`, `~/.pi/agent/agents/` or `~/.claude/agents/` sync live.
+- **Bot teams, Om and starter packs.** **Om** (`~/.agents/agents/om.md`) delegates and does hands-on work; opt-in starter packs (**Skills**, **Developer**, **Marketing**, **Home**) ship curated bots, automatic sidebar folders and 10 built-in skills, and Markdown files in `~/.agents/agents/`, `~/.pi/agent/agents/` or `~/.claude/agents/` sync live.
 - **Groups, tracked delegations and subagents.** Run multi-bot **group threads** (select recipients from the `@` menu), tracked **delegations** (`bot_delegate`), async **bot mail**, persistent background **subagents** and linked **Agent Teams**.
 - **Phone-first and durable (Pi Durable).** Every turn, tool call, queue item, schedule and subagent commits to SQLite — restart mid-run and work continues. Built as an installable mobile PWA with swipe gestures, folded tool timelines, Peek tiles, inline diffs, Git worktrees, voice dictation and push notifications.
 - **Host or shared Docker Computer.** Run bots directly in Host folders (`~/Nadi/bots/<name>/`) or inside a shared Linux **Computer** container with an automatic `~/Nadi/computer/` ↔ `/nadi` workspace bind, GUI Desktop, interactive terminals, custom packages and private proxied apps.

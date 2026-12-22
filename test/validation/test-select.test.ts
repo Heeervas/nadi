@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { Minimatch } from "minimatch";
 import { isPrivateCheckout } from "../../scripts/validation/private-checkout.ts";
 import { testCommand } from "../../scripts/validation/run-tests.ts";
+import { coverageSummary, isE2eFile } from "../../scripts/validation/test-classify.ts";
 
 const script = fileURLToPath(new URL("../../scripts/validation/test-select.ts", import.meta.url));
 
@@ -60,7 +61,7 @@ test("keep each source group focused; split new journeys by responsibility", () 
     };
 
     for (const [name, { tests }] of Object.entries(groups)) {
-        const e2e = tests.filter((file) => file.startsWith("test/e2e/"));
+        const e2e = tests.filter(isE2eFile);
 
         assert.ok(
             tests.length > 0 && tests.length <= 18 && e2e.length <= 8,
@@ -295,6 +296,20 @@ test("real test-groups policy closes the four A1 blind spots without triggering 
     }
 });
 
+test("coverage distinguishes E2E from heavy files and reports browser and Docker availability", () => {
+    const files = ["test/e2e/ui.test.ts", "test/server/engine.docker.test.ts", "light.test.ts"];
+    const missing = coverageSummary(files, "scoped", { NADI_BROWSER_PATH: "/nonexistent" });
+    const enabled = coverageSummary(files, "full", {
+        NADI_BROWSER_PATH: process.execPath,
+        NADI_TEST_DOCKER: "docker",
+    });
+
+    assert.match(missing, /mode=scoped selected=3 e2e=1 heavy=2 docker=1/);
+    assert.ok(missing.includes("browser=UNVERIFIED(no-chromium)"));
+    assert.ok(missing.includes("docker=UNVERIFIED(opt-in-unset)"));
+    assert.match(enabled, /browser=chromium docker=enabled/);
+});
+
 test("tiered runner starts the larger file first and returns its failure", (t) => {
     const cwd = mkdtempSync(join(tmpdir(), "nadi-order-"));
     const runner = fileURLToPath(
@@ -316,6 +331,7 @@ test("tiered runner starts the larger file first and returns its failure", (t) =
     });
 
     assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /^\[test-coverage\] mode=scoped selected=2/);
     assert.match(result.stdout, /intentional failure/);
     assert.equal(readFileSync(join(cwd, "order"), "utf8"), "z.cjsa.cjs");
 });

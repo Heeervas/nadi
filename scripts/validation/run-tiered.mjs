@@ -2,15 +2,15 @@
 // server/web/validation files (higher concurrency), both ordered longest-first to shrink tail latency.
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { globSync, readFileSync, statSync } from "node:fs";
+import { globSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import { fixtureTmpdir } from "../tmpdir-check.ts";
+import { coverageSummary, isHeavyFile } from "./test-classify.ts";
 
 process.env.TMPDIR = fixtureTmpdir();
 const ordered = fileURLToPath(new URL("./run-ordered.mjs", import.meta.url));
 
-const CHROME_PATTERN = /\b(?:uiFixture|new Browsers|openBrowser)\b/;
 const SLOW_FIRST = [
     "test/server/runtime/launcher-update.test.ts",
     "test/e2e/tools/nadi-tool-groups-ui.test.ts",
@@ -54,18 +54,6 @@ function parseArgs(argv) {
     }
 
     return { flags, files };
-}
-
-function isHeavy(file) {
-    if (file.startsWith("test/e2e/") || file.endsWith(".docker.test.ts")) {
-        return true;
-    }
-
-    try {
-        return CHROME_PATTERN.test(readFileSync(file, "utf8"));
-    } catch {
-        return false;
-    }
 }
 
 function sortLongestFirst(files) {
@@ -138,19 +126,29 @@ const singlePool =
         (flag) => flag.startsWith("--test-concurrency") || flag === "--experimental-test-coverage",
     );
 
+const { heavy = [], light = [] } = Object.groupBy(files, (file) =>
+    isHeavyFile(file) ? "heavy" : "light",
+);
+
+// The selector reports full runs itself, including when a custom locked runner is used.
+if (process.env.NADI_FULL_COVERAGE_REPORTED !== "1") {
+    const mode = inputFiles.length ? "scoped" : "full";
+    // Expand globs for counts only; leave native runner arguments and pool routing intact.
+    const summary = files.some((file) => file.includes("*"))
+        ? coverageSummary(globSync(files), mode)
+        : coverageSummary(files, mode, process.env, heavy.length);
+
+    console.log(summary);
+}
+
+delete process.env.NADI_FULL_COVERAGE_REPORTED;
+
 if (singlePool || files.length <= 4) {
     const concurrency = explicitConcurrency || "4";
     const { code } = await runPool(files, concurrency, flags, false);
 
     process.exitCode = code;
 } else {
-    const heavy = [];
-    const light = [];
-
-    for (const file of files) {
-        (isHeavy(file) ? heavy : light).push(file);
-    }
-
     const cpus = Math.max(4, availableParallelism());
     // Cap combined workers near physical cores (~cpus/2 + 1) so heavy Chrome E2E tests and light Node
     // suites overlap cleanly without CPU-starving short timing assertions.

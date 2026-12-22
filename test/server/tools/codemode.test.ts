@@ -53,7 +53,10 @@ import createToolSearch from "../../../src/server/extensions/tool-search.ts";
 import { defang } from "../../../src/server/sessions/runs/fence.ts";
 import type { NadiHost } from "../../../src/server/extension-runtime/host.ts";
 import { createHandler } from "../../../src/server/http.ts";
-import { createCodemodeBudgetExtension } from "../../../src/server/nadi/tools/codemode-budget.ts";
+import {
+    createCodemodeBudgetExtension,
+    SCRIPT_CONCURRENCY,
+} from "../../../src/server/nadi/tools/codemode-budget.ts";
 import { Computer } from "../../../src/server/nadi/computer/computer.ts";
 import { Desktop } from "../../../src/server/nadi/computer/access/desktop.ts";
 import { sanitizeToolSchema } from "../../../src/server/nadi/mcp/grants.ts";
@@ -457,6 +460,10 @@ test("discovery and prompt catalogs exclude denied tools and empty namespaces, w
         messages.filter((msg) => msg.role === "system").find((msg) => msg.sections?.codemode)
             ?.sections?.codemode ?? "";
 
+    const { tools } = await runtime.conversation.agent(context);
+    const codemode = tools.find(({ name }) => name === "codemode")!;
+
+    assert.ok(codemode.description.includes(`at most ${SCRIPT_CONCURRENCY} concurrent calls`));
     assert.match(catalog, /batch independent tool calls/);
     assert.match(catalog, /^- examples: examples tools$/m);
     assert.match(catalog, /^### `hidden`$/m);

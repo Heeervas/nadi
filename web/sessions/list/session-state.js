@@ -5,13 +5,14 @@ import {
     collab,
     isUnread,
     navigate,
+    registerWorkspaceAttention,
     sessionUnread,
     setChatReadAt,
     setUnread,
     store,
 } from "../stream/store.js";
 import { finishedUnseen, markSeen } from "./seen.js";
-import { atWork } from "./session-kind.js";
+import { atWork, isDelegation } from "./session-kind.js";
 
 export { atWork };
 
@@ -28,6 +29,24 @@ export const failing = (counts) => (counts.failed ?? 0) - (counts.dealt ?? 0);
 export const failedRun = (session, state = store.state) =>
     session.failed === true && (isUnread(session.id) || finishedUnseen(session, state));
 
+/** A finished unseen run that warrants attention (excludes silent automated delegations). */
+export function unseenResult(session, state = store.state) {
+    if (!session || session.archived || !finishedUnseen(session, state)) {
+        return false;
+    }
+
+    if (
+        isDelegation(session) &&
+        !session.failed &&
+        session.delegationReview !== true &&
+        session.wroteLast !== true
+    ) {
+        return false;
+    }
+
+    return true;
+}
+
 /**
  * Single canonical unread predicate across all three browser-local signals:
  * explicit unread mark, finished-unseen model/script run, or collaborative chat unread.
@@ -39,7 +58,7 @@ export function isSessionUnread(session, state = store.state) {
 
     return (
         isUnread(session.id) ||
-        finishedUnseen(session, state) ||
+        unseenResult(session, state) ||
         (collab() && session.id !== state.conversationId && sessionUnread(session, state))
     );
 }
@@ -105,6 +124,11 @@ export function needsYouCount(sessions = store.state.sessions, state = store.sta
     );
 }
 
+registerWorkspaceAttention(
+    (session, state) =>
+        isSessionHot(session, state.sessions, state) || needOf(session, state) !== null,
+);
+
 const teams = new WeakMap();
 
 /**
@@ -154,7 +178,7 @@ export function stateMark(
 ) {
     const fresh =
         marked ||
-        finishedUnseen(session, state) ||
+        unseenResult(session, state) ||
         (collab() && session.id !== state.conversationId && sessionUnread(session, state));
 
     if (session.waiting) {

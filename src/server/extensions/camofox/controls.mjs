@@ -12,7 +12,11 @@ import { clamp } from "../../browser/viewport.ts";
 
 const expression = (script, ...args) =>
     `(${script})(${args.map((value) => JSON.stringify(value)).join(",")})`;
+const checkedExpression = (script, ...args) =>
+    `(async () => { try { return { ok: true, value: await (${expression(script, ...args)}) }; } catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) }; } })()`;
 const size = (page) => page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+
+export class ControlRejected extends Error {}
 
 const MODIFIER_ONLY = new Set([
     "Shift",
@@ -30,15 +34,25 @@ const ASCII_PRINTABLE = /^[\x21-\x7e]$/;
 /** Last pointer coordinates dispatched per page, avoiding redundant humanized moves. */
 const pointerPos = new WeakMap();
 
+async function evalChecked(page, script, ...args) {
+    const res = await page.evaluate(checkedExpression(script, ...args));
+
+    if (!res?.ok) {
+        throw new ControlRejected(String(res?.error ?? "Control rejected."));
+    }
+
+    return res.value;
+}
+
 async function locate(page, target, enabled = false) {
     if (Number.isFinite(target.x) && Number.isFinite(target.y)) {
         return { x: target.x, y: target.y, label: `the point ${target.x},${target.y}` };
     }
 
-    const point = await page.evaluate(expression(LOCATE_SCRIPT, target));
+    const point = await evalChecked(page, LOCATE_SCRIPT, target);
 
     if (enabled && point.disabled) {
-        throw new Error("The control is disabled; nothing was pressed.");
+        throw new ControlRejected("The control is disabled; nothing was pressed.");
     }
 
     return point;
@@ -281,35 +295,7 @@ async function typeSplitCode(page, evaluate, row, { label, text, append, submit,
     }
 }
 
-async function type(page, { target, text, append, submit, signal }) {
-    const point = target === undefined ? undefined : await locate(page, target, true);
-
-    signal.throwIfAborted();
-
-    if (point !== undefined) {
-        await page.mouse.click(point.x, point.y);
-        pointerPos.set(page, { x: point.x, y: point.y });
-    }
-
-    const label = point?.label ?? "the focused field";
-    const evaluate = (source) => page.evaluate(source);
-    const row = await detectCodeRow(evaluate, text, point !== undefined);
-
-    signal.throwIfAborted();
-
-    if (row.box) {
-        return {
-            label,
-            pageSubmitted: await typeSplitCode(page, evaluate, row, {
-                label,
-                text,
-                append,
-                submit,
-                signal,
-            }),
-        };
-    }
-
+async function typePlain(page, { label, text, append, submit, signal, changed }) {
     if (!append) {
         const selected = await page.evaluate(SELECT_ALL_SCRIPT);
 
@@ -324,7 +310,6 @@ async function type(page, { target, text, append, submit, signal }) {
         }
     }
 
-    const url = page.url();
     const focused = await page.evaluateHandle(() => document.activeElement);
 
     try {
@@ -333,18 +318,110 @@ async function type(page, { target, text, append, submit, signal }) {
             await page.keyboard.insertText(text);
         }
 
-        const unchanged =
-            page.url() === url &&
-            (await focused.evaluate((node) => node === document.activeElement).catch(() => false));
+        if (await changed()) {
+            return submit
+                ? {
+                      label,
+                      pageSubmitted: false,
+                      interrupted: "typing navigated the page before submitting",
+                  }
+                : { label, pageSubmitted: false };
+        }
 
-        if (submit && unchanged) {
+        const stillFocused = await focused
+            .evaluate((node) => node === document.activeElement)
+            .catch(() => false);
+
+        if (submit && stillFocused) {
             signal.throwIfAborted();
             await page.keyboard.press("Enter");
         }
 
-        return { label, pageSubmitted: !unchanged };
+        return { label, pageSubmitted: !stillFocused };
     } finally {
         await focused.dispose();
+    }
+}
+
+async function type(page, { target, text, append, submit, signal }) {
+    const initialUrl = page.url();
+    const initialOrigin = await page.evaluate(() => performance.timeOrigin).catch(() => null);
+    const point = target === undefined ? undefined : await locate(page, target, true);
+
+    signal.throwIfAborted();
+    let navigated = false;
+
+    const onNav = (frame) => {
+        navigated ||= frame === page.mainFrame();
+    };
+
+    page.on("framenavigated", onNav);
+
+    const changed = async () => {
+        if (page.url() !== initialUrl) {
+            return true;
+        }
+
+        const state = await page
+            .evaluate(() => ({ href: location.href, origin: performance.timeOrigin }))
+            .catch(() => null);
+
+        if (state === null) {
+            return navigated || page.url() !== initialUrl;
+        }
+
+        return (
+            state.href !== initialUrl ||
+            (initialOrigin !== null && state.origin !== initialOrigin) ||
+            page.url() !== initialUrl
+        );
+    };
+
+    try {
+        const label = point?.label ?? "the focused field";
+
+        if (point !== undefined) {
+            await page.mouse.click(point.x, point.y);
+            pointerPos.set(page, { x: point.x, y: point.y });
+
+            if (await changed()) {
+                return {
+                    label,
+                    pageSubmitted: false,
+                    interrupted: "clicking the target navigated the page before typing",
+                };
+            }
+        }
+
+        const evaluate = (source) => page.evaluate(source);
+        const row = await detectCodeRow(evaluate, text, point !== undefined);
+
+        signal.throwIfAborted();
+
+        if (point !== undefined && (await changed())) {
+            return {
+                label,
+                pageSubmitted: false,
+                interrupted: "clicking the target navigated the page before typing",
+            };
+        }
+
+        if (row.box) {
+            return {
+                label,
+                pageSubmitted: await typeSplitCode(page, evaluate, row, {
+                    label,
+                    text,
+                    append,
+                    submit,
+                    signal,
+                }),
+            };
+        }
+
+        return await typePlain(page, { label, text, append, submit, signal, changed });
+    } finally {
+        page.off("framenavigated", onNav);
     }
 }
 
@@ -415,8 +492,7 @@ export const actions = {
 
         return point.label;
     },
-    select: (page, { target, value }) =>
-        page.evaluate(expression(SELECT_OPTION_SCRIPT, target, value)),
+    select: (page, { target, value }) => evalChecked(page, SELECT_OPTION_SCRIPT, target, value),
     scroll: async (page, { target, dy }) => {
         if (target?.ref || target?.selector || target?.label) {
             return (await locate(page, target)).label;

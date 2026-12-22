@@ -52,21 +52,26 @@ import {
 } from "./nadi-evals/tool-views.ts";
 import { SessionsDoc } from "../storage/docs.ts";
 import { appendRevision, regradeRun } from "./nadi-evals/regrade.ts";
-import { runSnapshot, type CaseRating } from "./nadi-evals/run-record.ts";
-import { parseEval, prepareTemplate } from "./nadi-evals/template.ts";
 import {
-    caseRatingLabels,
     checkConversation,
-    dockerApprovalBudget,
-    EvalRunner,
-    preview,
-    reconcileRuns,
+    readOwnerRuns,
+    rejectQueued,
     RunConflict,
     RunNotFound,
     RunsDoc,
+    selectRun,
+    dequeue,
+    clearQueue,
+} from "./nadi-evals/queue.ts";
+import { runSnapshot, type CaseRating, type RunView } from "./nadi-evals/run-record.ts";
+import { parseEval, prepareTemplate } from "./nadi-evals/template.ts";
+import {
+    caseRatingLabels,
+    dockerApprovalBudget,
+    EvalRunner,
+    preview,
     savePreview,
     saveTemplate,
-    selectRun,
     SettingsDoc,
     templates,
     TemplatesDoc,
@@ -265,7 +270,7 @@ async function hydratePreviewTrials(run: Run, trials: Run["trials"]) {
     );
 }
 
-async function reportPage(run: Run, query: URLSearchParams, answerChars?: number) {
+async function reportPage(run: RunView, query: URLSearchParams, answerChars?: number) {
     const hash = query.get("manifestHash");
 
     if (hash !== null && hash !== run.manifestHash) {
@@ -384,6 +389,10 @@ function archiveField(body: WebRequest["body"]) {
 }
 
 function registerLifecycleRoutes(route: ReturnType<typeof ownerRoute>, runner: EvalRunner) {
+    route("POST", "runs/:id/dequeue", async ({ params, user, commit }) => ({
+        run: await commit((tx) => dequeue(tx, params.id!, user.id)),
+    }));
+    route("POST", "queue/clear", ({ user, commit }) => commit((tx) => clearQueue(tx, user.id)));
     route("POST", "runs/:id/archive", async ({ params, body, user, commit }) => {
         const archived = archiveField(body);
 
@@ -394,7 +403,7 @@ function registerLifecycleRoutes(route: ReturnType<typeof ownerRoute>, runner: E
     route("DELETE", "runs/:id", async (request) => {
         const { params, user, commit } = request;
 
-        await runner.retryCleanup(request);
+        await runner.queue.retryCleanup(params.id!, user.id);
         const run = await commit((tx) => runner.remove(tx, params.id!, user.id));
 
         // The record is already gone; a vanished or unsafe artifact directory cannot undo that.
@@ -420,6 +429,8 @@ function registerCaseRoutes(route: ReturnType<typeof ownerRoute>) {
     route("POST", "runs/:id/case-rating", async ({ params, body, user, commit }) => {
         const run = await commit(async (tx) => {
             const stored = selectRun((await tx.doc(RunsDoc)).runs, params.id!, user.id);
+
+            rejectQueued(stored);
 
             if (stored.state === "preview" || stored.state === "running") {
                 throw new RunConflict("Rate cases after the eval finishes, pauses or is stopped.");
@@ -489,10 +500,7 @@ function registerRunRoutes(
     runner: EvalRunner,
 ) {
     route("GET", "runs", async (request) => ({
-        runs: (await readRuns(request))
-            .filter(({ ownerId }) => ownerId === request.user.id)
-            .map(runSummary)
-            .reverse(),
+        runs: (await readRuns(request)).map(runSummary).reverse(),
     }));
     route("GET", "runs/:id", async (request) => {
         const id = request.params.id!;
@@ -507,10 +515,12 @@ function registerRunRoutes(
             const hash = field(body, "manifestHash");
 
             if (mode === "resume") {
-                await runner.retryCleanup(request);
+                await runner.queue.retryCleanup(params.id!, user.id);
             }
 
-            return { run: await commit((tx) => runner.admit(tx, params.id!, user.id, mode, hash)) };
+            return {
+                run: await commit((tx) => runner.admit(tx, params.id!, user.id, mode, hash)),
+            };
         });
     }
 
@@ -624,27 +634,6 @@ async function resolveRunTemplate(
     );
 }
 
-async function readOwnerRuns(
-    api: Pick<ToolExecutionApi, "snapshot" | "commit">,
-    ctx: Context,
-    ownerId: string,
-    id?: string,
-) {
-    const snapshot = async () => (await api.snapshot(RunsDoc, ctx))?.runs ?? [];
-    const runs = await snapshot();
-
-    const needsReconcile = ({ state, ownerId: owner, id: runId }: Run) =>
-        state === "running" && owner === ownerId && (id === undefined || runId === id);
-
-    if (runs.some(needsReconcile)) {
-        await api.commit((tx) => reconcileRuns(tx, ownerId, id), BACKGROUND_CONTEXT);
-
-        return snapshot();
-    }
-
-    return runs;
-}
-
 async function freezeChatPreview(
     host: NadiHost,
     api: ToolExecutionApi,
@@ -683,11 +672,12 @@ async function freezeChatPreview(
     );
 }
 
-function approvedReply(run: Run, approvedBy: string, next: string) {
+function approvedReply(run: RunView, approvedBy: string, next: string) {
     return reply(
         {
             runId: run.id,
             state: run.state,
+            queuePosition: run.queuePosition,
             approved: true,
             approvedBy,
             manifestHash: run.manifestHash,
@@ -730,6 +720,14 @@ async function launchApprovedPreview(
             (tx) => runner.admit(tx, saved.runId, owner, "approve", saved.manifestHash),
             BACKGROUND_CONTEXT,
         );
+
+        if (started.state === "queued") {
+            return approvedReply(
+                started,
+                approvedBy,
+                "Eval queued. It will start automatically when the current eval finishes.",
+            );
+        }
 
         return approvedReply(started, approvedBy, "Eval started. Open Eval Lab to watch progress.");
     } catch (error) {
@@ -852,11 +850,7 @@ function evalTools(host: NadiHost, runner: EvalRunner) {
                 const allTemplates =
                     selectedKind === "runs" ? [] : await api.commit(templates, BACKGROUND_CONTEXT);
                 const allRuns =
-                    selectedKind === "templates"
-                        ? []
-                        : (await readOwnerRuns(api, ctx, owner)).filter(
-                              ({ ownerId }) => ownerId === owner,
-                          );
+                    selectedKind === "templates" ? [] : await readOwnerRuns(api, ctx, owner);
 
                 return reply(formatList(allTemplates, allRuns, selectedKind, maxRuns));
             },
@@ -1059,6 +1053,7 @@ function trialExtension(host: NadiHost, runner: EvalRunner) {
 
 export default function createEvals(host: NadiHost, web?: ExtensionWeb) {
     if (
+        typeof host.evalCommit !== "function" ||
         typeof host.completeIsolated !== "function" ||
         typeof host.isolatedModelProblem !== "function" ||
         typeof host.isDirectOwnerTurn !== "function" ||
@@ -1080,6 +1075,7 @@ export default function createEvals(host: NadiHost, web?: ExtensionWeb) {
         registerCaseRoutes(route);
         registerLifecycleRoutes(route, runner);
         web.onDispose(() => runner.dispose());
+        runner.queue.start();
 
         if (existsSync(new URL("./nadi-evals-ui/index.js", import.meta.url))) {
             web.client("nadi-evals-ui", { access: "owner" });

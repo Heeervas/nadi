@@ -41,7 +41,7 @@ import {
     type UserInput,
 } from "@earendil-works/pi-durable";
 import type { NadiApp, SessionVisibility } from "../../app.ts";
-import { GroupsDoc } from "../../nadi/bots/coordination/groups.ts";
+import { GroupsDoc } from "../../nadi/bots/coordination/group-docs.ts";
 import {
     assertNoPendingOmPlacementInTx,
     requireNoPendingOmPlacement,

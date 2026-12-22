@@ -31,6 +31,22 @@ When Pi makes many calls, the app counts them in a group's summary, for example 
 - Calls count by the value of their `by` argument. `{ verb: "messaged", noun: "session", by: "to" }` makes "messaged 2 sessions" for calls to two addresses, for any number of calls.
 - A kind without `noun` is only its verb, for example "checked linked sessions".
 
+## Cards under calls
+
+`nadi.toolCard({ tool, render })` draws a card under each call of one of the module's own tools that ended well, outside the folded group of calls:
+
+```javascript
+nadi.toolCard({
+    tool: "my_word_count",
+    render: ({ result }) =>
+        result.details?.count ? nadi.html`<b>${result.details.count} words</b>` : null,
+});
+```
+
+- `render({ tool, call, result, conversationId })` gets copies of the call's arguments and of its result, with the tool's `details`. It draws as a Preact component: it may use hooks, and `null` draws no card.
+- A card that throws shows an error in its place; the rest of the transcript goes on. A failed call draws no card.
+- It returns `{ remove() }`, and goes with the version of the module that added it, as `toolCall` does.
+
 ## Rules
 
 - Each function gets a copy of the arguments.

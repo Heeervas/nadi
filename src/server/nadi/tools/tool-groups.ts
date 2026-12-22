@@ -626,6 +626,10 @@ const BOT_EXTENSION_META: Readonly<Record<string, { label: string; description: 
         label: "Gates & webhooks",
         description: "Author Host gates, webhooks and PR watches.",
     },
+    "nadi-radar.ts": {
+        label: "Radar",
+        description: "Post decisions, alerts and live reference cards to the owner's Radar.",
+    },
     "nadi-classify.ts": {
         label: "Classify",
         description: "Run owner classifier calls and skill sort dry-runs.",

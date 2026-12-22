@@ -71,10 +71,15 @@ cookies. Only publish mutually trusted apps on the same hostname.
 The built-in **Apps** extension is off by default and available only to the owner. Turn it on in
 **Settings → Extensions → Apps**, then open **Apps**. The page lists all ten slots, including open
 listeners, registered apps, and free slots. It shows discovered routes where available. Checking
-status does not wake a stopped Computer. If the bridge is not configured, follow the bridge setup
-above. If it is detached, verify the bridge and recreate the Computer. If the Computer is stopped,
-start it when you are ready to use the apps. If the image is outdated, use **Settings → Computer →
-Recreate computer** to apply the current image before checking app status.
+status or clicking **Refresh** does not wake a stopped Computer. If the bridge is not configured,
+follow the bridge setup above. If it is detached, verify the bridge and recreate the Computer.
+If the Computer is stopped, choose **Start Computer**. Apps checks whether active enrolled apps
+are listening, and offers **Retry** if they are not ready in time. If the image is outdated, use
+**Settings → Computer → Recreate computer** to apply the current image before checking app status.
+
+To start the Computer when Nadi starts, turn on **Settings → Computer → Start Computer automatically
+when Nadi starts** and click **Save**. It is off by default. Saving does not start or stop the
+Computer, and idle stopping still works as before.
 
 By default, links use the hostname in the browser's Nadi URL (`location.hostname`). When you open
 Nadi at its MagicDNS name, **Open** points to `https://<tailnet-host>:<port>/`, regardless of the

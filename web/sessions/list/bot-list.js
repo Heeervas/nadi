@@ -2,10 +2,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import * as Profiles from "../../bots/bot-profile.js";
 import { Face, faceOf } from "../../faces/face.js";
+import { usePinnedPulseVitals } from "../../triggers/vitals-pane.js";
 import { PopoverMenu } from "../../shell/controls.js";
 import { html, Icon } from "../../shell/ui.js";
 import { paneRowFor } from "../panes/panes.js";
-import { usePoll } from "../stream/poll.js";
 import {
     activeGroupId,
     attempt,
@@ -14,7 +14,6 @@ import {
     openSheet,
     openTool,
     readBrowserPreference,
-    refreshGroups,
     scoped,
     store,
 } from "../stream/store.js";
@@ -530,7 +529,6 @@ export function BotList({ compact, canStart, onArchiveSession }) {
     const mainBot = bots.find(({ bot }) => bot.main === true);
     const nonMainBots = bots.filter(({ bot }) => bot.main !== true);
 
-    // An order edit moves only the visible non-main bots; the main bot stays outside its controls.
     const ids = nonMainBots.map(({ bot }) => bot.id);
     const owner = me?.role === "owner" && !scoped();
     const [reordering, setReordering] = useState(false);
@@ -541,19 +539,7 @@ export function BotList({ compact, canStart, onArchiveSession }) {
     const currentGroupId = activeGroupId(store.state);
     const ownerGroups = owner ? groups : [];
 
-    usePoll(
-        async () => {
-            if (!owner) {
-                return false;
-            }
-
-            await refreshGroups({ quiet: true });
-
-            return true;
-        },
-        { every: 10_000, afterFailure: 15_000 },
-        [owner, groupsOpen],
-    );
+    usePinnedPulseVitals(owner, layout);
 
     if (bots.length === 0 && retired.length === 0 && ownerGroups.length === 0 && !canStart) {
         return null;

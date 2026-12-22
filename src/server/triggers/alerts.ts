@@ -1,19 +1,23 @@
 /**
  * Push notifications: who hears about what, and when. Pi finished, Pi needs approval, mentions, and chat messages go
- * to the people who take part in a session, unless they are looking at it or turned that kind off.
+ * to the people who take part in a session, unless they are looking at it or turned that kind off. A routine's own
+ * run that ends without a failure, and a script routine's output, are unsolicited: they wait in the Noise filter
+ * (`attention.ts`). A linked session or delegation finishing is `subagent`, off by default. Replies to a person (also
+ * in a routine's chat), reminders in ordinary chats, approvals and every failure (`failure`) go out here at once.
  */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { ConversationId } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryRecord } from "@earendil-works/pi-durable";
 import type { NadiApp } from "../app.ts";
 import { ownerOf } from "../nadi/bots/owner.ts";
 import { AuthorsDoc, ChatDoc } from "../storage/docs.ts";
 import { describe } from "../runtime/errors.ts";
 import { entryText, projectEntry, snippet } from "../sessions/records/projection.ts";
+import type { RoutineProvenance } from "./attention.ts";
 import { pushSubject, type PushMessage, type PushPrefs } from "./push.ts";
 
 const context = BACKGROUND_CONTEXT;
 
-/** How long a run must stay finished before "Pi finished" is pushed: a queued follow-up often starts right away. */
+/** How long a requested run must stay finished before "Pi finished" is pushed: a follow-up often starts right away. */
 const DONE_DELAY_MS = 3000;
 /**
  * A call is offered for allowing from a notification only when all of it shows there, collapsed: one short line. A
@@ -22,6 +26,73 @@ const DONE_DELAY_MS = 3000;
 const MAX_NOTIFIED_CALL = 120;
 /** Characters that break a line, are invisible, or reorder text (or one `visible` wrote out): such a call may not read as it runs. */
 const DISGUISING = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|\\u\{[0-9A-F]+\}/u;
+
+type AssistantProjected = ReturnType<typeof projectEntry> & { kind: "assistant" };
+
+const doneBody = (
+    answer: AssistantProjected | undefined,
+    failure: string | undefined,
+    failed: boolean,
+) => {
+    if (!failed) {
+        return (answer ? entryText(answer) : "") || "Done.";
+    }
+
+    const fb =
+        answer?.stopReason === "length"
+            ? "Response hit output limit."
+            : "The model request failed.";
+
+    return failure ?? answer?.error ?? fb;
+};
+
+export function composeDoneMessage(
+    id: ConversationId,
+    title: string,
+    answer?: AssistantProjected,
+    failure?: string,
+    opts?: { forceFail?: boolean; tag?: string },
+) {
+    const failed = Boolean(
+        failure !== undefined || opts?.forceFail || answer?.stopReason === "error",
+    );
+
+    return {
+        failed,
+        message: {
+            title: `${failed ? "Pi stopped with an error" : "Pi finished"} · ${title}`,
+            body: snippet(doneBody(answer, failure, failed), 400),
+            url: `/s/${id}`,
+            tag: opts?.tag ?? `done-${id}`,
+        },
+    };
+}
+
+/** Compose an already-bound routine answer entry for `attention.ts` (never reads "latest"). */
+export function composeBoundRoutine(
+    id: ConversationId,
+    title: string,
+    entry: EntryRecord | undefined,
+    answerId: number,
+    opts: { quiet?: boolean; program?: boolean },
+) {
+    const proj = entry ? projectEntry(entry) : undefined;
+    const answer = proj?.kind === "assistant" ? proj : undefined;
+
+    if (
+        !answer ||
+        answer.stopReason === "aborted" ||
+        (opts.quiet && answer.stopReason === "stop")
+    ) {
+        return undefined;
+    }
+
+    const forceFail = opts.program === true && answer.stopReason !== "stop";
+    const tag =
+        forceFail || answer.stopReason === "error" ? `done-${id}` : `attention-${id}-${answerId}`;
+
+    return composeDoneMessage(id, title, answer, undefined, { forceFail, tag });
+}
 
 export class Alerts {
     readonly #app: NadiApp;
@@ -110,9 +181,12 @@ export class Alerts {
             tag: `group-${groupId}`,
         };
 
-        void this.pushGroup(groupId, "done", message, failed ? "high" : "normal").catch(
-            (error: unknown) => this.#app.log(`push failed: ${describe(error)}`),
-        );
+        void this.pushGroup(
+            groupId,
+            failed ? "failure" : "done",
+            message,
+            failed ? "high" : "normal",
+        ).catch((error: unknown) => this.#app.log(`push failed: ${describe(error)}`));
     }
 
     /**
@@ -123,7 +197,33 @@ export class Alerts {
         clearTimeout(this.#doneTimers.get(id));
         this.#doneTimers.delete(id);
 
-        if (busy || this.#app.sessionMeta(id) === undefined || this.#app.pushStore === undefined) {
+        // An owner's 1:1 bot turn ending on a clean answer leaves a warm follow-up pointer (`pulse-followup.ts`).
+        if (!busy) {
+            void this.#app.pulses.followUps
+                .turnEnded(id, failure)
+                .catch((error: unknown) => this.#app.log(`open thread: ${describe(error)}`));
+            void this.#app.pulses
+                .ownerRepliedInPulseChat(id)
+                .catch((error: unknown) => this.#app.log(`pulse engagement: ${describe(error)}`));
+        }
+
+        // A pulse's or warm follow-up's end is the pulse engine's to deliver (a quiet pulse: nothing; said something: the Noise filter).
+        if (
+            busy ||
+            this.#app.sessionMeta(id) === undefined ||
+            this.#app.pushStore === undefined ||
+            this.#app.pulses.ownsRun(id)
+        ) {
+            return;
+        }
+
+        const routine = failure === undefined ? this.#app.attention.resolveRoutine(id) : undefined;
+
+        if (routine !== undefined) {
+            void this.#app.attention
+                .offer(id, undefined, routine)
+                .catch((error: unknown) => this.#app.log(`alert not held: ${describe(error)}`));
+
             return;
         }
 
@@ -141,6 +241,18 @@ export class Alerts {
     }
 
     async #pushDone(id: ConversationId, failure?: string): Promise<void> {
+        const done = await this.#composeDone(id, failure);
+
+        if (done) {
+            await this.sendDone(id, done.message, done.failed);
+        }
+    }
+
+    /** What a finished run says; a routine's failure is pushed here. Undefined: nothing to say. */
+    async #composeDone(
+        id: ConversationId,
+        failure?: string,
+    ): Promise<{ message: PushMessage; failed: boolean } | undefined> {
         const app = this.#app;
 
         if (app.isBusy(id)) {
@@ -158,7 +270,9 @@ export class Alerts {
         const routine = await app.schedules.failedSending(id).catch(() => undefined);
 
         if (routine !== undefined) {
-            return this.#pushRoutineFailed(id, routine);
+            await this.pushRoutineFailed(id, routine);
+
+            return;
         }
 
         const page = await conversation.entries({}, 12, undefined, context);
@@ -176,20 +290,19 @@ export class Alerts {
         }
 
         const title = await app.conversationTitle(id);
-        const failed = failure !== undefined || last?.stopReason === "error";
-        const answer = last?.kind === "assistant" ? last : undefined;
-        const message: PushMessage = {
-            title: failed ? `Pi stopped with an error · ${title}` : `Pi finished · ${title}`,
-            body: snippet(
-                failure ??
-                    (failed
-                        ? (answer?.error ?? "The model request failed.")
-                        : (answer === undefined ? "" : entryText(answer)) || "Done."),
-                400,
-            ),
-            url: `/s/${String(id)}`,
-            tag: `done-${String(id)}`,
-        };
+
+        return composeDoneMessage(
+            id,
+            title,
+            last?.kind === "assistant" ? last : undefined,
+            failure,
+        );
+    }
+
+    async sendDone(id: ConversationId, message: PushMessage, failed: boolean): Promise<void> {
+        const app = this.#app;
+        // A failure is never muted with handed-off work: it waits for a person.
+        const kind = failed ? "failure" : this.#handedOff(id) ? "subagent" : "done";
 
         for (const userId of await this.participants(id)) {
             // The main bot follows this run and tells them what came of it: one notification, not two.
@@ -198,12 +311,27 @@ export class Alerts {
             }
 
             // A failure waits for a person: it goes out at once, also to a phone that saves its battery.
-            void this.push(userId, id, "done", message, failed ? "high" : "normal");
+            void this.push(userId, id, kind, message, failed ? "high" : "normal");
         }
     }
 
+    /**
+     * A delegation's brief ending in any chat, or a linked or delegated chat's own work ending: unless a person wrote
+     * its newest message themselves.
+     */
+    #handedOff(id: ConversationId): boolean {
+        const { attribution, bots } = this.#app;
+
+        return (
+            attribution.handedLast(id) ||
+            (!attribution.wroteLast(id) &&
+                (this.#app.sessionMeta(id)?.linkedFrom !== undefined ||
+                    bots.delegations.sourceOf(id) !== undefined))
+        );
+    }
+
     /** A schedule's run failed: everyone in the session hears which, sooner than of a finished run. */
-    async #pushRoutineFailed(
+    async pushRoutineFailed(
         id: ConversationId,
         routine: { schedule: { text: string } | undefined; error: string },
     ): Promise<void> {
@@ -223,7 +351,7 @@ export class Alerts {
         // Even while the main bot follows the session: its report need not say the routine failed (a message of its own waiting
         // behind the routine is reported as not taken, and a run with no model has no answer to report).
         for (const userId of await this.participants(id)) {
-            void this.push(userId, id, "done", message, "high");
+            void this.push(userId, id, "failure", message, "high");
         }
     }
 
@@ -245,27 +373,27 @@ export class Alerts {
         }
 
         await Promise.all(
-            [...people].map((userId) => this.push(userId, id, "done", message, "high")),
+            [...people].map((userId) => this.push(userId, id, "failure", message, "high")),
         );
     }
 
-    /** A script-only routine delivered: everyone in that chat sees its output, so the push carries its start. */
-    async pushScriptOutput(id: ConversationId, name: string, output: string): Promise<void> {
-        const message: PushMessage = {
-            title: name,
-            body: snippet(output, 400),
-            url: `/s/${String(id)}`,
-            tag: `routine-${String(id)}`,
-        };
-
-        const people = await this.participants(id);
-        const owner = ownerOf(this.#app);
-
-        if (owner !== undefined) {
-            people.add(owner.id);
-        }
-
-        await Promise.all([...people].map((userId) => this.push(userId, id, "done", message)));
+    /** A script-only routine delivered, unasked: its output's start waits for the owner's Noise filter. */
+    async pushScriptOutput(
+        id: ConversationId,
+        name: string,
+        output: string,
+        provenance?: RoutineProvenance,
+    ): Promise<void> {
+        return this.#app.attention.offer(
+            id,
+            {
+                title: name,
+                body: snippet(output, 400),
+                url: `/s/${String(id)}`,
+                tag: `routine-${String(id)}`,
+            },
+            provenance,
+        );
     }
 
     /** New approvals go out to everyone in the session who can answer them. */

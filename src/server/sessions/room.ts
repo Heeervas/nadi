@@ -48,7 +48,6 @@ import {
     TurnsDoc,
     WatchDoc,
 } from "../storage/docs.ts";
-import { ownerDeliveryView } from "../triggers/routine-delivery.ts";
 import { COMMAND_ENTRY, NOTE_ENTRY, SHELL_ENTRY } from "./records/entry-format.ts";
 import { agentInfo } from "../models/providers/models.ts";
 import type { RequestSpeed } from "../models/providers/request-speed.ts";
@@ -69,8 +68,24 @@ import {
     projectStats,
     turnStart,
 } from "./records/projection.ts";
-import { describeRepeat } from "../runtime/when.ts";
-import { fingerprint } from "../../../web/text-hash.js";
+import {
+    agentUpdate,
+    artifactsView,
+    changedParts,
+    cutQueued,
+    type Dirty,
+    type FieldSource,
+    goalView,
+    heldView,
+    partsOf,
+    queuedText,
+    reportNames,
+    scheduleView,
+    takeKept,
+    type ViewField,
+    type ViewPart,
+    watchView,
+} from "./room-parts.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -93,6 +108,11 @@ export const ROOM_DOCS = new Set(
         RequestSpeedDoc,
     ].map((doc) => doc.definition.kind),
 );
+/**
+ * While Pi streams, every part is still looked at this often: some of it (a worker's bot, a model's name) comes from
+ * outside the room's documents and changes with no `schedule` of its own.
+ */
+const FULL_CHECK_MS = 1000;
 /** A typing indicator lasts this long unless the browser renews it. */
 const TYPING_MS = 6000;
 /** Peek tiles change at most this often: they are glanced at, and a streaming answer changes every 90 ms. */
@@ -104,11 +124,6 @@ const HEAD_MS = 3000;
 /** How much of a waiting call's command and reason a tile gets: the tile allows only short commands anyway. */
 const PEEK_SUBJECT = 500;
 const PEEK_REASON = 300;
-/**
- * How much of a waiting message the queue gets: its row shows one line. A long paste or a batch of subagents' reports
- * can be megabytes, which every open tab would download each time the queue changes.
- */
-const QUEUED_TEXT = 500;
 
 /** What a peek tile shows of a session: its last steps, the subagents at work there, and the calls waiting. */
 export type PeekSummary = {
@@ -148,17 +163,20 @@ interface RoomSub {
      * What the tab's code understands of updates (`PROTOCOL` in `web/sessions/stream/store.js`): 2 keeps the queue an update leaves out;
      * 3 also takes the live message as what changed (`liveMessageDelta`); 4 also takes a full view with only the newest
      * entries (`firstEntries`); 5 also takes them light at first (`lightEntry`), whole in the update after; 6 names what
-     * it kept of the session (`have`) and takes the order as what comes after it (`orderFrom`). A tab below 3 gets the
-     * whole live message with each update; older code, which names none, also gets the queue.
+     * it kept of the session (`have`) and takes the order as what comes after it (`orderFrom`); 7 names it by content
+     * (`takeKept`) and keeps the instructions an update leaves out (`agentUpdate`). A tab below 3 gets the whole live
+     * message with each update; older code, which names none, also gets the queue.
      */
     readonly protocol?: number;
     /** The blocks of the live message this tab has, for protocol 3: undefined when it has none. */
     liveBlocks?: ClientBlock[];
+    /** The instructions this tab has, for protocol 7: null for none. */
+    sentInstructions?: string | null;
     /**
      * What a tab of protocol 6 kept of the session it opens, from an earlier visit or before a reconnect (`have` in
-     * `web/sessions/stream/store.js`): the first `count` ids of the order, which join to `key` (`fingerprint`), and the entries from
-     * `from` to `count` whole, as this run of the server (`NadiApp.build`) sent them. Its first full view
-     * (`Room.push`) then leaves those out, with that part of the order. Used once, then cleared.
+     * `web/sessions/stream/store.js`): the first `count` ids of the order, which `key` names (`takeKept`), and the
+     * entries from `from` to `count` whole, as the server's run `build` sent them. Its first full view (`Room.push`)
+     * then leaves those out, with that part of the order. Used once, then cleared.
      */
     have?: { from: number; count: number; key: string; build: string };
 }
@@ -228,60 +246,6 @@ export function reportingOf(
     return new Set(
         [...(doc?.outbox ?? []), ...(doc?.sending?.reports ?? [])].map((report) => report.name),
     );
-}
-
-/**
- * What a waiting message says: its own text, which comes first, not the files it mentions (text parts after it) or the
- * images it carries. A message of images alone says how many.
- */
-function queuedText(content: unknown): string {
-    if (typeof content === "string") {
-        return content;
-    }
-
-    if (!Array.isArray(content)) {
-        return "";
-    }
-
-    const parts = content as ({ type?: unknown; text?: unknown } | null)[];
-    const text = parts.find((part) => part?.type === "text" && typeof part.text === "string")
-        ?.text as string | undefined;
-    const images = parts.filter((part) => part?.type === "image").length;
-
-    // A blank text says nothing: a message of it and images says how many.
-    if (text?.trim() || images === 0) {
-        return text ?? "";
-    }
-
-    return images === 1 ? "1 image" : `${images} images`;
-}
-
-/** The start of `text`, at most `QUEUED_TEXT` characters, ending with "…" when it is cut, and never inside a character. */
-function cutQueued(text: string): string {
-    if (text.length <= QUEUED_TEXT) {
-        return text;
-    }
-
-    const end = /[\uD800-\uDBFF]/.test(text[QUEUED_TEXT - 1] ?? "") ? QUEUED_TEXT - 1 : QUEUED_TEXT;
-
-    return `${text.slice(0, end)}…`;
-}
-
-/**
- * The subagents a message of reports carries (`extensions/subagents.ts` joins those that arrive together into one), or
- * undefined for any other message. Read from the whole text: the queue gets only its start.
- */
-function reportNames(text: string): string[] | undefined {
-    // Only a message that starts with a report is one: a person's own may begin "[subagent " too.
-    if (!/^\[subagent \S+ (?:answered|failed)/.test(text)) {
-        return undefined;
-    }
-
-    return [
-        ...new Set(
-            [...text.matchAll(/\[subagent (\S+) (?:answered|failed)/g)].map((match) => match[1]!),
-        ),
-    ];
 }
 
 /** Whether a subagent failed (not stopped), and a person dealt with that failure: the one it has now. */
@@ -357,45 +321,6 @@ type TranscriptProjection = {
     first: number;
 };
 
-function scheduleView(
-    {
-        id,
-        text,
-        next,
-        every,
-        by,
-        runs,
-        skipped,
-        skippedAt,
-        admissionError,
-        gate,
-        gateLog,
-        script,
-        runIn,
-        perRun,
-        ended,
-    }: Schedule,
-    isOwner: boolean,
-) {
-    return {
-        id,
-        text,
-        next,
-        runs,
-        ...(every === undefined ? {} : { repeat: describeRepeat(every) }),
-        ...(by === undefined ? {} : { by }),
-        ...(skipped === undefined ? {} : { skipped, skippedAt }),
-        ...(admissionError === undefined ? {} : { admissionError }),
-        ...(isOwner && gate !== undefined ? { gate } : {}),
-        ...(script === undefined ? {} : { script }),
-        ...(ended === undefined ? {} : { ended }),
-        ...(isOwner ? ownerDeliveryView({ runIn, perRun }) : {}),
-        ...(isOwner && gateLog !== undefined && gateLog.length > 0
-            ? { gateLog: [...gateLog].reverse() }
-            : {}),
-    };
-}
-
 /** The view of one conversation, shared by every client attached to it. */
 export class Room {
     readonly id: ConversationId;
@@ -422,6 +347,14 @@ export class Room {
     readonly #partialEntries = new WeakMap<RoomSub, ClientEntry[]>();
     /** The live run as tabs get it, projected once for each state of it, not once for each tab. */
     #live: { from: LiveState | undefined; projected: ClientLive } | undefined;
+    /** What the next update looks at again. */
+    #dirty: Set<ViewPart> | "all" = new Set();
+    /** When an update last looked at everything (`FULL_CHECK_MS`). */
+    #checkedAt = Number.NEGATIVE_INFINITY;
+    /** Fields made of one document alone, with their JSON: made once for each state of it, not for each tab. */
+    readonly #docFields = new Map<ViewField, { from: object; value: unknown; json: string }>();
+    /** What it runs with, instructions included, as tabs get it. */
+    #agent: { from: AgentState | undefined; info: { instructions?: string } } | undefined;
     /** Each waiting message's text for the queue, and the subagents it reports from: what it says does not change. */
     readonly #queued = new Map<number, { text: string; reports: string[] | undefined }>();
     authors: Record<string, string> = {};
@@ -634,7 +567,7 @@ export class Room {
             this.#held = typeof value?.held === "string" ? value.held : undefined;
         }
 
-        this.schedule();
+        this.schedule(...partsOf(kind));
     }
 
     #readHead(): void {
@@ -648,7 +581,7 @@ export class Room {
         this.#readHead();
 
         if (JSON.stringify(this.#head) !== JSON.stringify(before)) {
-            this.schedule();
+            this.schedule("branch");
         }
     }
 
@@ -676,19 +609,28 @@ export class Room {
             );
             const added = view.entries.filter((entry) => entry.id > newest);
             let entries = held.entries;
+            let replaced = false;
 
             if (
                 (view.before !== undefined && view.before > newest) ||
                 added.some((entry) => entry.head !== undefined)
             ) {
                 entries = (await conversation.context(context)).entries;
+                replaced = true;
             } else if (added.length > 0) {
                 entries = [...held.entries, ...added];
             }
 
             if (this.#view !== undefined) {
+                const parts = changedParts(this.#view.docs, view.docs);
+
                 this.#view = { conversation: view.conversation, docs: view.docs, entries };
-                this.schedule();
+
+                if (replaced) {
+                    this.#forgetProjected(entries);
+                }
+
+                this.schedule(...(parts === "all" ? [] : parts));
             }
         } catch (error) {
             // A listener that throws would end the watch: the view keeps what it has, and the next value tries again.
@@ -696,9 +638,35 @@ export class Room {
         }
     }
 
-    /** Coalesce bursts of commits (streaming commits land every 100 ms) into one update per client. */
-    schedule(): void {
+    /** Drop what was projected of entries no longer in the active transcript, or a long session keeps them all. */
+    #forgetProjected(entries: readonly EntryRecord[]): void {
+        const active = new Set(entries.map((entry) => entry.id as unknown as number));
+
+        for (const id of this.#projected.keys()) {
+            if (!active.has(id)) {
+                this.#projected.delete(id);
+            }
+        }
+
+        this.#ownerProjection = undefined;
+        this.#publicProjection = undefined;
+    }
+
+    /**
+     * Coalesce bursts of commits (streaming commits land every 100 ms) into one update per client. Name the `parts` that
+     * changed only when nothing else can have: with none, the update looks at everything.
+     */
+    schedule(...parts: ViewPart[]): void {
         this.schedulePeek();
+
+        // Also while an update waits: it takes what is named until it goes.
+        if (parts.length === 0) {
+            this.#dirty = "all";
+        } else if (this.#dirty !== "all") {
+            for (const part of parts) {
+                this.#dirty.add(part);
+            }
+        }
 
         if (this.#timer !== undefined) {
             return;
@@ -706,15 +674,31 @@ export class Room {
 
         this.#timer = setTimeout(() => {
             this.#timer = undefined;
+            const dirty = this.#takeDirty();
 
             for (const client of this.clients) {
-                this.push(client, false);
+                this.push(client, false, dirty);
             }
 
             for (const sub of this.#watchers) {
-                this.push(sub, false);
+                this.push(sub, false, dirty);
             }
         }, 90);
+    }
+
+    #takeDirty(): Dirty {
+        const dirty = this.#dirty;
+        const now = performance.now();
+
+        this.#dirty = new Set();
+
+        if (dirty !== "all" && now - this.#checkedAt < FULL_CHECK_MS) {
+            return dirty;
+        }
+
+        this.#checkedAt = now;
+
+        return "all";
     }
 
     #entry(entry: EntryRecord): ClientEntry | null {
@@ -729,29 +713,91 @@ export class Room {
         return projected;
     }
 
+    #subagentViews(user: Client["user"]) {
+        return Object.entries(this.subagents).map(([name, record]) => ({
+            ...subagentView(
+                name,
+                record,
+                this.#app.isBusy(record.conversationId),
+                this.#reporting.has(name),
+                this.#app.subagentModel(record.conversationId),
+            ),
+            ...this.#app.subagentIdentity(user, name, record),
+        }));
+    }
+
     /**
-     * Send this client what changed since its last update, or everything with `full`. A tab of protocol 4 gets the
-     * whole order but, in full, only the entries of the newest rows (`firstEntries`): it asks for earlier ones
-     * (`entriesBefore`) as it shows them. A long session's every entry, in one event, made opening it slow. A tab of
-     * protocol 5 gets those entries light (`lightEntry`), so the rows show at once, and whole in an update right after:
-     * what shows only when a step is opened was most of what it waited for.
+     * These grow with the session (authors has one item per message) but rarely change: streaming sends an update every
+     * 90 ms, which would repeat them all each time. Each is made only when it may have changed (`schedule`), and sent
+     * only when it differs from what the client has. Only a field that is the same for every person may name `from`.
      */
-    #activity(user: Client["user"]) {
+    #fields(user: Client["user"], inbox: () => unknown): Record<ViewField, FieldSource> {
         return {
-            delegations: this.#app.bots.delegations.view(user, this.id),
-            subagents: Object.entries(this.subagents).map(([name, record]) => ({
-                ...subagentView(
-                    name,
-                    record,
-                    this.#app.isBusy(record.conversationId),
-                    this.#reporting.has(name),
-                    this.#app.subagentModel(record.conversationId),
-                ),
-                ...this.#app.subagentIdentity(user, name, record),
-            })),
-            subagentsHeld: this.#reporting.size > 0 ? (this.#held ?? null) : null,
-            preloadedSkills: this.#preloadView(user),
+            inbox: { view: inbox },
+            artifacts: { from: this.artifacts, view: () => artifactsView(this.artifacts) },
+            delegations: { view: () => this.#app.bots.delegations.view(user, this.id) },
+            subagents: { view: () => this.#subagentViews(user) },
+            subagentsHeld: {
+                view: () => (this.#reporting.size > 0 ? (this.#held ?? null) : null),
+            },
+            preloadedSkills: { view: () => this.#preloadView(user) },
+            authors: { from: this.authors, view: () => this.authors },
+            reactions: { from: this.reactions, view: () => this.reactions },
+            pins: { from: this.pins, view: () => this.pins },
+            turns: { from: this.turns, view: () => this.turns },
+            decisions: { from: this.decisions, view: () => this.decisions },
+            schedules: { view: () => this.#scheduleViews(user) },
+            scratches: { view: () => this.#app.scratch.listed(this.id, user) },
+            held: { from: this.held, view: () => heldView(this.held) },
+            branch: { view: () => this.#head },
+            goal: { from: this.goal, view: () => goalView(this.goal) },
+            watch: { from: this.watch, view: () => watchView(this.watch) },
         };
+    }
+
+    #readField(key: ViewField, { from, view }: FieldSource): { value: unknown; json: string } {
+        const cached = this.#docFields.get(key);
+
+        if (from !== undefined && cached?.from === from) {
+            return cached;
+        }
+
+        const value = view();
+        const json = JSON.stringify(value);
+
+        if (from !== undefined) {
+            this.#docFields.set(key, { from, value, json });
+        }
+
+        return { value, json };
+    }
+
+    /** The dirty fields this client does not have as they are now. They count as sent. */
+    #changedFields(client: Subscriber, dirty: Dirty, items: InboxItem[]) {
+        const sent = (client.sentFields ??= new Map());
+        const inbox = () => this.#inbox(items);
+        const sources = this.#fields(client.user, inbox);
+        const changed: Partial<Record<ViewField, unknown>> = {};
+
+        for (const key of Object.keys(sources) as ViewField[]) {
+            if (dirty !== "all" && !dirty.has(key)) {
+                continue;
+            }
+
+            const { value, json } = this.#readField(key, sources[key]);
+
+            if (sent.get(key) !== json) {
+                sent.set(key, json);
+                changed[key] = value;
+            }
+        }
+
+        // Older browser code drops a queue that an update leaves out: it gets the queue with each update, as before.
+        if ((client.protocol ?? 1) < 2) {
+            changed.inbox ??= inbox();
+        }
+
+        return changed;
     }
 
     /** Hold an independently resumable view, not a seat in this room's presence list. */
@@ -777,104 +823,33 @@ export class Room {
         this.push(sub, true);
     }
 
-    push(client: Subscriber, full: boolean): void {
+    /**
+     * Send this client what changed since its last update, or everything with `full`. A tab of protocol 4 gets the
+     * whole order but, in full, only the entries of the newest rows (`firstEntries`): it asks for earlier ones
+     * (`entriesBefore`) as it shows them. A long session's every entry, in one event, made opening it slow. A tab of
+     * protocol 5 gets those entries light (`lightEntry`), so the rows show at once, and whole in an update right after:
+     * what shows only when a step is opened was most of what it waited for.
+     * `dirty` names what may have changed since every client's last update, for an update that need not look at it all.
+     */
+    push(client: Subscriber, full: boolean, dirty: Dirty = "all"): void {
         const view = this.#view;
 
         if (view === undefined) {
             return;
         }
 
-        const sentFields = (client.sentFields ??= new Map());
-
         if (full) {
             client.sentEntries.clear();
             client.orderKey = "";
-            sentFields.clear();
+            client.sentFields?.clear();
             client.liveBlocks = undefined;
         }
 
         const projection = this.#transcript(view.entries, client.user.role === "owner");
         const transcript = this.#entryUpdate(client, full, projection);
-        const agentState = (view.docs["pi.agent"] ?? {}) as AgentState;
         const inbox = (view.docs["pi.inbox"] ?? { items: [] }) as unknown as InboxState;
-        // These grow with the session (authors has one item per message) but rarely change: streaming sends an update
-        // every 90 ms, which would repeat them all each time. Send each only when it differs from what this client has.
-        const queue = this.#inbox(inbox.items);
-        const fields: Record<string, unknown> = {
-            // A turn's updates would repeat it every 90 ms, and a waiting paste or batch of reports can be large.
-            inbox: queue,
-            artifacts: Object.entries(this.artifacts).map(([id, meta]) => ({
-                id,
-                title: meta.title,
-                type: meta.type,
-                versions: meta.versions.map((version) => ({
-                    version: version.version,
-                    size: version.size,
-                    createdAt: version.createdAt,
-                })),
-            })),
-            ...this.#activity(client.user),
-            authors: this.authors,
-            reactions: this.reactions,
-            pins: this.pins,
-            turns: this.turns,
-            decisions: this.decisions,
-            schedules: this.#scheduleViews(client.user),
-            scratches: this.#app.scratch.listed(this.id, client.user),
-            // What a Stop held: each message's start and who wrote it, as the queue shows them.
-            held: this.held.map((item) => ({
-                key: item.key,
-                mode: item.mode,
-                ...(item.by === undefined ? {} : { by: item.by }),
-                text: cutQueued(queuedText(item.content)),
-            })),
-            branch: this.#head,
-            goal:
-                this.goal === undefined
-                    ? null
-                    : {
-                          command: this.goal.command,
-                          by: this.goal.by,
-                          status: this.goal.status,
-                          tries: this.goal.tries,
-                          max: this.goal.max,
-                          ...(this.goal.last === undefined ? {} : { last: this.goal.last }),
-                      },
-            // The session's PR watch, as its bar shows it.
-            watch:
-                this.watch === undefined
-                    ? null
-                    : {
-                          number: this.watch.number,
-                          url: this.watch.url,
-                          title: this.watch.title,
-                          status: this.watch.status,
-                          checks: this.watch.checks ?? null,
-                          sent: this.watch.sent,
-                          max: this.watch.max,
-                          note: this.watch.note ?? null,
-                          // A note with no failed looks says why it waits (someone else drives).
-                          errors: this.watch.errors,
-                          by: this.watch.by,
-                          // Only the owner's comments count: gh cannot push to the repository.
-                          ...(this.watch.unchecked === true ? { unchecked: true } : {}),
-                      },
-        };
-
-        for (const [key, value] of Object.entries(fields)) {
-            const json = JSON.stringify(value);
-
-            if (sentFields.get(key) === json) {
-                delete fields[key];
-            } else {
-                sentFields.set(key, json);
-            }
-        }
-
-        // Older browser code drops a queue that an update leaves out: it gets the queue with each update, as before.
-        if ((client.protocol ?? 1) < 2) {
-            fields.inbox = queue;
-        }
+        const checked = full ? "all" : dirty;
+        const fields = this.#changedFields(client, checked, inbox.items);
 
         client.send("view", {
             full,
@@ -882,7 +857,11 @@ export class Room {
             ...transcript,
             // Last, so that nothing that throws before the send leaves the server thinking the tab has these blocks.
             live: this.#liveFor(client, view.docs["pi.live"] as LiveState | undefined),
-            agent: this.#agentInfo(agentState),
+            agent: agentUpdate(
+                client,
+                full,
+                this.#agentFor(view.docs["pi.agent"] as AgentState | undefined, checked),
+            ),
             stats: projectStats(view.docs["pi.usage"] as UsageState | undefined, view.entries),
             approvals: this.#app.approvals
                 .forConversation(this.id)
@@ -895,6 +874,20 @@ export class Room {
                 ),
             ...fields,
         });
+    }
+
+    /** What it runs with, instructions too, made again only when it may have changed (`agentUpdate` sends it). */
+    #agentFor(from: AgentState | undefined, dirty: Dirty): { instructions?: string } {
+        if (
+            this.#agent === undefined ||
+            this.#agent.from !== from ||
+            dirty === "all" ||
+            dirty.has("agent")
+        ) {
+            this.#agent = { from, info: this.#agentInfo(from ?? ({} as AgentState)) };
+        }
+
+        return this.#agent.info;
     }
 
     #agentInfo(agent: AgentState) {
@@ -921,7 +914,7 @@ export class Room {
             return { entries: pending };
         }
 
-        const kept = full ? this.#kept(client, order) : 0;
+        const { count: kept, holds } = takeKept(client, full, this.#app.build, projection);
         const appended =
             !full && client.orderKey !== "" && orderKey.startsWith(`${client.orderKey},`);
         const prefix = appended ? (client.orderCount ?? 0) : 0;
@@ -937,9 +930,16 @@ export class Room {
         client.orderKey = orderKey;
         client.orderCount = order.length;
 
-        return goesOn > 0
-            ? { entries, order: order.slice(goesOn), orderFrom: goesOn }
-            : { entries, order };
+        if (goesOn === 0) {
+            return { entries, order };
+        }
+
+        return {
+            entries,
+            order: order.slice(goesOn),
+            orderFrom: goesOn,
+            ...holds,
+        };
     }
 
     #unsentEntries(
@@ -992,38 +992,6 @@ export class Room {
         }
 
         return pending;
-    }
-
-    /**
-     * How much of the order's start a tab kept (`Client.have`), with its entries from `have.from` on, which then count as
-     * sent: 0 when it kept nothing this server would send it now. Only entries this run of the server sent count (an
-     * entry's projection is this code's, and entry ids start again in another data folder), with an order that still
-     * starts with them (no compaction, rewind, or edit before their end since). An entry never changes once written, so
-     * the same id in the same run is the same entry. The rest goes as for any first view: the newest rows' entries the
-     * tab lacks, and what is new.
-     */
-    #kept(client: RoomSub, order: readonly number[]): number {
-        const have = client.have;
-
-        client.have = undefined;
-
-        if (
-            have === undefined ||
-            (client.protocol ?? 1) < 6 ||
-            have.build !== this.#app.build ||
-            have.count <= 0 ||
-            have.count > order.length ||
-            have.from > have.count ||
-            fingerprint(order.slice(0, have.count).join(",")) !== have.key
-        ) {
-            return 0;
-        }
-
-        for (const id of order.slice(have.from, have.count)) {
-            client.sentEntries.add(id);
-        }
-
-        return have.count;
     }
 
     #ownerEntry(record: EntryRecord): ClientEntry | null {
@@ -1460,6 +1428,8 @@ export class Room {
         this.#projected.clear();
         this.#ownerProjection = undefined;
         this.#publicProjection = undefined;
+        this.#docFields.clear();
+        this.#agent = undefined;
         this.#queued.clear();
     }
 }

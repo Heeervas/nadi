@@ -1,6 +1,8 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, store } from "../sessions/stream/store.js";
 import { html } from "../shell/ui.js";
+import { SwitchLine } from "../shell/controls.js";
+import { FieldError, SaveBar, useSettingsDraft } from "../shell/sheets/settings-form.js";
 import { ComputerFolders } from "./computer-binds.js";
 import { ComputerPackages, InstalledTools } from "./computer-packages.js";
 
@@ -125,7 +127,53 @@ function MaintenanceRow({ view, working, error, change }) {
     </div>`;
 }
 
-export function ComputerPage() {
+export function ComputerStartup({ children }) {
+    const [saved, setSaved] = useState(null);
+    const [error, setError] = useState("");
+    const form = useSettingsDraft(
+        { startOnBoot: saved },
+        {
+            send: (patch) => api("computer/startup", patch, { method: "PUT" }),
+            onSaved: (reply) => setSaved(reply.startOnBoot),
+        },
+    );
+
+    useEffect(() => {
+        const controller = new AbortController();
+
+        api("computer/startup", undefined, { signal: controller.signal }).then(
+            (reply) => {
+                if (!controller.signal.aborted) {
+                    setSaved(reply.startOnBoot);
+                }
+            },
+            (failure) => {
+                if (!controller.signal.aborted) {
+                    setError(failure.message);
+                }
+            },
+        );
+
+        return () => controller.abort();
+    }, []);
+
+    return html`
+        <div class="settings-row" data-setting="startOnBoot">
+            <${SwitchLine}
+                label="Start Computer automatically when Nadi starts"
+                on=${form.value("startOnBoot") === true}
+                onChange=${(value) => form.set("startOnBoot", value)}
+                disabled=${saved === null || form.saving}
+            />
+            <${FieldError} form=${form} name="startOnBoot" />
+            ${error && html`<p class="error" role="alert">${error} Reopen Computer settings to retry.</p>`}
+        </div>
+        ${children}
+        <${SaveBar} form=${form} />
+    `;
+}
+
+export function ComputerPage({ children }) {
     const [view, setView] = useComputerStatus();
     const [error, setError] = useState("");
     const [sending, setSending] = useState(false);
@@ -155,28 +203,36 @@ export function ComputerPage() {
 
     const working = sending || Boolean(view?.operation);
 
-    return html`<div class="settings-rows">
-        <${MaintenanceRow} view=${view} working=${working} error=${error} change=${changeMaintenance} />
-        <${ComputerPackages}
-            saved=${view?.packageDraft}
-            packages=${view?.packages}
-            working=${working}
-            save=${(packageDraft) => setView((previous) => ({ ...previous, packageDraft }))}
-            rebuild=${(revision) => changeMaintenance("rebuild", { revision })}
-        />
-        <${InstalledTools} checking=${!view} key=${`${view?.state}:${view?.containerId}`} />
-        <${ComputerFolders}
-            folders=${view?.folders}
-            working=${working}
-            onSave=${(saved) =>
-                setView((previous) => {
-                    const folders = previous?.folders ?? view.folders;
-                    const pending =
-                        folders.pending ||
-                        JSON.stringify(folders.binds) !== JSON.stringify(saved.binds);
+    return html`<${ComputerStartup}>
+        <div class="settings-rows">
+            <${MaintenanceRow}
+                view=${view}
+                working=${working}
+                error=${error}
+                change=${changeMaintenance}
+            />
+            <${ComputerPackages}
+                saved=${view?.packageDraft}
+                packages=${view?.packages}
+                working=${working}
+                save=${(packageDraft) => setView((previous) => ({ ...previous, packageDraft }))}
+                rebuild=${(revision) => changeMaintenance("rebuild", { revision })}
+            />
+            <${InstalledTools} checking=${!view} key=${`${view?.state}:${view?.containerId}`} />
+            <${ComputerFolders}
+                folders=${view?.folders}
+                working=${working}
+                onSave=${(saved) =>
+                    setView((previous) => {
+                        const folders = previous?.folders ?? view.folders;
+                        const pending =
+                            folders.pending ||
+                            JSON.stringify(folders.binds) !== JSON.stringify(saved.binds);
 
-                    return { ...previous, folders: { ...folders, ...saved, pending } };
-                })}
-        />
-    </div>`;
+                        return { ...previous, folders: { ...folders, ...saved, pending } };
+                    })}
+            />
+        </div>
+        ${children}
+    </${ComputerStartup}>`;
 }

@@ -1,0 +1,602 @@
+<!--
+    radar-design template: quiet-digest
+    Reading digest: topics as tabs, items that unfold.
+    A complete Radar HTML widget: publish it as the card's HTML artifact, with your values in the card's `data`.
+    Offline (inline CSS and JS only); colour only from the --nadi-* variables, with fallbacks.
+-->
+<style>
+    .rw {
+        --w-bg: var(--nadi-bg, #141414);
+        --w-panel: var(--nadi-panel, #1b1b1a);
+        --w-fg: var(--nadi-fg, #ecebe6);
+        --w-mu: var(--nadi-muted, #9b9a95);
+        --w-ac: var(--nadi-accent, #ecebe6);
+        --w-hr: var(--nadi-hair, rgba(140, 140, 135, 0.22));
+        --w-ok: var(--nadi-ok, #4a9a55);
+        --w-warn: var(--nadi-warn, #b07d16);
+        --w-err: var(--nadi-err, #cf4f45);
+        --w-hr2: color-mix(in srgb, var(--w-fg) 22%, transparent);
+        --w-tint: color-mix(in srgb, var(--w-fg) 6%, transparent);
+        --w-tint2: color-mix(in srgb, var(--w-fg) 12%, transparent);
+        --w-sans:
+            ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+            sans-serif;
+        --w-serif:
+            "Iowan Old Style", "Palatino Linotype", Palatino, Charter, "Source Serif 4",
+            "Noto Serif", Georgia, serif;
+        --w-mono:
+            ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono",
+            monospace;
+        --w-p: 0%;
+        display: block;
+        box-sizing: border-box;
+        max-width: 560px;
+        margin: 0 auto;
+        color: var(--w-fg);
+        font: 400 14px/1.45 var(--w-sans);
+        font-variant-numeric: tabular-nums;
+        text-align: left;
+        -webkit-text-size-adjust: 100%;
+    }
+    .rw *,
+    .rw *::before,
+    .rw *::after {
+        box-sizing: border-box;
+    }
+    .rw h3,
+    .rw p,
+    .rw ul,
+    .rw ol,
+    .rw li,
+    .rw dl,
+    .rw dt,
+    .rw dd,
+    .rw figure,
+    .rw figcaption,
+    .rw pre,
+    .rw blockquote {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        font: inherit;
+    }
+    .rw button {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: none;
+        color: inherit;
+        font: inherit;
+        text-align: inherit;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+    }
+    .rw input[type="checkbox"] {
+        margin: 0;
+        flex: none;
+        cursor: pointer;
+    }
+    .rw button:focus-visible,
+    .rw input:focus-visible {
+        outline: 2px solid var(--w-ac);
+        outline-offset: 2px;
+    }
+    .rw [hidden] {
+        display: none !important;
+    }
+    .rw svg {
+        display: block;
+        overflow: visible;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+        .rw button {
+            transition:
+                background-color 120ms,
+                color 120ms,
+                border-color 120ms,
+                transform 120ms;
+        }
+    }
+    .rw-quiet {
+        display: grid;
+        gap: 12px;
+        padding: 14px;
+        border: 1px solid var(--w-hr);
+        border-radius: 10px;
+        background: var(--w-panel);
+    }
+    .rw-quiet .hd {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 10px;
+    }
+    .rw-quiet .hd > :first-child {
+        min-width: 0;
+    }
+    .rw-quiet .kick {
+        font-size: 11.5px;
+        color: var(--w-mu);
+    }
+    .rw-quiet .ttl {
+        font-size: 15px;
+        font-weight: 620;
+        line-height: 1.3;
+    }
+    .rw-quiet .seg {
+        display: inline-flex;
+        flex: none;
+        justify-self: start;
+        gap: 2px;
+        padding: 2px;
+        border-radius: 7px;
+        background: var(--w-tint);
+    }
+    .rw-quiet .seg button {
+        min-height: 28px;
+        padding: 3px 11px;
+        border-radius: 5px;
+        color: var(--w-mu);
+        font-size: 12px;
+    }
+    .rw-quiet .seg button:hover {
+        color: var(--w-fg);
+    }
+    .rw-quiet .seg [aria-selected="true"] {
+        background: color-mix(in srgb, var(--w-fg) 15%, var(--w-bg));
+        color: var(--w-fg);
+        font-weight: 600;
+    }
+    .rw-quiet .panel {
+        display: grid;
+        gap: 10px;
+    }
+    .rw-quiet .acts {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+    }
+    .rw-quiet .btn {
+        min-height: 34px;
+        padding: 6px 14px;
+        border: 1px solid var(--w-hr2);
+        border-radius: 6px;
+        font-size: 13px;
+        font-weight: 560;
+    }
+    .rw-quiet .btn:hover {
+        background: var(--w-tint);
+    }
+    .rw-quiet .btn.pri {
+        border-color: var(--w-ac);
+        background: var(--w-ac);
+        color: var(--w-bg);
+    }
+    .rw-quiet .btn.pri:hover {
+        opacity: 0.88;
+    }
+    .rw-quiet .btn.txt {
+        min-height: 28px;
+        padding: 3px 8px;
+        border-color: transparent;
+        color: var(--w-mu);
+    }
+    .rw-quiet .more {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        min-height: 30px;
+        color: var(--w-mu);
+        font-size: 12.5px;
+    }
+    .rw-quiet .more::before {
+        content: "›";
+        display: inline-block;
+        width: 10px;
+        font-size: 15px;
+        line-height: 1;
+        transition: transform 120ms;
+    }
+    .rw-quiet .more[aria-expanded="true"]::before {
+        transform: rotate(90deg);
+    }
+    .rw-quiet .more:hover {
+        color: var(--w-fg);
+    }
+    .rw-quiet .region {
+        display: grid;
+        gap: 8px;
+        padding: 10px;
+        border-radius: 7px;
+        background: var(--w-tint);
+        font-size: 12.5px;
+    }
+    .rw-quiet .done {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 13px;
+    }
+    .rw-quiet .item {
+        border-top: 1px solid var(--w-hr);
+    }
+    .rw-quiet .item:first-child {
+        border-top: 0;
+    }
+    .rw-quiet .item .more {
+        align-items: flex-start;
+        padding: 7px 0;
+        color: var(--w-fg);
+        font-size: 13px;
+        font-weight: 560;
+        line-height: 1.35;
+    }
+    .rw-quiet .item .src {
+        display: block;
+        color: var(--w-mu);
+        font-size: 11.5px;
+        font-weight: 400;
+    }
+    .rw-quiet .item .region {
+        margin-bottom: 8px;
+    }
+</style>
+<section class="rw rw-quiet c-digest" data-widget></section>
+<script>
+    /*
+     * DATA: the card's `data` (window.NADI_WIDGET_DATA), or this sample when there is none.
+     *   source      small line over the title
+     *   title
+     *   topics[]    one tab each: { id, label, items[] }
+     *     items[]   { title, source, summary }  summary shows when the item is opened (keep 3-5 per topic)
+     *   action?     { label, propose, done }  propose: text offered to the chat; done: line shown after
+     */
+    const SAMPLE = {
+        source: "Radar · sáb 19 dic",
+        title: "Lecturas de la semana",
+        topics: [
+            {
+                id: "measure",
+                label: "Medición",
+                items: [
+                    {
+                        title: "Consentimiento básico y conversiones modeladas",
+                        source: "Boletín Medición · 6 min",
+                        summary:
+                            "Con el modo básico no llegan pings sin consentimiento, así que el modelado trabaja con menos señal. Conviene revisar el umbral antes de comparar meses.",
+                    },
+                    {
+                        title: "Checklist para cazar eventos duplicados en GA4",
+                        source: "Notas de analítica · 4 min",
+                        summary:
+                            "Seis comprobaciones rápidas: etiquetas dobles, historial del navegador en SPA y compras que se reenvían al recargar la página de gracias.",
+                    },
+                    {
+                        title: "Server-side tagging: cuándo compensa el coste",
+                        source: "Foro GTM · 9 min",
+                        summary:
+                            "Compensa con mucho tráfico de pago y ventanas de atribución largas. Para tiendas pequeñas, el mantenimiento pesa más que la mejora.",
+                    },
+                ],
+            },
+            {
+                id: "tools",
+                label: "Herramientas",
+                items: [
+                    {
+                        title: "Plantilla de plan de medición en una hoja",
+                        source: "Taller de datos · 3 min",
+                        summary:
+                            "Una pestaña por objetivo de negocio, con evento, parámetros, responsable y estado de validación.",
+                    },
+                    {
+                        title: "Depurar el dataLayer desde la consola: cinco atajos",
+                        source: "Notas de analítica · 5 min",
+                        summary:
+                            "Filtrar por evento, congelar el estado antes de un push y comparar dos pushes seguidos sin extensiones.",
+                    },
+                ],
+            },
+            {
+                id: "ai",
+                label: "IA",
+                items: [
+                    {
+                        title: "Agentes que escriben interfaz: plantillas por defecto",
+                        source: "Cuaderno de agentes · 8 min",
+                        summary:
+                            "Partir de una plantilla con estilo ya resuelto reduce la variación entre resultados y deja al agente centrarse en el contenido.",
+                    },
+                    {
+                        title: "Widgets sin red: qué cabe en HTML en línea",
+                        source: "Taller de datos · 5 min",
+                        summary:
+                            "Pestañas, gráficos SVG y estado guardado funcionan sin una sola petición; las fuentes y las imágenes van embebidas.",
+                    },
+                ],
+            },
+        ],
+        action: {
+            label: "Resumir todas",
+            propose: "Resume las lecturas del radar de esta semana.",
+            done: "Resumen pedido en el chat.",
+        },
+    };
+    let DATA = window.NADI_WIDGET_DATA ?? SAMPLE;
+
+    /* Fixed words of the controls. */
+    const LABELS = {
+        copy: "Copiar",
+        copied: "Copiado",
+        copyFailed: "No se pudo copiar",
+        undo: "Deshacer",
+    };
+
+    /* ─── Markup: every value is escaped; change the layout here ─── */
+
+    const esc = (value) =>
+        String(value ?? "").replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
+
+    const tabs = (group, options) =>
+        `<div class="seg" role="tablist" data-tabs="${group}">` +
+        options
+            .map(
+                (option, index) =>
+                    `<button type="button" role="tab" data-tab="${esc(option.id)}" aria-selected="${index === 0}">${option.dot ? `<i class="dot ${option.dot}"></i>` : ""}${esc(option.label)}</button>`,
+            )
+            .join("") +
+        `</div>`;
+
+    const panel = (group, id, isFirst, html) =>
+        `<div class="panel" role="tabpanel" data-panel="${group}:${esc(id)}"${isFirst ? "" : " hidden"}>${html}</div>`;
+
+    const more = (id, labelHtml) =>
+        `<button type="button" class="more" data-toggle="${esc(id)}" aria-expanded="false"><span>${labelHtml}</span></button>`;
+
+    const region = (id, html) =>
+        `<div class="region" data-region="${esc(id)}" hidden>${html}</div>`;
+
+    /** One proposed action: the button while pending, then what happened and an undo. */
+    function actionBar(action) {
+        if (!action) {
+            return "";
+        }
+
+        return (
+            `<div class="acts" data-when="pending"><button type="button" class="btn pri" data-outcome="done" data-propose="${esc(action.propose)}">${esc(action.label)}</button></div>` +
+            `<div class="done" data-when="done" hidden><span>${esc(action.done)}</span><button type="button" class="btn txt" data-outcome="pending">${esc(LABELS.undo)}</button></div>`
+        );
+    }
+
+    function topicView(topic) {
+        return (topic.items ?? [])
+            .map((item, index) => {
+                const id = `${topic.id}-${index}`;
+
+                return (
+                    `<div class="item">` +
+                    more(id, `${esc(item.title)}<span class="src">${esc(item.source)}</span>`) +
+                    region(id, `<p>${esc(item.summary)}</p>`) +
+                    `</div>`
+                );
+            })
+            .join("");
+    }
+
+    function view(data) {
+        const topics = data.topics ?? [];
+
+        return (
+            `<div class="hd"><div><p class="kick">${esc(data.source)}</p><h3 class="ttl">${esc(data.title)}</h3></div></div>` +
+            (topics.length > 1 ? tabs("topic", topics) : "") +
+            topics
+                .map((topic, index) => panel("topic", topic.id, index === 0, topicView(topic)))
+                .join("") +
+            actionBar(data.action)
+        );
+    }
+
+    /*
+     * Behaviour, the same in every radar-design template. It reads data-* attributes under the card:
+     *   data-tabs="g" > data-tab="id"     shows data-panel="g:id"
+     *   data-toggle="id"                  opens and closes data-region="id"
+     *   data-copy="id"                    copies the text of data-copy-src="id"
+     *   data-check="id" (checkbox)        counts into data-progress="count" and the --w-p width
+     *   data-outcome="x" [data-propose]   shows data-when="x", and proposes the text for the chat
+     * What the owner picked (tab, open sections, ticks, outcome) is saved with nadiWidget.saveState and survives new data.
+     */
+    (function () {
+        const root = document.querySelector("[data-widget]");
+        const api = window.nadiWidget || null;
+        const saved = (api && api.getState()) || {};
+        const state = {
+            tabs: Object.assign({}, saved.tabs),
+            open: Object.assign({}, saved.open),
+            checks: Object.assign({}, saved.checks),
+            outcome: saved.outcome || "pending",
+        };
+        const all = (selector) => Array.from(root.querySelectorAll(selector));
+
+        function save() {
+            if (api) {
+                api.saveState(state);
+            }
+        }
+
+        function selectTab(group, id) {
+            const panels = all("[data-panel]").filter((panel) =>
+                panel.dataset.panel.startsWith(`${group}:`),
+            );
+
+            if (!panels.some((panel) => panel.dataset.panel === `${group}:${id}`)) {
+                return;
+            }
+
+            panels.forEach((panel) => {
+                panel.hidden = panel.dataset.panel !== `${group}:${id}`;
+            });
+            all("[data-tab]")
+                .filter((tab) => tab.closest("[data-tabs]").dataset.tabs === group)
+                .forEach((tab) => {
+                    tab.setAttribute("aria-selected", String(tab.dataset.tab === id));
+                });
+            state.tabs[group] = id;
+        }
+
+        function setOpen(id, isOpen) {
+            all("[data-toggle]")
+                .filter((button) => button.dataset.toggle === id)
+                .forEach((button) => {
+                    button.setAttribute("aria-expanded", String(isOpen));
+                });
+            all("[data-region]")
+                .filter((region) => region.dataset.region === id)
+                .forEach((region) => {
+                    region.hidden = !isOpen;
+                });
+            state.open[id] = isOpen;
+        }
+
+        function showProgress() {
+            const boxes = all("[data-check]");
+
+            if (boxes.length === 0) {
+                return;
+            }
+
+            const done = boxes.filter((box) => box.checked).length;
+
+            root.style.setProperty("--w-p", `${Math.round((done / boxes.length) * 100)}%`);
+            all('[data-progress="count"]').forEach((node) => {
+                node.textContent = `${done}/${boxes.length}`;
+            });
+        }
+
+        function setOutcome(value) {
+            const known = all("[data-when]").some((node) => node.dataset.when === value);
+
+            state.outcome = known ? value : "pending";
+            all("[data-when]").forEach((node) => {
+                node.hidden = node.dataset.when !== state.outcome;
+            });
+        }
+
+        function copyWithSelection(text) {
+            const area = document.createElement("textarea");
+            let copied = false;
+
+            area.value = text;
+            area.setAttribute("readonly", "");
+            area.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+            root.appendChild(area);
+            area.select();
+
+            try {
+                copied = document.execCommand("copy");
+            } catch (error) {
+                copied = false;
+            }
+
+            area.remove();
+
+            return copied;
+        }
+
+        function copyText(text) {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                return navigator.clipboard.writeText(text).then(
+                    () => true,
+                    () => copyWithSelection(text),
+                );
+            }
+
+            return Promise.resolve(copyWithSelection(text));
+        }
+
+        function copyFrom(button) {
+            const source = all("[data-copy-src]").find(
+                (node) => node.dataset.copySrc === button.dataset.copy,
+            );
+            const label = button.textContent;
+
+            if (!source || button.dataset.busy) {
+                return;
+            }
+
+            button.dataset.busy = "1";
+            copyText(source.textContent).then((copied) => {
+                button.textContent = copied ? LABELS.copied : LABELS.copyFailed;
+                setTimeout(() => {
+                    button.textContent = label;
+                    delete button.dataset.busy;
+                }, 1400);
+            });
+        }
+
+        /** Draws the card from the data, then puts back what the owner had picked. */
+        function draw() {
+            root.innerHTML = view(DATA);
+            Object.keys(state.tabs).forEach((group) => selectTab(group, state.tabs[group]));
+            Object.keys(state.open).forEach((id) => setOpen(id, state.open[id] === true));
+            all("[data-check]").forEach((box) => {
+                if (typeof state.checks[box.dataset.check] === "boolean") {
+                    box.checked = state.checks[box.dataset.check];
+                }
+            });
+            setOutcome(state.outcome);
+            showProgress();
+        }
+
+        root.addEventListener("click", (event) => {
+            const target = event.target.closest(
+                "[data-tab], [data-toggle], [data-copy], [data-outcome]",
+            );
+
+            if (!target || !root.contains(target)) {
+                return;
+            }
+
+            if (target.dataset.tab) {
+                selectTab(target.closest("[data-tabs]").dataset.tabs, target.dataset.tab);
+            } else if (target.dataset.toggle) {
+                setOpen(target.dataset.toggle, target.getAttribute("aria-expanded") !== "true");
+            } else if (target.dataset.copy) {
+                copyFrom(target);
+
+                return;
+            } else {
+                if (target.dataset.propose && api) {
+                    api.proposeAction(target.dataset.propose);
+                }
+
+                setOutcome(target.dataset.outcome);
+            }
+
+            save();
+        });
+
+        root.addEventListener("change", (event) => {
+            const box = event.target;
+
+            if (!box.dataset || !box.dataset.check) {
+                return;
+            }
+
+            state.checks[box.dataset.check] = box.checked;
+            showProgress();
+            save();
+        });
+
+        addEventListener("nadi-widget-data", (event) => {
+            DATA = event.detail ?? SAMPLE;
+            draw();
+        });
+
+        draw();
+    })();
+</script>

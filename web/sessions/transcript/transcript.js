@@ -86,6 +86,7 @@ import {
 } from "../../extensions/agy-links.js";
 import { BotChangeCall } from "../../extensions/nadi.js";
 import { ApprovalSubject, evalApproval, evalReceipts } from "./eval-card.js";
+import { toolCards } from "../../extensions/extension-ui.js";
 
 const REPORT = /^\[subagent (\S+) (answered|failed)([^\]]*)\]\s?([\s\S]*)$/;
 /** Where the next report starts, in a message of several that arrived together (`extensions/subagents.ts`). */
@@ -3533,17 +3534,7 @@ function Items({ items, results, slots, approvals, busy, past = false, conversat
             />
         <//>`;
         const lastCall = item.steps.findLast((step) => step.block.type === "toolCall");
-        const receipts = item.steps
-            .flatMap(({ block }) =>
-                block.type === "toolCall" ? startedTasks(block, results.get(block.id)?.text) : [],
-            )
-            .flatMap((id) => (conv.view.delegations ?? []).filter((row) => row.id === id))
-            // A 1:1 hand-off always goes to a bot: its receipt says so (`Bot · Host`), as a Group's does.
-            .map(
-                (task) =>
-                    html`<${TaskReceipt} key=${task.id} task=${{ ...task, kind: task.kind ?? "bot" }} />`,
-            )
-            .concat(evalReceipts(item.steps, results));
+        const receipts = stepReceipts(item.steps, results, conv.view, conversationId);
 
         // Stopped in a call, no answer follows to say so: the run ends here, as a stopped answer does.
         if (
@@ -3563,6 +3554,26 @@ function Items({ items, results, slots, approvals, busy, past = false, conversat
             </div>`,
         ];
     });
+}
+
+/** What shows under a group of calls, outside its fold: hand-off receipts, eval runs, and extensions' tool cards. */
+function stepReceipts(steps, results, view, conversationId) {
+    return (
+        steps
+            .flatMap(({ block }) =>
+                block.type === "toolCall" ? startedTasks(block, results.get(block.id)?.text) : [],
+            )
+            .flatMap((id) => (view.delegations ?? []).filter((row) => row.id === id))
+            // A 1:1 hand-off always goes to a bot: its receipt says so (`Bot · Host`), as a Group's does.
+            .map(
+                (task) =>
+                    html`<${TaskReceipt} key=${task.id} task=${{ ...task, kind: task.kind ?? "bot" }} />`,
+            )
+            .concat(
+                evalReceipts(steps, results),
+                toolCards(steps, results, conversationId, stepResult),
+            )
+    );
 }
 
 /** When the runs this tab saw started, per conversation: the newest message then, and the time. */
@@ -3882,7 +3893,7 @@ function windowStart(rows, from) {
 const JUMP_START_PX = 12;
 const JUMP_SPAN_PX = 100;
 
-/** Mirrors how far `element` has scrolled off the bottom into `--jump-p` (0..1) on its pane so Scratch and Jump move together. */
+/** Mirrors scroll distance off the bottom into `--jump-p` (0..1) on Jump and Scratch only so scrolling skips transcript restyle. */
 function syncJumpProgress(element, forceZero = false) {
     const host = element?.parentElement;
 
@@ -3894,22 +3905,19 @@ function syncJumpProgress(element, forceZero = false) {
         ? 0
         : Math.max(0, element.scrollHeight - element.scrollTop - element.clientHeight);
     const p = dist <= JUMP_START_PX ? 0 : Math.min(1, (dist - JUMP_START_PX) / JUMP_SPAN_PX);
-
     const next = p.toFixed(3);
-    const up = p > 0;
-    const ready = p >= 0.2;
+    const setAttr = (name, on) => host.hasAttribute(name) !== on && host.toggleAttribute(name, on);
 
-    if (host.style.getPropertyValue("--jump-p") !== next) {
-        host.style.setProperty("--jump-p", next);
+    for (const target of host.querySelectorAll(
+        ":scope > .jump-anchor > .jump, :scope > .scratch-anchor",
+    )) {
+        if (target.style.getPropertyValue("--jump-p") !== next) {
+            target.style.setProperty("--jump-p", next);
+        }
     }
 
-    if (host.hasAttribute("data-jump-up") !== up) {
-        host.toggleAttribute("data-jump-up", up);
-    }
-
-    if (host.hasAttribute("data-jump-ready") !== ready) {
-        host.toggleAttribute("data-jump-ready", ready);
-    }
+    setAttr("data-jump-up", p > 0);
+    setAttr("data-jump-ready", p >= 0.2);
 
     return dist;
 }

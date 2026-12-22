@@ -7,6 +7,8 @@ import {
     type ToolExecutionResult,
     type ToolRegistration,
 } from "@earendil-works/pi-durable";
+import { briefCard, listCards, toolChange, type RadarState } from "../nadi-radar/cards.ts";
+import { plain } from "../nadi-radar/refresh.ts";
 import { projectTrialTools, type TrialToolView } from "./trial-runtime.ts";
 import { trialRecall, type TrialRecall } from "./trial-recall.ts";
 import { ROUTING_STUBS, STUB_TRIAL_TOOLS } from "./trial-policy.ts";
@@ -33,6 +35,7 @@ function card(id: string, kind: string, body: string, title = body) {
 
 function newState({ memoryCards: seeds = [], history = [], recall }: TrialStubContext) {
     const cards = seeds.map((body, index) => card(`eval-seed-${index + 1}`, "lesson", body));
+    const radar: RadarState = { cards: {} };
 
     // A status lookup is local to this lease. Never retain the caller’s brief or reason.
     const receipts = new Map<string, string>();
@@ -43,6 +46,8 @@ function newState({ memoryCards: seeds = [], history = [], recall }: TrialStubCo
         recall,
         cards,
         receipts,
+        radar,
+        nextRadar: 1,
         nextLesson: 1,
         nextCard: 1,
         nextFeedback: 1,
@@ -309,6 +314,35 @@ const handlers: Record<string, StubHandler> = {
 
         return JSON.stringify({ ok: true, id: card.id });
     },
+    radar_card: (args, state) => {
+        const by = { botId: "eval-bot", bot: "EvalBot", sessionId: 1 };
+
+        if (args.op === "list") {
+            const cards = listCards(state.radar, { by })
+                .filter((card) => card.status === "active" || card.pinned)
+                .map(briefCard);
+
+            return JSON.stringify({ ok: true, action: "list", cards });
+        }
+
+        const newId = `rc-eval-${state.nextRadar++}`;
+        const callKey = `eval:${newId}`;
+        const done = toolChange(
+            state.radar,
+            args as Parameters<typeof toolChange>[1],
+            by,
+            callKey,
+            newId,
+            Date.now(),
+        );
+        const receipt = { ok: true, cardId: done.cardId, action: done.action };
+        const short = { ...receipt, status: done.card?.status, pinned: done.card?.pinned };
+
+        return {
+            ...textReply(JSON.stringify(short)),
+            details: done.card ? { ...receipt, card: plain(done.card) } : receipt,
+        };
+    },
     report_feedback: (args, state) => {
         const id = `trial-fb-${state.nextFeedback++}`;
 
@@ -377,6 +411,7 @@ export function createTrialStubRegistry(
     const guides = [
         "ask",
         "feedback_reporting",
+        "radar",
         "artifacts",
         "samskara_memory",
         "subagents",

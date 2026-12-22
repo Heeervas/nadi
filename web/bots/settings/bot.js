@@ -7,6 +7,7 @@ import { FileBotName, useFileBotRename } from "./bot-rename.js";
 import { BotManageTab, NewBotPlacement, useWorkspaceEdit } from "./bot-manage.js";
 import { BotBasicsModel, BotModelPickerModal, modelKey } from "./bot-model.js";
 import { BotAutoEquip, BotRecommend, useRecommendCut } from "./bot-recommend.js";
+import { BotProactivity, useBotProactivity } from "./bot-proactivity.js";
 import { botSaveProgress, saveBotFollowUps, saveBotPolicy } from "./bot-sheet-save.js";
 import {
     basicsSaveField,
@@ -1286,10 +1287,11 @@ function botInstructionsSummary(bot, core, view, id, instructions) {
 
 function useBotFollowUps(id, bot, extensionSaves, handleExtensionSave) {
     const [draft, setDraft] = useState(undefined);
+    const pro = useBotProactivity(id, bot);
     const saved = bot?.defaultSpeed ?? null;
     const speed = draft === undefined ? saved : draft;
     const dirty = saved !== speed;
-    const reset = () => setDraft(undefined);
+    const reset = () => (setDraft(undefined), pro.reset());
 
     const jobs = () => {
         const followUps = [...extensionSaves].map(([key, { run, title }]) => ({
@@ -1307,7 +1309,7 @@ function useBotFollowUps(id, bot, extensionSaves, handleExtensionSave) {
             followUps.unshift({
                 label: "Chat speed",
                 run: () => api(`bots/${id}/model/speed`, { speed }),
-                onSaved: reset,
+                onSaved: () => setDraft(undefined),
                 fieldForError: () => ({
                     label: "Chat speed",
                     selector: ".bot-model-fields .model-fast",
@@ -1315,10 +1317,18 @@ function useBotFollowUps(id, bot, extensionSaves, handleExtensionSave) {
             });
         }
 
-        return followUps;
+        return pro.dirty ? [pro.job(), ...followUps] : followUps;
     };
 
-    return { jobs, reset, dirty: dirty || extensionSaves.size > 0, speed, setSpeed: setDraft };
+    return {
+        jobs,
+        reset,
+        dirty: dirty || pro.dirty || extensionSaves.size > 0,
+        speed,
+        setSpeed: setDraft,
+        proactivity: pro.value,
+        setProactivity: pro.set,
+    };
 }
 
 /** `id`: the bot's session, to change it; none to make a new one. */
@@ -1837,13 +1847,7 @@ export function BotSheet({ id, initialTab }) {
                                 main: bot?.main === true,
                             })}
                         </div>
-                        <button
-                            type="button"
-                            class="button small"
-                            onClick=${openAppearance}
-                        >
-                            Appearance
-                        </button>
+                        <button type="button" class="button small" onClick=${openAppearance}>Appearance</button>
                     </div>
                 </div>
                 ${bot !== undefined && owner && html`<${BotSaveSource} bot=${bot} toolsView=${core.toolsView} />`}
@@ -1902,6 +1906,7 @@ export function BotSheet({ id, initialTab }) {
                         disabled=${file !== undefined && (fileMemory === undefined || bot.fileGone === true || bot.fileClaimReleased === true)}
                     />`
                 }
+                <${BotProactivity} bot=${bot} owner=${owner} botModel=${guards.modelCheck.effective} value=${pending.proactivity} onChange=${pending.setProactivity} />
                 <${BotTextFields}
                     existing=${editing !== undefined}
                     instructions=${{

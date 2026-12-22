@@ -6,9 +6,39 @@ const NO_BRANCHES = Object.freeze([]);
 /** Linked sessions under one row: active ones first, then the rest, newest first in each. Row fields only. */
 const SIBLINGS = { isActive: isActiveSession, tieOf: (session) => session.id ?? 0 };
 
+function buildFamily(session, children, count, excludeRecencyIds) {
+    const family = [];
+    const pending = [{ session, branches: NO_BRANCHES, descendants: count(session.id) }];
+    let updatedAt = session.updatedAt;
+
+    while (pending.length > 0) {
+        const row = pending.pop();
+        const descendants = children.get(row.session.id);
+
+        family.push(row);
+
+        if (!excludeRecencyIds?.has(row.session.id)) {
+            updatedAt = Math.max(updatedAt, row.session.updatedAt);
+        }
+
+        for (let index = descendants.length - 1; index >= 0; index--) {
+            pending.push({
+                session: descendants[index],
+                branches: [...row.branches, index < descendants.length - 1],
+                descendants: count(descendants[index].id),
+            });
+        }
+    }
+
+    return { family, updatedAt };
+}
+
 // Presentation only: linked and delegated chats stay independent sessions. The list and workspace numbers
 // (`store.js`) share this order, so it reads nothing but the rows.
-export function sessionForest(shown, { pinned = [], folders = false } = {}) {
+export function sessionForest(
+    shown,
+    { pinned = [], folders = false, excludeRecencyIds = null } = {},
+) {
     const byId = new Map(shown.map((session) => [session.id, session]));
     const pins = new Set(pinned);
     const parents = new Map();
@@ -99,25 +129,7 @@ export function sessionForest(shown, { pinned = [], folders = false } = {}) {
             continue;
         }
 
-        const family = [];
-        const pending = [{ session, branches: NO_BRANCHES, descendants: count(session.id) }];
-        let updatedAt = session.updatedAt;
-
-        while (pending.length > 0) {
-            const row = pending.pop();
-            const descendants = children.get(row.session.id);
-
-            family.push(row);
-            updatedAt = Math.max(updatedAt, row.session.updatedAt);
-
-            for (let index = descendants.length - 1; index >= 0; index--) {
-                pending.push({
-                    session: descendants[index],
-                    branches: [...row.branches, index < descendants.length - 1],
-                    descendants: count(descendants[index].id),
-                });
-            }
-        }
+        const { family, updatedAt } = buildFamily(session, children, count, excludeRecencyIds);
 
         rows.set(session.id, family);
         roots.push({ ...session, updatedAt });

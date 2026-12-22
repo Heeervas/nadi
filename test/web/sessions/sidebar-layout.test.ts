@@ -12,6 +12,9 @@ import {
     folderRailAbbr,
     groupKey,
     isItemPinned,
+    isPulsePinned,
+    isRoutinePinned,
+    isValidRoutineKey,
     moveItemInFolder,
     moveTopOrder,
     normalizeSidebarLayout,
@@ -24,6 +27,8 @@ import {
     toggleFolderSeparator,
     togglePinnedCollapsed,
     togglePinnedItem,
+    togglePinnedPulse,
+    togglePinnedRoutine,
     togglePinnedSession,
     // @ts-expect-error: a browser module, without types.
 } from "../../../web/sessions/list/sidebar-layout.js";
@@ -32,6 +37,7 @@ import {
     expandedSidebarProfileSessions,
     globalSessionRows,
     inBotList,
+    optedInRoutineLatestIds,
     paneActivity,
     profileSessions,
     resolveBotActiveDelegations,
@@ -453,6 +459,119 @@ test("selectBotRoutineSessions picks max 1 per routine by waiting > working > fa
 
     assert.equal(
         lingering.some((c: { id: number }) => c.id === 206),
+        true,
+    );
+});
+
+test("selectBotRoutineSessions retains pinned routine runs without stealing actionable slot", () => {
+    const pinnedSessions = [
+        { id: 1, bot: { id: "om", name: "Om", main: true }, updatedAt: 2000 },
+        { id: 10, profileId: "om", botSidebarSession: true, updatedAt: 1900 },
+        { id: 11, profileId: "om", botSidebarSession: true, updatedAt: 1800 },
+        {
+            id: 301,
+            profileId: "om",
+            routine: "s1",
+            routineRun: { home: 40, schedule: "s1" },
+            updatedAt: 500,
+        },
+        {
+            id: 302,
+            profileId: "om",
+            routine: "s1",
+            routineRun: { home: 40, schedule: "s1" },
+            failed: true,
+            updatedAt: 1500,
+        },
+    ];
+    const pickedWithPin = selectBotRoutineSessions(pinnedSessions, "om", {
+        pinnedIds: [301],
+        isFailed: (c: { id: number }) => c.id === 301 || c.id === 302,
+    });
+
+    assert.deepEqual(
+        pickedWithPin.map((c: { id: number }) => c.id),
+        [302, 301],
+    );
+    assert.equal(
+        inBotList(pinnedSessions[3], pinnedSessions, 1, {
+            pinnedByBot: { om: [301] },
+        }),
+        true,
+    );
+});
+
+test("opted-in routines select latest run by createdAt, bypass recent caps, and keep single-chat routines", () => {
+    const base = normalizeSidebarLayout({
+        pinnedRoutines: ["40:s1", "1:constructor", "0:bad"],
+        pinnedPulses: ["om", "__proto__"],
+    });
+
+    assert.deepEqual(base.pinnedRoutines, ["40:s1"]);
+    assert.deepEqual(base.pinnedPulses, ["om"]);
+    assert.equal(isValidRoutineKey("40:s1"), true);
+    assert.equal(isValidRoutineKey("1:constructor"), false);
+    assert.equal(isRoutinePinned(togglePinnedRoutine(base, "50:s2"), "50:s2"), true);
+    assert.equal(isPulsePinned(togglePinnedPulse(base, "work"), "work"), true);
+
+    const sessions = [
+        { id: 1, bot: { id: "om", name: "Om", main: true }, updatedAt: 5000 },
+        { id: 10, profileId: "om", botSidebarSession: true, createdAt: 4000, updatedAt: 4000 },
+        { id: 11, profileId: "om", botSidebarSession: true, createdAt: 3000, updatedAt: 3000 },
+        {
+            id: 401,
+            profileId: "om",
+            routine: "s1",
+            routineRun: { home: 40, schedule: "s1" },
+            createdAt: 1000,
+            updatedAt: 4500,
+        },
+        {
+            id: 402,
+            profileId: "om",
+            routine: "s1",
+            routineRun: { home: 40, schedule: "s1" },
+            createdAt: 2000,
+            updatedAt: 2000,
+        },
+        { id: 500, profileId: "om", routine: "s2", createdAt: 1500, updatedAt: 1500 },
+    ];
+    const latest = optedInRoutineLatestIds(sessions, "om", ["40:s1", "500:s2"]);
+
+    assert.deepEqual([...latest].sort(), [402, 500]);
+    const visible = sidebarProfileSessions(sessions, "om", 1, {
+        includeRoutines: true,
+        pinnedRoutineKeys: ["40:s1", "500:s2"],
+    });
+
+    assert.equal(
+        visible.some((c: { id: number }) => c.id === 402),
+        true,
+        "opted-in latest run bypasses recent cap",
+    );
+    assert.equal(
+        visible.some((c: { id: number }) => c.id === 401),
+        false,
+        "older replied run does not hijack opted-in latest slot",
+    );
+    assert.equal(
+        visible.some((c: { id: number }) => c.id === 500),
+        true,
+        "single-chat opted-in routine stays visible",
+    );
+    assert.equal(inBotList(sessions[4], sessions, 1, { pinnedRoutineKeys: ["40:s1"] }), true);
+    const bothActionable = selectBotRoutineSessions(sessions, "om", {
+        pinnedRoutineKeys: ["40:s1"],
+        isFailed: (c: { id: number }) => c.id === 401 || c.id === 402,
+    });
+
+    assert.equal(
+        bothActionable.some((c: { id: number }) => c.id === 401),
+        true,
+        "separate actionable run survives beside actionable opted-in latest run",
+    );
+    assert.equal(
+        bothActionable.some((c: { id: number }) => c.id === 402),
         true,
     );
 });

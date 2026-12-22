@@ -29,7 +29,12 @@ import {
 } from "@earendil-works/pi-durable";
 import { CodemodeBudgetDoc } from "../storage/docs.ts";
 import type { NadiHost } from "../extension-runtime/host.ts";
-import { pausableSandbox, SCRIPT_CALLS, TIMEOUT_NOTE } from "../nadi/tools/codemode-budget.ts";
+import {
+    pausableSandbox,
+    SCRIPT_CALLS,
+    SCRIPT_CONCURRENCY,
+    TIMEOUT_NOTE,
+} from "../nadi/tools/codemode-budget.ts";
 import { COMPUTER_ENV_ID } from "../nadi/computer/computer.ts";
 
 import { projectTrialTools } from "./nadi-evals/trial-runtime.ts";
@@ -48,11 +53,13 @@ type CodemodeHost = Pick<
 > & { approvals?: NadiHost["approvals"] };
 
 const BATCHING_HINT =
-    "Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output instead of making many separate calls.";
+    "Prefer codemode to batch independent tool calls (3+ reads or searches), chain calls, or filter large outputs.";
 
 /** pi-codemode's `MAX_STORE_TOTAL_CHARS`: what `store()` may hold per session, in key plus JSON characters. */
 const STORE_LIMIT_CHARS = 1024 * 1024;
-const NADI_DESCRIPTION = `The owner's script time caps timeout_ms (the codemode section shows it); approval waits don't count. \`await storeStats()\`: { totalChars, limitChars, keyCount, keys: [{ key, chars }] }, largest first, of the committed store.`;
+const NADI_DESCRIPTION = `Use Promise.allSettled for independent calls in sequential batches of at most ${SCRIPT_CONCURRENCY} concurrent calls (${SCRIPT_CALLS} total per script).
+Direct-only tools are unavailable on \`tools\`. No setTimeout. The owner's script time (shown in the codemode section) caps timeout_ms; approval waits don't count.
+\`await storeStats()\`: { totalChars, limitChars, keyCount, keys: [{ key, chars }] }, largest first, of the committed store.`;
 
 async function storeStats(api: ToolExecutionApi, context: Context) {
     const values =

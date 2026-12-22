@@ -212,26 +212,6 @@
 
 /* ─── The home screen: as it is, quieter ─── */
 
-[data-part~="home-logo"] {
-    font-size: 10px;
-    color: color-mix(in oklab, var(--brand) 78%, var(--bg));
-}
-
-[data-part~="home-title"] {
-    font-family: var(--sans);
-    font-size: 16px;
-}
-
-[data-part~="home-title"] b {
-    color: var(--text);
-}
-
-[data-part~="home-color"] {
-    width: 12px;
-    height: 12px;
-    border-radius: var(--r-mark);
-}
-
 /* `button` and `primary` are the documented classes of the app's buttons. */
 [data-part~="home-actions"] .button {
     border-color: var(--line);
@@ -241,9 +221,4 @@
 
 [data-part~="home-actions"] .button.primary {
     background: var(--accent-fill);
-}
-
-[data-part~="home-recent-key"] {
-    border-color: var(--hair-2);
-    border-radius: var(--r-tag);
 }

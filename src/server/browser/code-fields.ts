@@ -215,6 +215,7 @@ function codeEntry(text: string, label: string, clicked: number, boxes: number) 
     if (code.length === 0) {
         throw new BrowserError(
             `Nothing was typed into ${label}: its boxes take letters and digits, and "${text}" has none.`,
+            { rejected: true },
         );
     }
 
@@ -227,6 +228,7 @@ function codeEntry(text: string, label: string, clicked: number, boxes: number) 
     if (code.length > boxes - from) {
         throw new BrowserError(
             `Nothing was typed into ${label}: the code has ${String(code.length)} letters and digits, and its row ${String(boxes - from)} boxes${from > 0 ? ` from the one clicked on` : ""}.`,
+            { rejected: true },
         );
     }
 

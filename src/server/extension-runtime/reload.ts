@@ -92,6 +92,7 @@ const ORDER = [
     "session-title.ts",
     "session-cleanup.ts",
     "nadi-apps.ts",
+    "nadi-radar.ts",
     "nadi-classify.ts",
     "nadi-skill-organize.ts",
     "nadi-tools-ui.ts",
@@ -145,6 +146,7 @@ const TITLES: Record<string, string> = {
     "session-title.ts": "Session titles",
     "session-cleanup.ts": "Session cleanup",
     "nadi-apps.ts": "Apps",
+    "nadi-radar.ts": "Radar",
     "nadi-classify.ts": "Classify",
     "nadi-skill-organize.ts": "Organize skills",
     "nadi-tools-ui.ts": "Tools page",
@@ -202,6 +204,7 @@ const MODULE_TOOLS = {
     "nadi-classify.ts": ["classify", "skill_sort_dry_run"],
     "nadi-evals.ts": ["eval_mcp", "eval_list", "eval_get", "eval_draft", "eval_run", "eval_report"],
     "nadi-feedback.ts": ["report_feedback"],
+    "nadi-radar.ts": ["radar_card"],
     "nadi-external-history.ts": ["external_history_search", "external_history_read"],
     "nadi-samskara.ts": [
         "samsk_context",

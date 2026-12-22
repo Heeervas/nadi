@@ -22,7 +22,8 @@ Use this guide on request, for example: `/skill:workspace-organization Help me d
 
 ```text
 <assigned-bot-home>/
-  AGENTS.md              Short map of what the bot owns and where work goes
+  AGENTS.md              Short map of what the bot owns and where work goes (loaded by Nadi)
+  GOALS.md               Optional active multi-day owner outcomes (loaded by Nadi when non-empty)
   DESK.md                Optional review, waiting-on and next-action links
   inbox/                 Unfiled captures and files
   areas/<area>/          Ongoing responsibilities and local working context

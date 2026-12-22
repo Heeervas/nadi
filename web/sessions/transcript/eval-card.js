@@ -314,7 +314,15 @@ function activeCardStatus({ card, live, state }) {
     };
 }
 
+function queuedStatus({ queuePosition }) {
+    return queuePosition ? `Queued #${queuePosition}` : "Queued";
+}
+
 function settledCardStatus({ card, live, state }) {
+    if (state === "queued") {
+        return { title: card.name, status: queuedStatus(live ?? card) };
+    }
+
     const verdict = state === "done" && live && finishedVerdict(live);
 
     return {
@@ -350,6 +358,13 @@ function EvalRunStatus({ card, live, state, onOpen, onAction, busy }) {
                     <${Icon} name="stop" size=${13} /> Stop
                 <//>`
             }
+            ${
+                state === "queued" &&
+                html`<${CardButton}
+                busy=${busy}
+                onClick=${() => onAction("dequeue")}
+            >Remove from queue<//>`
+            }
             <${CardButton} kind=${state === "done" ? "primary" : ""} onClick=${onOpen}>Open in Eval Lab<//>
             ${state === "paused" && pending > 0 && html`<${CardButton} kind="primary" busy=${busy} onClick=${() => onAction("resume")}>Continue (${pending})<//>`}
         </div>`;
@@ -376,12 +391,13 @@ function EvalRunCard({ card }) {
                 setProgress((last) => ({ live: progress ?? last.live, unavailable: !progress }));
             }
 
-            return progress?.state === "running";
+            return progress?.state === "running" || progress?.state === "queued";
         },
         { every: 2500 },
         [card.runId, card.manifestHash, refresh],
     );
-    const state = live?.state === "preview" ? card.state : (live?.state ?? card.state);
+    const keepReceipt = live?.state === "preview" && card.state !== "queued";
+    const state = keepReceipt ? card.state : (live?.state ?? card.state);
     const onOpen = () => openLab({ runId: card.runId });
 
     const onAction = (action) => {

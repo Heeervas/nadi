@@ -80,6 +80,7 @@ const stubNames = [
     "samsk_add",
     "samsk_update",
     "report_feedback",
+    "radar_card",
     "session_title",
     "chat_search",
 ];

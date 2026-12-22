@@ -25,7 +25,7 @@ import { limitRow } from "../../runtime/limits.ts";
 const SCRIPT_TIMEOUT_MS = limitRow("codemodeTimeoutSeconds").default * 1000;
 
 export const SCRIPT_CALLS = 200;
-const SCRIPT_CONCURRENCY = 8;
+export const SCRIPT_CONCURRENCY = 8;
 
 /** The codemode argument carrying the one-line warning for a `timeout_ms` above the owner's cap. */
 export const TIMEOUT_NOTE = "timeoutNote";

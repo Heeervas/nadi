@@ -3,6 +3,7 @@ import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { NadiApp } from "../../app.ts";
 import { findModel, isThinkingLevel, THINKING_LEVELS } from "../../models/providers/models.ts";
+import { checkedSpeed, type RequestSpeed } from "../../models/providers/request-speed.ts";
 import { parseProfileModel } from "../bots/profile-model.ts";
 
 export const VISION_TOOL = "vision_analyze";
@@ -25,6 +26,12 @@ export type FunctionModels = {
     /** The one classifier model every `host.classify` call uses: an exact `provider/modelId`, never a fallback. */
     classifyModel?: string;
     imageModel?: string;
+    /** Runs a bot's background pulses (Proactivity); blank uses the bot's own model. */
+    proactivityModel?: string;
+    /** Thinking level for background pulses; blank uses the bot's own thinking level. */
+    proactivityThinking?: ModelThinkingLevel;
+    /** Request speed for background pulses; blank uses normal. */
+    proactivitySpeed?: RequestSpeed;
     /** Opt-in flag (off by default) for Pulse Nano local ONNX CPU classification on supported local checks. */
     localClassifierEnabled?: boolean;
     transcriptionBaseUrl?: string;
@@ -71,6 +78,9 @@ const OWNER_ONLY_KEYS = [
     "visionFallback",
     "classifyModel",
     "imageModel",
+    "proactivityModel",
+    "proactivityThinking",
+    "proactivitySpeed",
     "localClassifierEnabled",
     ...TRANSCRIPTION_KEYS,
     ...TTS_KEYS,
@@ -192,7 +202,39 @@ function parseVisionMode(value: unknown): VisionMode {
     throw new Error("use describe, native, or on-demand.");
 }
 
+type ChoiceKey = "compactionThinking" | "proactivityThinking" | "proactivitySpeed";
+
+function isChoiceKey(key: keyof FunctionModels): key is ChoiceKey {
+    return (
+        key === "compactionThinking" || key === "proactivityThinking" || key === "proactivitySpeed"
+    );
+}
+
+function applyChoiceField(settings: FunctionModels, key: ChoiceKey, value: unknown) {
+    if (value === "") {
+        return;
+    }
+
+    if (key === "proactivitySpeed") {
+        settings.proactivitySpeed = checkedSpeed(value);
+
+        return;
+    }
+
+    if (!isThinkingLevel(value)) {
+        throw new Error(`use one of ${THINKING_LEVELS.join(", ")}.`);
+    }
+
+    settings[key] = value;
+}
+
 function applyField(settings: FunctionModels, key: keyof FunctionModels, value: unknown) {
+    if (isChoiceKey(key)) {
+        applyChoiceField(settings, key, value);
+
+        return;
+    }
+
     if (isAudioTextKey(key)) {
         const { check, hint } = AUDIO_TEXT[key];
 
@@ -247,13 +289,6 @@ function applyField(settings: FunctionModels, key: keyof FunctionModels, value: 
                 settings.localClassifierEnabled = true;
             }
 
-            break;
-        case "compactionThinking":
-            if (!isThinkingLevel(value)) {
-                throw new Error(`use one of ${THINKING_LEVELS.join(", ")}.`);
-            }
-
-            settings.compactionThinking = value;
             break;
         case "transcriptionTimeoutSec":
             if (

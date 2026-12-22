@@ -101,6 +101,8 @@ const job = {
     starting: false,
     startCancelled: false,
     intent: "insert",
+    draftAtSend: null,
+    prefillAtSend: 0,
     origin: null,
     owner: null,
     draftFallback: null,
@@ -169,6 +171,8 @@ function resetJob() {
     job.starting = false;
     job.startCancelled = false;
     job.intent = "insert";
+    job.draftAtSend = null;
+    job.prefillAtSend = 0;
     job.origin = null;
     job.owner = null;
     job.draftFallback = null;
@@ -248,7 +252,52 @@ function canUseOrigin(entry, origin, owner) {
     );
 }
 
-function deliverTranscript(origin, intent, owner, transcript, limitNotice, draftFallback) {
+/** Downgrade any pending voice auto-send for `origin` to insert-only (e.g. when a prefill updates its draft). */
+export function cancelVoiceAutoSend(origin) {
+    if (job.origin === origin && job.intent === "send") {
+        job.intent = "insert";
+    }
+}
+
+function captureSendSnapshot(intent) {
+    job.intent = intent;
+    job.draftAtSend = intent === "send" ? (job.owner?.box.current?.value ?? "") : null;
+    job.prefillAtSend = store.state?.composerPrefill?.n ?? 0;
+}
+
+function canAutoSend({
+    live,
+    origin,
+    owner,
+    value,
+    originalTrimmed,
+    intent,
+    draftAtSend,
+    prefillAtSend,
+}) {
+    const prefill = store.state?.composerPrefill;
+    const prefilled = prefill?.id === origin && (prefill.n ?? 0) !== prefillAtSend;
+
+    return (
+        intent === "send" &&
+        !prefilled &&
+        value === draftAtSend &&
+        canUseOrigin(live, origin, owner) &&
+        !originalTrimmed.startsWith("/") &&
+        !originalTrimmed.startsWith("!")
+    );
+}
+
+function deliverTranscript({
+    origin,
+    intent,
+    owner,
+    transcript,
+    limitNotice,
+    draftFallback,
+    draftAtSend,
+    prefillAtSend,
+}) {
     if (limitNotice) {
         notify("info", "Stopped at the length limit; tap the mic to continue.");
     }
@@ -279,10 +328,16 @@ function deliverTranscript(origin, intent, owner, transcript, limitNotice, draft
         live.onText(joined, at);
 
         if (
-            intent === "send" &&
-            canUseOrigin(live, origin, owner) &&
-            !originalTrimmed.startsWith("/") &&
-            !originalTrimmed.startsWith("!")
+            canAutoSend({
+                live,
+                origin,
+                owner,
+                value,
+                originalTrimmed,
+                intent,
+                draftAtSend,
+                prefillAtSend,
+            })
         ) {
             live.onSend?.(joined);
         }
@@ -353,13 +408,24 @@ async function runTranscription(modelOverride) {
         const owner = job.owner;
         const draftFallback = job.draftFallback;
         const limitNotice = job.limitNotice;
+        const draftAtSend = job.draftAtSend;
+        const prefillAtSend = job.prefillAtSend;
         const transcript = job.segments
             .map((segment) => segment.text.trim())
             .filter(Boolean)
             .join(" ");
 
         resetJob();
-        deliverTranscript(origin, intent, owner, transcript, limitNotice, draftFallback);
+        deliverTranscript({
+            origin,
+            intent,
+            owner,
+            transcript,
+            limitNotice,
+            draftFallback,
+            draftAtSend,
+            prefillAtSend,
+        });
     } catch (error) {
         if (abort.signal.aborted) {
             return;
@@ -543,7 +609,7 @@ function stopRecording(intent = "insert") {
         return;
     }
 
-    job.intent = intent;
+    captureSendSnapshot(intent);
     job.stopping = true;
     stopTick();
     emit();
