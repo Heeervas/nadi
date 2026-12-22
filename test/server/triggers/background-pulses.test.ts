@@ -15,14 +15,15 @@ import { requestFor } from "../../../src/server/sessions/submissions/requests.ts
 import { RequestSpeedDoc, SessionsDoc } from "../../../src/server/storage/docs.ts";
 import { pulseDue } from "../../../src/server/triggers/background-pulses.ts";
 import {
-    backoffGapMs,
     type BotPulseState,
     botPulse,
+    coolingTopics,
     pulseCostSummary,
     pulseLocalDay,
     PulseLogDoc,
+    recentEngagement,
     recordPulse,
-    trailingUnanswered,
+    topicCooldownGapMs,
 } from "../../../src/server/triggers/pulse-log.ts";
 import { pulsePrompt } from "../../../src/server/triggers/pulse-prompt.ts";
 import {
@@ -867,12 +868,11 @@ test("manual pulses bypass activity; automatic pulses wait for real activity on 
     app.detach(client);
 });
 
-test("unanswered proactive backoff (3->24h, 4->48h, 5+->7d), pulse-chat reply reset, Vitals & GOALS.md prompt", async () => {
+test("per-topic cooldown (2->24h, 3->48h, 4+->7d) never freezes the bot and ignores legacy entries", async () => {
     const h = 3_600_000;
     const { anchor, botId } = await makeBot("Buzz", { pulse: true, trust: "autonomous" });
 
-    assert.deepEqual([0, 1, 2, 3, 4, 5, 6].map(backoffGapMs), [
-        0,
+    assert.deepEqual([0, 1, 2, 3, 4, 5].map(topicCooldownGapMs), [
         0,
         0,
         24 * h,
@@ -881,60 +881,129 @@ test("unanswered proactive backoff (3->24h, 4->48h, 5+->7d), pulse-chat reply re
         7 * 24 * h,
     ]);
 
+    // Legacy untagged offers (pre-rollout, spanning 3 days) never trigger cooldowns, engagement counts, or (ignored) tags.
+    await app.harness.commit(async (tx) => {
+        const s = botPulse(await tx.doc(PulseLogDoc), botId);
+
+        s.recent = Array.from({ length: 7 }, (_, i) => ({
+            at: nowMs - (7 - i) * 10 * h,
+            outcome: "spoke" as const,
+            topic: "legacy.topic",
+            summary: `Old ${i}`,
+        }));
+    }, context);
+    const legacyState = (await log(botId))!;
+
+    assert.deepEqual(coolingTopics(legacyState, nowMs), []);
+    assert.deepEqual(recentEngagement(legacyState), {
+        total: 0,
+        engaged: 0,
+        ignored: 0,
+        dismissed: 0,
+    });
+    assert.equal(pulseDue("high", legacyState, nowMs + 3 * h), true);
+    assert.doesNotMatch(pulsePrompt("high", legacyState, nowMs, false), /\(ignored\)|Cooling down/);
+
     reply = () => "Pitch [TOPIC: news.check] [PULSE_SPOKE]";
+    nowMs += 3 * h;
+    await app.pulses.pulse(target(botId), false);
+    assert.deepEqual(coolingTopics(await log(botId), nowMs), [], "1st offer does not cool down");
 
-    for (let i = 0; i < 3; i += 1) {
-        nowMs += 3 * h;
-        await app.pulses.pulse(target(botId), false);
-    }
+    nowMs += 3 * h;
+    await app.pulses.pulse(target(botId), false);
+    const cooled24 = (await log(botId))!;
 
-    const backedOff = (await log(botId))!;
+    assert.deepEqual(coolingTopics(cooled24, nowMs), [
+        { topic: "news.check", unanswered: 2, until: nowMs + 24 * h },
+    ]);
+    assert.equal(pulseDue("high", cooled24, nowMs + 3 * h), true, "bot cadence is never frozen");
 
-    assert.equal(trailingUnanswered(backedOff), 3);
-    assert.equal(pulseDue("high", backedOff, nowMs + 23 * h), false, "3 ignored -> wait 24h");
-    assert.equal(pulseDue("high", backedOff, nowMs + 24 * h), true, "due after 24h");
-
-    // Unrelated 1:1 chat with the bot must NOT reset ignored proactive offers.
     await say(app, anchor, "normal work message");
-    assert.equal(trailingUnanswered(await log(botId)), 3, "unrelated 1:1 chat keeps backoff");
+    assert.equal(coolingTopics(await log(botId), nowMs).length, 1);
 
-    // Vitals exposes backoff state; manual Pulse now still bypasses it.
     const vitals = (await apiReq("proactivity/vitals")).body.bots.find(
         (each: { botId: string }) => each.botId === botId,
     );
 
-    assert.equal(vitals.unansweredOffers, 3);
-    assert.equal(vitals.backoffUntil, nowMs + 24 * h);
-    await app.pulses.pulseNow(botId);
-    await until(() => !app.pulses.running(botId), "manual pulse bypasses backoff");
+    assert.deepEqual(vitals.coolingTopics, [
+        { topic: "news.check", unanswered: 2, until: nowMs + 24 * h },
+    ]);
+    assert.equal("backoffUntil" in vitals, false);
+    assert.equal("unansweredOffers" in vitals, false);
 
-    // 4th ignored -> 48h, 5th ignored -> 7d.
-    nowMs += 25 * h;
+    nowMs += 3 * h;
     await app.pulses.pulse(target(botId), false);
-    assert.equal(pulseDue("high", await log(botId), nowMs + 47 * h), false, "4 ignored -> 48h");
-    nowMs += 49 * h;
+    assert.equal(coolingTopics(await log(botId), nowMs)[0]!.until, nowMs + 48 * h);
+    nowMs += 3 * h;
     await app.pulses.pulse(target(botId), false);
-    assert.equal(pulseDue("high", await log(botId), nowMs + 6 * 24 * h), false, "5 ignored -> 7d");
+    const until7d = nowMs + 7 * 24 * h;
 
-    // Replying directly in the pulse chat marks the latest spoke offer engaged & lifts server freeze,
-    // while pulsePrompt still surfaces the rolling ignored ratio + GOALS.md contract.
-    const stateBeforeReply = (await log(botId))!;
-
-    await say(app, stateBeforeReply.pulseChatId!, "Thanks, let's do this one");
-    await until(
-        async () => trailingUnanswered(await log(botId)) === 0,
-        "pulse-chat reply resets trailing backoff",
+    assert.equal(coolingTopics(await log(botId), nowMs)[0]!.until, until7d);
+    assert.match(
+        pulsePrompt("high", await log(botId), nowMs, false),
+        new RegExp(`Cooling down topics.*news\\.check \\(until ${pulseLocalDay(until7d)}\\)`),
     );
+});
+
+test("pulse-chat replies clear only the newest topic cooldown, stale >30d resets, and topics lowercase", async () => {
+    const h = 3_600_000;
+    const { botId } = await makeBot("Buzz", { pulse: true, trust: "autonomous" });
+
+    reply = () => "Upper [TOPIC: API.Status] [PULSE_RADAR]";
+    nowMs += 3 * h;
+    const first = await app.pulses.pulse(target(botId), false);
+
+    assert.equal(first.topic, "api.status");
+
     await app.harness.commit(async (tx) => {
         const s = botPulse(await tx.doc(PulseLogDoc), botId);
 
+        recordPulse(s, { at: nowMs + h, outcome: "radar", topic: "older.topic", tracked: true });
+        recordPulse(s, {
+            at: nowMs + 2 * h,
+            outcome: "radar",
+            topic: "older.topic",
+            tracked: true,
+        });
+        recordPulse(s, { at: nowMs + 3 * h, outcome: "spoke", topic: "news.check", tracked: true });
+        recordPulse(s, { at: nowMs + 4 * h, outcome: "spoke", topic: "news.check", tracked: true });
+    }, context);
+    nowMs += 4 * h;
+
+    const pulseChatId = (await log(botId))!.pulseChatId!;
+
+    await say(app, pulseChatId, "Thanks, let's do this one");
+    await until(
+        async () => !coolingTopics(await log(botId), nowMs).some((c) => c.topic === "news.check"),
+        "1st pulse-chat reply clears newest topic cooldown",
+    );
+    await say(app, pulseChatId, "One more detail on news.check");
+    assert.deepEqual(
+        coolingTopics(await log(botId), nowMs).map((c) => c.topic),
+        ["older.topic"],
+        "2nd consecutive pulse-chat reply must not clear an earlier cooling topic",
+    );
+
+    // Stale >30d topic starts fresh at count=1 (no immediate cooldown) and prompt surfaces engagement + GOALS.md.
+    await app.harness.commit(async (tx) => {
+        const s = botPulse(await tx.doc(PulseLogDoc), botId);
+
+        recordPulse(s, {
+            at: nowMs + 31 * 24 * h,
+            outcome: "radar",
+            topic: "older.topic",
+            tracked: true,
+        });
         s.feedback = [{ at: nowMs, cardId: "c1", topic: "news.check", reaction: "useful" }];
     }, context);
-    const prompt = pulsePrompt("high", await log(botId), nowMs, false);
+    assert.deepEqual(coolingTopics(await log(botId), nowMs + 31 * 24 * h), []);
 
-    assert.match(prompt, /Proactive engagement \(last 5 offers\): 1 engaged, 4 ignored/);
+    const prompt = pulsePrompt("high", await log(botId), nowMs + 31 * 24 * h, false);
+
+    assert.match(prompt, /Proactive engagement \(last 6 offers\): 1 engaged, 5 ignored/);
     assert.match(prompt, /Marked useful: news\.check/);
     assert.match(prompt, /GOALS\.md/);
+    assert.doesNotMatch(prompt, /Cooling down topics:/);
 });
 
 test("pulse cost: genuine $0 valid; pre-admission failure, timeout, and legacy inFlight omit cost", async () => {

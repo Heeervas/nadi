@@ -10,6 +10,7 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import type { NadiApp, SubagentRow } from "../../app.ts";
 import type { User } from "../../runtime/config.ts";
 import { HttpError } from "../../runtime/errors.ts";
+import { indexLineageReceipts } from "../../nadi/bots/coordination/delegation-display.ts";
 import {
     DelegationsDoc,
     type OwnerReceipt,
@@ -401,28 +402,8 @@ function scopeOf(
         }
     }
 
-    const receiptsBySource = new Map<number, OwnerReceipt[]>();
-    const receiptsByParent = new Map<string, OwnerReceipt[]>();
-    const parentByTarget = new Map<number, number>();
-    const receiptById = new Map<string, OwnerReceipt>();
-
-    // Delegations are the unscoped owner's alone, checked again here after every read.
-    for (const receipt of ownerView ? receipts : []) {
-        if (!validLink(receipt) || (groupId !== undefined && receipt.groupId !== groupId)) {
-            continue;
-        }
-
-        receiptById.set(receipt.id, receipt);
-        push(receiptsBySource, receipt.source, receipt);
-
-        if (receipt.parent !== undefined) {
-            push(receiptsByParent, receipt.parent, receipt);
-        }
-
-        if (!parentByTarget.has(receipt.target)) {
-            parentByTarget.set(receipt.target, receipt.source);
-        }
-    }
+    const { receiptsBySource, receiptsByParent, parentByTarget, receiptById } =
+        indexLineageReceipts(receipts, { ownerView, groupId, byId, validLink });
 
     const { hostTasksBySession, hostTasksByReceipt } = indexHostTasks(
         ownerView,

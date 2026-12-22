@@ -24,6 +24,20 @@ export type PulseEntry = {
     cost?: number;
     /** Owner's response to an automatic proactive offer: absent means ignored so far. */
     engagement?: PulseEngagement;
+    /** True for automatic offers recorded under per-topic cooldown tracking (legacy untagged entries are ignored). */
+    tracked?: true;
+};
+
+export type TopicCooldown = {
+    unanswered: number;
+    until: number;
+    lastAt: number;
+};
+
+export type CoolingTopic = {
+    topic: string;
+    unanswered: number;
+    until: number;
 };
 
 export type BotPulseState = {
@@ -59,6 +73,8 @@ export type BotPulseState = {
     /** Radar feedback: read and written there. */
     mutedTopics?: string[];
     snoozedUntil?: Record<string, number>;
+    /** Per-topic automatic cooldowns after repeated unengaged offers on the same topic. */
+    topicCooldowns?: Record<string, TopicCooldown>;
     feedback?: { at: number; cardId: string; topic?: string; reaction: PulseReaction }[];
     /**
      * Warm follow-up pointers by chat (`pulse-followup.ts`): `answer` is the entry of the bot's answer the owner has not
@@ -164,6 +180,10 @@ export function recordPulse(state: BotPulseState, entry: PulseEntry) {
     if (validCost(entry.cost)) {
         recordDailyCost(state, entry.at, entry.cost);
     }
+
+    if (isTrackedAutoOffer(entry) && entry.topic !== undefined) {
+        recordTopicOffer(state, entry.topic, entry.at);
+    }
 }
 
 /** Per-bot list-USD pulse cost aggregates for Vitals (conversation-level spend, excluding separate subagents). */
@@ -188,62 +208,65 @@ export function pulseCostSummary(state: BotPulseState | undefined, now: number) 
 }
 
 /** Whether a pulse told the owner something: it spoke, published a Radar card, or its Tier 2 turn delivered. */
-export function pulseTold(entry: PulseEntry) {
+export function pulseTold(entry: Pick<PulseEntry, "outcome">) {
     return entry.outcome === "spoke" || entry.outcome === "radar" || entry.outcome === "escalated";
 }
 
 const HOUR = 3_600_000;
-const isAutoOffer = (entry: PulseEntry) => !entry.manual && pulseTold(entry);
+const MAX_TOPIC_COOLDOWNS = 50;
+const TOPIC_COOLDOWN_STALE_MS = 30 * 24 * HOUR;
 
-/** Trailing automatic proactive offers with no positive owner engagement (`engaged`). */
-export function trailingUnanswered(state: BotPulseState | undefined): number {
-    const offers = (state?.recent ?? []).filter(isAutoOffer);
-    let count = 0;
+/** Automatic proactive offer tracked under per-topic cooldown & engagement accounting (excludes legacy entries). */
+export const isTrackedAutoOffer = (entry: PulseEntry) =>
+    entry.tracked === true && !entry.manual && pulseTold(entry);
 
-    for (let i = offers.length - 1; i >= 0; i -= 1) {
-        if (offers[i]!.engagement === "engaged") {
-            break;
-        }
-
-        count += 1;
-    }
-
-    return count;
-}
-
-/** Server backoff gap after consecutive unanswered proactive offers: 0–2 normal, 3→24h, 4→48h, 5+→7d. */
-export function backoffGapMs(unanswered: number): number {
-    if (unanswered >= 5) {
+/** Per-topic cooldown gap after consecutive unanswered offers on the same topic: 0–1 normal, 2→24h, 3→48h, 4+→7d. */
+export function topicCooldownGapMs(unanswered: number): number {
+    if (unanswered >= 4) {
         return 7 * 24 * HOUR;
     }
 
-    if (unanswered === 4) {
+    if (unanswered === 3) {
         return 48 * HOUR;
     }
 
-    if (unanswered === 3) {
+    if (unanswered === 2) {
         return 24 * HOUR;
     }
 
     return 0;
 }
 
-/** Earliest time this bot may run another automatic pulse when backed off, or undefined if normal. */
-export function backoffUntil(state: BotPulseState | undefined): number | undefined {
-    const gap = backoffGapMs(trailingUnanswered(state));
+function recordTopicOffer(state: BotPulseState, topic: string, at: number) {
+    const cutoff = at - TOPIC_COOLDOWN_STALE_MS;
+    const rawPrev = state.topicCooldowns?.[topic];
+    const prev = rawPrev !== undefined && rawPrev.lastAt >= cutoff ? rawPrev : undefined;
+    const unanswered = (prev?.unanswered ?? 0) + 1;
+    const gap = topicCooldownGapMs(unanswered);
+    const until = gap > 0 ? at + gap : 0;
+    const muted = new Set(state.mutedTopics ?? []);
+    const entries = Object.entries(state.topicCooldowns ?? {}).filter(
+        ([key, value]) => key !== topic && !muted.has(key) && value.lastAt >= cutoff,
+    );
 
-    if (gap === 0) {
-        return undefined;
-    }
-
-    const lastOffer = (state?.recent ?? []).filter(isAutoOffer).at(-1);
-
-    return lastOffer === undefined ? undefined : lastOffer.at + gap;
+    entries.push([topic, { unanswered, until, lastAt: at }]);
+    entries.sort(([, a], [, b]) => b.lastAt - a.lastAt);
+    state.topicCooldowns = Object.fromEntries(entries.slice(0, MAX_TOPIC_COOLDOWNS));
 }
 
-/** Rolling summary of the latest automatic proactive offers for LLM self-calibration. */
+/** Topics currently cooling down after repeated unengaged offers on the same topic (excludes muted topics). */
+export function coolingTopics(state: BotPulseState | undefined, now: number): CoolingTopic[] {
+    const muted = new Set(state?.mutedTopics ?? []);
+
+    return Object.entries(state?.topicCooldowns ?? {})
+        .filter(([topic, value]) => value.until > now && !muted.has(topic))
+        .map(([topic, value]) => ({ topic, unanswered: value.unanswered, until: value.until }))
+        .sort((a, b) => b.until - a.until || a.topic.localeCompare(b.topic));
+}
+
+/** Rolling summary of the latest tracked automatic proactive offers for LLM self-calibration. */
 export function recentEngagement(state: BotPulseState | undefined, limit = 6) {
-    const offers = (state?.recent ?? []).filter(isAutoOffer).slice(-limit);
+    const offers = (state?.recent ?? []).filter(isTrackedAutoOffer).slice(-limit);
     let engaged = 0;
     let dismissed = 0;
     let ignored = 0;
@@ -269,9 +292,37 @@ function matchesSurface(entry: PulseEntry, surface: "radar" | "spoke" | undefine
     return entry.outcome === surface;
 }
 
+function clearTopicCooldown(state: BotPulseState, topic: string | undefined): boolean {
+    if (topic === undefined || state.topicCooldowns?.[topic] === undefined) {
+        return false;
+    }
+
+    delete state.topicCooldowns[topic];
+
+    return true;
+}
+
+function applyOfferEngagement(
+    state: BotPulseState,
+    entry: PulseEntry,
+    engagement: PulseEngagement,
+): boolean {
+    if (engagement === "dismissed" && entry.engagement === "engaged") {
+        return false;
+    }
+
+    entry.engagement = engagement;
+
+    if (engagement === "engaged") {
+        clearTopicCooldown(state, entry.topic);
+    }
+
+    return true;
+}
+
 /**
- * Mark the newest matching automatic proactive offer as `engaged` or `dismissed` without wiping earlier offers'
- * history. Returns true when an offer was updated.
+ * Mark the newest matching tracked automatic proactive offer as `engaged` or `dismissed` without wiping earlier
+ * offers' history or downgrading an already-engaged offer. Positive engagement also clears that topic's cooldown.
  */
 export function markOfferEngagement(
     state: BotPulseState,
@@ -281,32 +332,28 @@ export function markOfferEngagement(
     const list = state.recent;
 
     if (match?.topic !== undefined) {
+        const cleared = engagement === "engaged" ? clearTopicCooldown(state, match.topic) : false;
+
         for (let i = list.length - 1; i >= 0; i -= 1) {
             const entry = list[i]!;
 
             if (
-                isAutoOffer(entry) &&
+                isTrackedAutoOffer(entry) &&
                 matchesSurface(entry, match.surface) &&
                 entry.topic === match.topic
             ) {
-                entry.engagement = engagement;
-
-                return true;
+                return applyOfferEngagement(state, entry, engagement) || cleared;
             }
         }
+
+        return cleared;
     }
 
     for (let i = list.length - 1; i >= 0; i -= 1) {
         const entry = list[i]!;
 
-        if (
-            isAutoOffer(entry) &&
-            matchesSurface(entry, match?.surface) &&
-            entry.engagement !== "engaged"
-        ) {
-            entry.engagement = engagement;
-
-            return true;
+        if (isTrackedAutoOffer(entry) && matchesSurface(entry, match?.surface)) {
+            return applyOfferEngagement(state, entry, engagement);
         }
     }
 

@@ -1577,3 +1577,101 @@ test("session hello projects wroteLast for browsers only and survives restarts a
         await app.close();
     }
 });
+
+async function seedCrossParentDelegation(app: App) {
+    const create = async () => Number(await newSession(app));
+    const [originA, callerB, queuedC, target, plain, groupRoom, builder] = await Promise.all([
+        create(),
+        create(),
+        create(),
+        create(),
+        create(),
+        create(),
+        create(),
+    ]);
+
+    await app.harness.commit(async (tx) => {
+        const { items } = await tx.doc(SessionsDoc);
+
+        items[String(groupRoom)]!.groupRoom = { groupId: "g1", botId: "b1" };
+        items[String(builder)]!.linkedFrom = { id: target, role: "build" };
+        const delegations = await tx.doc(DelegationsDoc);
+
+        delegations.chats ??= {};
+        delegations.chats[String(target)] = { source: originA };
+        delegations.items["rec-origin"] = {
+            ...seededReceipt(app, originA, target, "Original task"),
+            submission: "sub-a" as never,
+            outcome: "Completed",
+            delivery: "placed",
+            startedAt: 1_000,
+            settledAt: 1_500,
+        };
+        delegations.items["rec-active"] = {
+            ...seededReceipt(app, callerB, target, "Active cross-parent task"),
+            submission: "sub-b" as never,
+            startedAt: 2_000,
+        };
+        delegations.items["rec-queued"] = {
+            ...seededReceipt(app, queuedC, target, "Queued third-party task"),
+            submission: "sub-c" as never,
+            queued: true,
+            startedAt: 3_000,
+        };
+        delegations.items["rec-group"] = {
+            ...seededReceipt(app, groupRoom, target, "Group task"),
+            submission: "sub-g" as never,
+            startedAt: 4_000,
+            group: { groupId: "g1", messageId: "m1", originRoom: groupRoom, members: ["b1"] },
+        };
+        delegations.items["rec-plain"] = {
+            ...seededReceipt(app, callerB, plain, "Into ordinary owner chat"),
+            submission: "sub-p" as never,
+            startedAt: 5_000,
+        };
+    }, context);
+
+    return { originA, callerB, target, plain, builder };
+}
+
+test("cross-parent delegated chat projects active/latest display parent in sessions and lineage while preserving spend origin", async () => {
+    const { app } = await makeFixture("sessions-ux-display-source");
+
+    try {
+        await withApi(app, async (call) => {
+            const { originA, callerB, target, plain, builder } =
+                await seedCrossParentDelegation(app);
+            const rowOf = (id: number) =>
+                app.sessions(owner(app)).find((session) => session.id === id);
+
+            assert.equal(rowOf(target)?.delegatedFrom?.id, callerB);
+            assert.equal(rowOf(plain)?.delegatedFrom, undefined);
+            assert.equal(
+                Number(app.bots.delegations.sourceOf(target as unknown as ConversationId)),
+                originA,
+            );
+            const tree = (await (
+                await call(`sessions/${builder}/lineage`)
+            ).json()) as LineageResponse;
+
+            assert.equal(tree.root.id, callerB);
+
+            // Settling keeps callerB until archived, then falls back to originA.
+            await app.harness.commit(async (tx) => {
+                const rec = (await tx.doc(DelegationsDoc)).items["rec-active"]!;
+
+                rec.outcome = "Completed";
+                rec.delivery = "placed";
+                rec.settledAt = 2_500;
+            }, context);
+            assert.equal(rowOf(target)?.delegatedFrom?.id, callerB);
+
+            await app.harness.commit(async (tx) => {
+                (await tx.doc(SessionsDoc)).items[String(callerB)]!.archived = true;
+            }, context);
+            assert.equal(rowOf(target)?.delegatedFrom?.id, originA);
+        });
+    } finally {
+        await app.close();
+    }
+});

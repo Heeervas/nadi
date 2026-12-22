@@ -1063,7 +1063,7 @@
                 "src/server/http/api.ts",
                 "src/server/nadi/agent-files/{agent-file-create,agent-files}.ts",
                 "src/server/nadi/bots/{bot-packs,bots,bot-workspaces}.ts",
-                "src/server/nadi/bots/coordination/{delegations,delegation-entries,delegation-provenance}.ts",
+                "src/server/nadi/bots/coordination/{delegations,delegation-display,delegation-entries,delegation-provenance}.ts",
                 "src/server/nadi/bots/starter-packs/*.md",
                 "src/server/nadi/tools/{tool-policy,policy-types,turn-origin}.ts"
             ],
@@ -1102,7 +1102,7 @@
                 "src/server/nadi/bots/starter-packs/{om,assistant}.md",
                 "src/server/http/api.ts",
                 "src/server/nadi/tools/{tool-policy,policy-types,turn-origin}.ts",
-                "src/server/nadi/bots/coordination/{delegations,delegation-entries,delegation-provenance}.ts",
+                "src/server/nadi/bots/coordination/{delegations,delegation-display,delegation-entries,delegation-provenance}.ts",
                 "src/server/extensions/codemode.ts"
             ],
             "tests": ["test/server/bots/nadi-om-mode.test.ts"]
@@ -1250,7 +1250,7 @@
                 "src/server/nadi/agent-files/{agent-file-edit,agent-files}.ts",
                 "src/server/nadi/bots/{bots,bot-settings,owner}.ts",
                 "src/server/nadi/tools/{policy-types,tool-policy}.ts",
-                "src/server/nadi/bots/coordination/{intercom,intercom-docs,delegate-verbs,delegation-entries,delegation-provenance,delegations,group-activity,group-docs,groups,profile-sessions,work-guard}.ts",
+                "src/server/nadi/bots/coordination/{intercom,intercom-docs,delegate-verbs,delegation-display,delegation-entries,delegation-provenance,delegations,group-activity,group-docs,groups,profile-sessions,work-guard}.ts",
                 "src/server/sessions/lifecycle/order.ts",
                 "src/server/nadi/context/chat-search.ts",
                 "web/bots/{bot-profile,bot-workspace,profile-session-list,profile-session-start,task-receipt}.js",

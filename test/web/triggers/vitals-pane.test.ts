@@ -152,7 +152,12 @@ test("Vitals costs, Edit-only averages and card hover", real, async () => {
         const root = document.body.appendChild(document.createElement('div'));
         root.style.cssText = 'position:fixed;inset:0 auto auto 0;width:312px;z-index:9999';
         const bots = [
-            { botId: 'other', cost: { last: 1.2 }, pulseChatId: 1 },
+            {
+                botId: 'other',
+                cost: { last: 1.2 },
+                pulseChatId: 1,
+                coolingTopics: [{ topic: 'billing.check', unanswered: 2, until: Date.now() + 3_600_000 }],
+            },
             { botId: 'new', cost: { last: null, todayCount: 0, today: 0, week: 0, avg: null }, pulseChatId: null },
             { botId: 'one', cost: { last: 0.01, todayCount: 3, today: 0.02, week: 0.03, avg: 0.0075 }, pulseChatId: 2 },
         ].map(bot => ({ ...bot, name: bot.botId, level: 'medium' }));
@@ -176,7 +181,7 @@ test("Vitals costs, Edit-only averages and card hover", real, async () => {
         window.fetch = original;
         const texts = part => [...root.querySelectorAll('[data-part="' + part + '"]')].map(el => el.textContent.trim());
         return JSON.stringify({ inactive, active, avg: texts('bot-proactivity-cost'),
-            tab: texts('vitals-cost'), home: texts('bot-home-vitals-cost') });
+            tab: texts('vitals-cost'), home: texts('bot-home-vitals-cost'), cooling: texts('vitals-cooling') });
     `);
 
     assert.deepEqual(result, {
@@ -185,6 +190,7 @@ test("Vitals costs, Edit-only averages and card hover", real, async () => {
         avg: ["≈ <$0.01 per pulse"],
         tab: ["Last $1.20", "Today $0.02 · 7d $0.03"],
         home: ["· $1.20", "· 3 today · $0.02"],
+        cooling: ["Cooling down: billing.check"],
     });
 
     for (const id of ["new", "one"]) {

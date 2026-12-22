@@ -5,9 +5,11 @@
 import type { ProactivityLevel } from "./attention.ts";
 import {
     type BotPulseState,
+    coolingTopics,
+    isTrackedAutoOffer,
     type PulseEntry,
+    pulseLocalDay,
     type PulseOutcome,
-    pulseTold,
     recentEngagement,
 } from "./pulse-log.ts";
 
@@ -34,7 +36,7 @@ const ESCALATE_RULE = {
 const rules = (
     tiered: boolean,
 ) => `How to run this pulse (you are a proactive Chief of Staff, NOT just an outage/incident monitor):
-1. Read your pulse log below first. Never repeat a check, finding or dismissed offer without a material change. Owner feedback is binding: "Not today" waits until tomorrow, "Stop these" mutes that topic for good, "Useful" means more like it. Never touch a muted or snoozed topic. Check your engagement summary: if most recent proactive offers were ignored or dismissed, raise your bar sharply and avoid repeating similar angles even if one item got engagement. Unsolicited offers are a ceiling, not a daily quota; quiet days are normal.
+1. Read your pulse log below first. Never repeat a check, finding or dismissed offer without a material change. Owner feedback is binding: "Not today" waits until tomorrow, "Stop these" mutes that topic for good, "Useful" means more like it. Never touch a muted or snoozed topic. Skip cooling-down topics unless something materially changed. Check your engagement summary: if most recent proactive offers were ignored or dismissed, raise your bar sharply and avoid repeating similar angles even if one item got engagement. Unsolicited offers are a ceiling, not a daily quota; quiet days are normal.
 2. Check \`GOALS.md\` at your workspace root first (if present) and advance or update active multi-day goals; if a recent chat opened a multi-day owner outcome not yet recorded there, register it in \`GOALS.md\` (keep <=5-8 active, prune closed >14d, never create a polling routine per goal). Also scan the owner's real active work (today + next 3-4 days): check your recent/open conversations with the owner (use session_read with mode "list", limit 8, then mode "page" with from "end" or mode "head_tail" on the latest active threads), plus your memory, active tasks and workspace. Do not ignore open recent chats in favor of stale files.
 3. Look for the gap between committed and done — act on any of these three high-value patterns (calibrated to your PROACTIVITY LEVEL above):
    - Upcoming milestone or near-term work with loose ends (e.g. a demo, deadline, or pending weekend tasks): anticipate it by publishing one actionable Radar card (a clear checklist of remaining tasks and open decisions) so nothing slips.
@@ -48,7 +50,7 @@ ${ESCALATE_RULE[tiered ? "tiered" : "single"]}
 Add [TOPIC: <short.dotted.topic>] when you spoke or published a card. Keep the whole answer short.`;
 
 function engagementTag(entry: PulseEntry): string {
-    if (entry.manual || !pulseTold(entry)) {
+    if (!isTrackedAutoOffer(entry)) {
         return "";
     }
 
@@ -90,6 +92,9 @@ function logLines(state: BotPulseState | undefined, now: number) {
     const snoozed = Object.entries(state?.snoozedUntil ?? {})
         .filter(([, until]) => until > now)
         .map(([topic]) => topic);
+    const cooling = coolingTopics(state, now).map(
+        ({ topic, until }) => `${topic} (until ${pulseLocalDay(until)})`,
+    );
     const stats = recentEngagement(state);
     const engagementLine =
         stats.total > 0
@@ -103,6 +108,9 @@ function logLines(state: BotPulseState | undefined, now: number) {
         useful.length ? `Marked useful: ${useful.join(", ")}` : "",
         state?.mutedTopics?.length ? `Muted topics: ${state.mutedTopics.join(", ")}` : "",
         snoozed.length ? `Snoozed today: ${snoozed.join(", ")}` : "",
+        cooling.length
+            ? `Cooling down topics (skip unless something materially changed): ${cooling.join(", ")}`
+            : "",
     ]
         .filter(Boolean)
         .join("\n");
@@ -151,7 +159,10 @@ export function readPulse(text: string): {
     summary: string;
 } {
     const escalate = ESCALATE.exec(text)?.[1]?.trim();
-    const topic = TOPIC.exec(text)?.[1];
+    const topic =
+        TOPIC.exec(text)?.[1]
+            ?.toLowerCase()
+            .replace(/^[-.]+|[-.]+$/g, "") || undefined;
     const summary = clipSummary(text.replace(TAGS, " "));
     const outcome = text.includes(QUIET_TAG)
         ? "quiet"

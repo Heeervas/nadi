@@ -4998,3 +4998,36 @@ test("bot_delegate renders refs, compact follow-up envelope, and non-blocking >1
     assert.doesNotMatch(secondPrompt, /Complete this tracked delegation/);
     assert.match(secondPrompt, /Refs: delegation-ref-1, src\/server\/work-guard\.ts/);
 });
+
+test("bot_delegate list marks delegated chat origin relative to caller without leaking third-party details", async () => {
+    parent.resolve();
+    worker.resolve();
+
+    const started = await toolResult("Delegate Worker new Origin check", "bot_delegate");
+
+    assert.equal(started?.isError, false);
+    const createdId = Number(Object.values(await records()).at(-1)!.route.target);
+
+    await until(
+        async () => Object.values(await records()).every((item) => item.delivery !== undefined),
+        "delegation settled",
+    );
+
+    const fromCreator = await toolResult("List Worker", "bot_delegate", main);
+    const creatorLines = (fromCreator?.text ?? "").split("\n");
+    const createdRowFromCreator = creatorLines.find((line) => line.includes(`/s/${createdId}`));
+    const anchorRow = creatorLines.find((line) => line.includes(`/s/${Number(target)}`));
+
+    assert.ok(anchorRow, "worker anchor row must be listed");
+    assert.match(createdRowFromCreator ?? "", /· created from this chat$/);
+    assert.doesNotMatch(anchorRow, /created from/);
+
+    const { id: otherChat } = await startProfileSession(app, owner(app), main, "other-caller");
+    const fromOther = await toolResult("List Worker", "bot_delegate", otherChat);
+    const createdRowFromOther = (fromOther?.text ?? "")
+        .split("\n")
+        .find((line) => line.includes(`/s/${createdId}`));
+
+    assert.match(createdRowFromOther ?? "", /· created from another chat$/);
+    assert.doesNotMatch(createdRowFromOther ?? "", new RegExp(`/s/${Number(main)}\\b`));
+});

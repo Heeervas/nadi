@@ -16,7 +16,7 @@ export const MAX_FEEDBACK = 40;
 export const MAX_MUTED_TOPICS = 100;
 
 const POSITIVE_ACTIONS = new Set<CardAction>(["useful", "pin", "toggle-check", "custom"]);
-const NEGATIVE_ACTIONS = new Set<CardAction>(["not-today", "stop-these", "dismiss"]);
+const NEGATIVE_ACTIONS = new Set<CardAction>(["not-today", "stop-these"]);
 
 /** The topic feedback acts on: the card's own, else its source key, else its title. */
 export const cardTopic = (card: RadarCard) =>
@@ -24,8 +24,9 @@ export const cardTopic = (card: RadarCard) =>
 
 /**
  * Record proactive offer engagement for a Radar card action without creating empty pulse logs for non-proactive bots.
- * Positive actions (`useful`, `pin`, `toggle-check`, `custom`) mark the matching offer `engaged`; dismissals mark it
- * `dismissed` (never resetting backoff).
+ * Positive actions (`useful`, `pin`, `toggle-check`, `custom`) mark the matching offer `engaged` and lift that topic's
+ * cooldown; explicit negative feedback (`not-today`, `stop-these`) marks it `dismissed` (never downgrading `engaged`).
+ * Plain `dismiss` is neutral (seen/done) and leaves engagement untouched.
  */
 export async function recordCardEngagement(tx: Tx, card: RadarCard, action: CardAction) {
     if (card.botId === undefined) {
@@ -91,6 +92,10 @@ export async function recordFeedback(
         const others = (state.mutedTopics ?? []).filter((each) => each !== topic);
 
         state.mutedTopics = [...others, topic].slice(-MAX_MUTED_TOPICS);
+
+        if (state.topicCooldowns?.[topic] !== undefined) {
+            delete state.topicCooldowns[topic];
+        }
     }
 
     state.snoozedUntil = snoozed;

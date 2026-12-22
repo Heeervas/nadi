@@ -14,9 +14,10 @@ import { createHandler } from "../../../src/server/http.ts";
 import { AttentionDoc } from "../../../src/server/triggers/attention-doc.ts";
 import {
     botPulse,
+    coolingTopics,
     PulseLogDoc,
     recentEngagement,
-    trailingUnanswered,
+    recordPulse,
 } from "../../../src/server/triggers/pulse-log.ts";
 import { pulsePrompt } from "../../../src/server/triggers/pulse-prompt.ts";
 import { type App, cleanUp, context, openApp, root, scriptedModel } from "../../helpers.ts";
@@ -204,7 +205,7 @@ test("a snoozed card shows again once its time has passed; a card without a bot 
     );
 });
 
-test("Radar card actions update proactive offer engagement: positive engages, dismissals keep backoff", async (t) => {
+test("Radar card actions update engagement per topic: dismiss is neutral and never downgrades engaged", async (t) => {
     const app = await openApp(model, join(root, "radar-engagement"));
 
     t.after(() => app.close());
@@ -222,23 +223,33 @@ test("Radar card actions update proactive offer engagement: positive engages, di
     await app.harness.commit(async (tx) => {
         const s = botPulse(await tx.doc(PulseLogDoc), "buzz");
 
-        s.recent = [
-            { at: now - 30_000, outcome: "radar", topic: "topic.old" },
-            { at: now - 20_000, outcome: "radar", topic: "topic.one" },
-            { at: now - 10_000, outcome: "radar", topic: "topic.two" },
-        ];
+        // Legacy untagged offer is ignored by tracked engagement/cooldowns.
+        s.recent.push({ at: now - 40_000, outcome: "radar", topic: "topic.legacy" });
+        recordPulse(s, { at: now - 30_000, outcome: "radar", topic: "topic.one", tracked: true });
+        recordPulse(s, { at: now - 20_000, outcome: "radar", topic: "topic.one", tracked: true });
+        recordPulse(s, { at: now - 10_000, outcome: "radar", topic: "topic.two", tracked: true });
     }, context);
     const call = await routes(t, app);
     const readBuzz = async () => (await app.harness.snapshot(PulseLogDoc, context))!.bots.buzz!;
 
-    // Dismissing a card marks dismissed, never resets trailing unanswered.
+    assert.deepEqual(
+        coolingTopics(await readBuzz(), now).map((c) => c.topic),
+        ["topic.one"],
+    );
+
+    // Plain dismiss is neutral (seen/done): does not mark dismissed or clear cooldown.
+    assert.equal((await call("cards/c2/action", { action: "dismiss" })).status, 200);
+    assert.equal(recentEngagement(await readBuzz()).dismissed, 0);
+    assert.equal((await call("cards/c2/action", { action: "restore" })).status, 200);
+
+    // Explicit Not today marks dismissed.
     assert.equal((await call("cards/c2/action", { action: "not-today" })).status, 200);
-    assert.equal(trailingUnanswered(await readBuzz()), 3);
     assert.equal(recentEngagement(await readBuzz()).dismissed, 1);
 
-    // Positive action on an earlier card marks that offer engaged; trailing still counts newer unengaged c2.
-    assert.equal((await call("cards/c1/action", { action: "pin" })).status, 200);
-    assert.equal(trailingUnanswered(await readBuzz()), 1);
+    // Positive action on c1 marks engaged and lifts topic.one's cooldown; later dismiss never downgrades engaged.
+    assert.equal((await call("cards/c1/action", { action: "useful" })).status, 200);
+    assert.deepEqual(coolingTopics(await readBuzz(), now), []);
+    assert.equal((await call("cards/c1/action", { action: "dismiss" })).status, 200);
     assert.deepEqual(recentEngagement(await readBuzz()), {
         total: 3,
         engaged: 1,

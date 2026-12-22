@@ -29,12 +29,12 @@ import { requestFor } from "../sessions/submissions/requests.ts";
 import { SessionsDoc } from "../storage/docs.ts";
 import { botProactivityLevel, type ProactivityLevel } from "./attention.ts";
 import {
-    backoffUntil,
     type BotPulseState,
     botPulse,
     markOfferEngagement,
     type PulseEntry,
     PulseLogDoc,
+    pulseTold,
     recordPulse,
 } from "./pulse-log.ts";
 import { type Turn, WarmFollowUps, type WarmHooks } from "./pulse-followup.ts";
@@ -79,14 +79,8 @@ function autoLastAt(state: BotPulseState | undefined) {
     return times.length ? Math.max(...times) : undefined;
 }
 
-/** Whether a bot is due: spaced by its level, under its rolling day's count, and past any unanswered backoff. */
+/** Whether a bot is due: spaced by its level and under its rolling day's count. */
 export function pulseDue(level: Level, state: BotPulseState | undefined, now: number) {
-    const until = backoffUntil(state);
-
-    if (until !== undefined && now < until) {
-        return false;
-    }
-
     const { gap, perDay } = CADENCE[level];
     const last = autoLastAt(state);
     const today = (state?.recent ?? []).filter(
@@ -206,7 +200,7 @@ export class BackgroundPulses {
             const state = doc.bots[botId];
 
             if (state !== undefined) {
-                markOfferEngagement(state, "engaged", { surface: "spoke" });
+                markOfferEngagement(state, "engaged");
             }
         }, context);
     }
@@ -527,14 +521,16 @@ export class BackgroundPulses {
         const read = readPulse(last.text);
         const failed = last.failed;
         const model = run.second ? run.base : run.tier1;
+        const outcome = failed !== undefined ? "failed" : run.second ? "escalated" : read.outcome;
         const entry: PulseEntry = {
             at,
-            outcome: failed !== undefined ? "failed" : run.second ? "escalated" : read.outcome,
+            outcome,
             ...summaryOf(failed ?? read.summary),
             ...(read.topic === undefined || failed ? {} : { topic: read.topic }),
             ...(model ? { model: pairName(model) } : {}),
             ...(run.second ? { escalated: true as const } : {}),
             ...flags,
+            ...(!flags.manual && pulseTold({ outcome }) ? { tracked: true as const } : {}),
             ...(last.cacheRead !== undefined ? { cacheRead: last.cacheRead } : {}),
             ...this.#pulseCost(chat, admitted ? spendBefore : undefined, last.timedOut),
         };
@@ -815,12 +811,16 @@ export class BackgroundPulses {
         }));
         const read = readPulse(turn.text);
         const escalated = flight.tier === 2;
+        const outcome =
+            turn.failed !== undefined ? "failed" : escalated ? "escalated" : read.outcome;
         const entry: PulseEntry = {
             at: flight.at,
-            outcome: turn.failed !== undefined ? "failed" : escalated ? "escalated" : read.outcome,
+            outcome,
             ...summaryOf(turn.failed ?? read.summary),
+            ...(read.topic === undefined || turn.failed !== undefined ? {} : { topic: read.topic }),
             ...(escalated ? { escalated: true as const } : {}),
             ...(flight.manual ? { manual: true } : {}),
+            ...(!flight.manual && pulseTold({ outcome }) ? { tracked: true as const } : {}),
             ...this.#pulseCost(chat, flight.spendBefore, turn.timedOut),
         };
         const found = app.bots.list().find((each) => each.bot.id === botId);

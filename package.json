@@ -1,6 +1,6 @@
 {
     "name": "nadi",
-    "version": "0.17.0",
+    "version": "0.17.1",
     "description": "Nadi — persistent AI bots (led by Om) on one shared computer: a durable, multiplayer, mobile-first web app built on Pi Durable",
     "private": true,
     "type": "module",

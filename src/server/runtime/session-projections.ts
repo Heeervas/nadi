@@ -398,6 +398,28 @@ export class SessionProjections {
         };
     }
 
+    #displayDelegationSource(id: string, convId: ConversationId, user?: User): number | undefined {
+        if (!isUnscopedOwnerUser(user)) {
+            return undefined;
+        }
+
+        const origin = this.#app.bots.delegations.sourceOf(convId) ?? this.#handedFrom.get(id);
+
+        if (origin === undefined) {
+            return undefined;
+        }
+
+        const display = this.#app.bots.delegations.displaySourceOf(convId, (candidate) => {
+            const parent = this.#sessions[String(candidate)];
+
+            return (
+                parent !== undefined && !chatIsArchived(parent) && parent.groupRoom === undefined
+            );
+        });
+
+        return Number(display ?? origin);
+    }
+
     visibleSessionMeta(
         id: string,
         meta: SessionMeta,
@@ -439,9 +461,7 @@ export class SessionProjections {
         const groupName =
             meta.groupRoom === undefined ? undefined : this.#host.access.groupRooms.get(id);
         // Who handed this chat its work: owner-only, like the delegations in a session's lineage.
-        const source = isUnscopedOwnerUser(user)
-            ? (this.#app.bots.delegations.sourceOf(convId) ?? this.#handedFrom.get(id))
-            : undefined;
+        const source = this.#displayDelegationSource(id, convId, user);
         const identity = {
             ...shown,
             ...this.#ownerRoutineProjection(id, meta, user, hydrate),

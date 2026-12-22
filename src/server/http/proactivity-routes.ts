@@ -6,11 +6,10 @@ import type { NadiApp } from "../app.ts";
 import type { BotProfile } from "../nadi/bots/bots.ts";
 import { botProactivityLevel, type ProactivityLevel } from "../triggers/attention.ts";
 import {
-    backoffUntil,
     type BotPulseState,
+    coolingTopics,
     pulseCostSummary,
     PulseLogDoc,
-    trailingUnanswered,
 } from "../triggers/pulse-log.ts";
 import { type ApiRequest, json } from "./io.ts";
 
@@ -22,8 +21,6 @@ function vitalRow(
     state: BotPulseState | undefined,
     now: number,
 ) {
-    const until = backoffUntil(state);
-
     return {
         botId: bot.id,
         anchor: Number(conversationId),
@@ -34,8 +31,7 @@ function vitalRow(
         lastPulseAt: state?.lastPulseAt ?? null,
         lastOutcome: state?.lastOutcome ?? null,
         lastSummary: state?.lastSummary ?? null,
-        unansweredOffers: trailingUnanswered(state),
-        backoffUntil: until !== undefined && until > now ? until : null,
+        coolingTopics: coolingTopics(state, now),
         cost: pulseCostSummary(state, now),
         recent: (state?.recent ?? []).slice(-5),
     };

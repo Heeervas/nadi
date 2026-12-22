@@ -326,8 +326,25 @@ function pulseCosts(cost, compact = false) {
     return totals.join(" · ") || (last && `Last ${last}`);
 }
 
+function coolingSummary(topics) {
+    if (!topics?.length) {
+        return null;
+    }
+
+    return `Cooling down: ${topics.map((item) => item.topic).join(", ")}`;
+}
+
+function coolingDetail(topics) {
+    if (!topics?.length) {
+        return undefined;
+    }
+
+    return topics.map((item) => `${item.topic} (until ${formatWhen(item.until)})`).join(" · ");
+}
+
 function VitalsRow({ bot }) {
     const cost = pulseCosts(bot.cost);
+    const cooling = coolingSummary(bot.coolingTopics);
     const [starting, setStarting] = useState(false);
     const busy = starting || bot.running;
 
@@ -349,9 +366,13 @@ function VitalsRow({ bot }) {
                 ${cost && html`<span class="small muted" data-part="vitals-cost">${cost}</span>`}
             </div>
             ${
-                bot.backoffUntil &&
-                html`<div class="vitals-summary" data-part="vitals-backoff">
-                    Cooling down (${bot.unansweredOffers} ignored) · until ${formatWhen(bot.backoffUntil)}
+                cooling &&
+                html`<div
+                    class="vitals-summary"
+                    data-part="vitals-cooling"
+                    title=${coolingDetail(bot.coolingTopics)}
+                >
+                    ${cooling}
                 </div>`
             }
             ${bot.lastSummary && html`<div class="vitals-summary" title=${bot.lastSummary}>${bot.lastSummary}</div>`}
@@ -429,15 +450,11 @@ export function VitalsPane() {
 }
 
 function pulseSummary(bot) {
-    if (bot.backoffUntil) {
-        return `Cooling down (${bot.unansweredOffers} ignored) · until ${formatWhen(bot.backoffUntil)}`;
-    }
-
     if (bot.lastSummary) {
         return `Last pulse: ${bot.lastSummary}`;
     }
 
-    return null;
+    return coolingSummary(bot.coolingTopics);
 }
 
 function onVitalsKeyDown(event, open) {
@@ -454,6 +471,8 @@ function BotVitalsHead({ bot, busy, onPulse }) {
     const outcome = VITALS_OUTCOMES[bot.lastOutcome]?.[0] ?? "No pulse yet";
     const status = busy ? "Running…" : `${outcome} ${when}`.trim();
     const summary = [status, cost, excerpt].filter(Boolean).join(" · ");
+    const coolingPart =
+        !bot.lastSummary && bot.coolingTopics?.length ? "bot-home-vitals-cooling" : undefined;
 
     return html`<div class="bw-vitals-row">
         <span class="bw-vitals-lead">
@@ -468,10 +487,7 @@ function BotVitalsHead({ bot, busy, onPulse }) {
                     : html`<${Outcome} outcome=${bot.lastOutcome} />${when && html`<span class="bw-time"> ${when}</span>`}`
             }
             ${cost && html`<span data-part="bot-home-vitals-cost"> · ${cost}</span>`}
-            ${
-                excerpt &&
-                html`<span data-part=${bot.backoffUntil ? "bot-home-vitals-backoff" : undefined}> · ${excerpt}</span>`
-            }
+            ${excerpt && html`<span data-part=${coolingPart}> · ${excerpt}</span>`}
         </span>
         <span class="bw-vitals-actions">
             <${PulseSidebarPinButton} botId=${bot.botId} className="icon-button bw-vitals-btn" size=${14} />
