@@ -265,7 +265,7 @@ export class ComputerPreflight {
             trustedExec(id, [
                 "/bin/sh",
                 "-c",
-                'if /usr/bin/timeout -k 2s 55s /usr/local/bin/node "$1" >/dev/null 2>&1; then echo ready; else echo failed; fi',
+                'if /usr/bin/timeout -k 2s 120s /usr/local/bin/node "$1" >/dev/null 2>&1; then echo ready; else echo failed; fi',
                 "check",
                 "/opt/nadi/camofox-source/extensions/camofox/computer/smoke.ts",
             ]),

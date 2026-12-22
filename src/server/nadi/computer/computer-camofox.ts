@@ -226,7 +226,7 @@ export class ComputerCamofox {
         });
 
         try {
-            const reply = await relay.request({ op: "start", settings: this.#settings() }, 35_000);
+            const reply = await relay.request({ op: "start", settings: this.#settings() }, 65_000);
 
             if (!reply.ok) {
                 // The relay can retry no start in this connection. The in-container guard still owns the slot.

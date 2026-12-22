@@ -239,6 +239,30 @@ test("worker refuses to start without its plugin bridge and keeps its startup di
     );
 });
 
+test("startWorker honors custom startup and shutdown grace timeouts", async (t) => {
+    const root = await sandbox(t);
+    const entry = join(root, "slow-server.mjs");
+
+    await writeFile(
+        entry,
+        "process.on('SIGTERM', () => process.exit(0)); await new Promise(() => {});",
+    );
+    const started = Date.now();
+
+    await assert.rejects(
+        startWorker(
+            { root, entry, cache: root },
+            { ...loadSettings(root), disableDefaultAddons: true },
+            undefined,
+            undefined,
+            "host",
+            { startMs: 150, graceMs: 1000 },
+        ),
+        /Camofox did not start/,
+    );
+    assert.ok(Date.now() - started < 5_000, "timed out using the custom startMs bound");
+});
+
 test(
     "Camofox shutdown abandons an open blocked in saved-state loading",
     { timeout: 2000 },

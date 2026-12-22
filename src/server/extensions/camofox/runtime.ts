@@ -21,6 +21,7 @@ const VERSION = "1.19.0";
 export { BROWSER_RELEASE, BROWSER_VERSION, ublockDirectory } from "./dependencies.ts";
 
 const START_MS = 30_000;
+const COMPUTER_START_MS = 60_000;
 const GRACE_MS = 3200;
 const EXIT_MS = 300;
 const USE_CHROMIUM = "Turn off the Camofox extension to use Chromium again.";
@@ -197,14 +198,23 @@ async function installKey(root: string): Promise<string> {
     return key;
 }
 
-function workerEnv(
-    runtime: Runtime,
-    folder: string,
-    scratch: string,
-    key: string,
-    settings: Settings,
-    mode: "host" | "computer",
-): NodeJS.ProcessEnv {
+function workerEnv({
+    runtime,
+    folder,
+    scratch,
+    key,
+    settings,
+    mode,
+    graceMs = GRACE_MS,
+}: {
+    runtime: Runtime;
+    folder: string;
+    scratch: string;
+    key: string;
+    settings: Settings;
+    mode: "host" | "computer";
+    graceMs?: number;
+}): NodeJS.ProcessEnv {
     return {
         ...camofoxChildEnv(),
         HOME: folder,
@@ -239,14 +249,14 @@ function workerEnv(
         SESSION_TIMEOUT_MS: String(settings.tabIdleMs * 2),
         TAB_INACTIVITY_MS: String(settings.tabIdleMs),
         BROWSER_IDLE_TIMEOUT_MS: "300000",
-        CAMOFOX_SHUTDOWN_TIMEOUT_MS: String(GRACE_MS + EXIT_MS),
+        CAMOFOX_SHUTDOWN_TIMEOUT_MS: String(graceMs + EXIT_MS),
         NADI_CFX_CHECKPOINTS: join(runtime.root, "profiles"),
         NADI_CFX_CHECKPOINT_MS: String(settings.checkpointMs),
         NADI_CFX_INDEXED_DB: String(settings.indexedDB),
     };
 }
 
-function ready(child: ChildProcess, cancelled?: AbortSignal): Promise<number> {
+function ready(child: ChildProcess, startMs: number, cancelled?: AbortSignal): Promise<number> {
     return new Promise((resolve, reject) => {
         const fail = () =>
             finish(
@@ -254,7 +264,7 @@ function ready(child: ChildProcess, cancelled?: AbortSignal): Promise<number> {
                     "Camofox did not start. Repair or reinstall it in Settings → Browser.",
                 ),
             );
-        const timer = setTimeout(fail, START_MS);
+        const timer = setTimeout(fail, startMs);
         const abort = () => finish(new BrowserError("The Camofox browser is stopping."));
 
         const onMessage = (data: { port?: unknown; startupError?: unknown } | null) => {
@@ -310,13 +320,14 @@ function exitedWithin(exited: Promise<void>, ms: number, force?: AbortSignal): P
 async function stopChild(
     child: ChildProcess,
     exited: Promise<void>,
+    graceMs: number,
     force?: AbortSignal,
 ): Promise<boolean> {
     if (child.connected) {
         child.send("close", () => {});
     }
 
-    if (await exitedWithin(exited, GRACE_MS, force)) {
+    if (await exitedWithin(exited, graceMs, force)) {
         return child.exitCode === 0;
     }
 
@@ -446,15 +457,21 @@ function attachWorkerLogs(
     });
 }
 
+export type WorkerTimeouts = {
+    startMs?: number;
+    graceMs?: number;
+};
+
 export async function startWorker(
     runtime: Runtime,
     settings: Settings,
     log?: (line: string) => void,
     cancelled?: AbortSignal,
     mode: "host" | "computer" = "host",
+    timeouts?: WorkerTimeouts,
 ): Promise<Worker> {
     try {
-        return await launchWorker(runtime, settings, mode, log, cancelled);
+        return await launchWorker(runtime, settings, mode, log, cancelled, timeouts);
     } catch (error) {
         cancelled?.throwIfAborted();
         const cause =
@@ -478,7 +495,11 @@ async function launchWorker(
     mode: "host" | "computer",
     log?: (line: string) => void,
     cancelled?: AbortSignal,
+    timeouts?: WorkerTimeouts,
 ): Promise<Worker> {
+    const startMs = timeouts?.startMs ?? (mode === "computer" ? COMPUTER_START_MS : START_MS);
+    const graceMs = timeouts?.graceMs ?? GRACE_MS;
+
     if (!settings.disableDefaultAddons) {
         const manifest = join(ublockDirectory(runtime.cache), "manifest.json");
 
@@ -519,7 +540,7 @@ async function launchWorker(
 
     const child = fork(fileURLToPath(new URL("./worker.mjs", import.meta.url)), [runtime.entry], {
         cwd: folder,
-        env: workerEnv(runtime, folder, scratch, key, settings, mode),
+        env: workerEnv({ runtime, folder, scratch, key, settings, mode, graceMs }),
         execArgv: [],
         ...(mode === "computer" && { execPath: "/usr/local/bin/nadi-camofox-worker" }),
         stdio: ["ignore", "ignore", "pipe", "ipc"],
@@ -530,7 +551,7 @@ async function launchWorker(
     );
     let stopping: Promise<void> | undefined;
     const stop = (force?: AbortSignal) =>
-        (stopping ??= stopChild(child, exited, force).then(async (clean) => {
+        (stopping ??= stopChild(child, exited, graceMs, force).then(async (clean) => {
             if (clean) {
                 await removeFolders();
             } else if (mode === "computer") {
@@ -550,7 +571,7 @@ async function launchWorker(
     attachWorkerLogs(child, tail, log);
 
     try {
-        const port = await ready(child, cancelled);
+        const port = await ready(child, startMs, cancelled);
 
         child.stderr!.off("data", tail).resume();
 

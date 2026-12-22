@@ -404,6 +404,10 @@ export function dockerLimit(args: readonly string[]): number | undefined {
         return 5000;
     }
 
+    if (verb === "exec" && args.at(-1)?.endsWith("/computer/smoke.ts")) {
+        return 135_000;
+    }
+
     return verb === "create" || verb === "start" || verb === "stop" ? 120_000 : 60_000;
 }
 

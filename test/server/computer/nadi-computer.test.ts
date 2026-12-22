@@ -1425,8 +1425,16 @@ test("a docker command that does not answer fails in time, so the computer's sta
         /docker inspect did not answer/,
     );
 
-    // Explicit builds have a separate bound.
+    // Explicit builds and the isolated Camofox preflight smoke check have separate bounds.
     assert.equal(dockerLimit(["build", "--quiet"]), 1_500_000);
+    assert.equal(
+        dockerLimit([
+            "exec",
+            "noid-computer-build-check",
+            "/opt/nadi/camofox-source/extensions/camofox/computer/smoke.ts",
+        ]),
+        135_000,
+    );
     assert.equal(dockerLimit(["start", "noid-computer"]), 120_000);
     assert.equal(dockerLimit(["inspect", "noid-computer"]), 60_000);
 });
@@ -1447,6 +1455,16 @@ test("a computer on another machine: every docker command names its engine", asy
     const computer = fakeComputer(docker, { dockerHost: "ssh://me@box" });
 
     assert.equal(dockerLimit(["-H", "ssh://me@box", "build", "--quiet"]), 1_500_000);
+    assert.equal(
+        dockerLimit([
+            "-H",
+            "ssh://me@box",
+            "exec",
+            "noid-computer-build-check",
+            "/opt/nadi/camofox-source/extensions/camofox/computer/smoke.ts",
+        ]),
+        135_000,
+    );
     assert.equal(dockerLimit(["-H", "ssh://me@box", "start", "noid-computer"]), 120_000);
     await computer.start();
     await computer.stop();

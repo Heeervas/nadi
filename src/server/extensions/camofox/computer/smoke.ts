@@ -20,6 +20,7 @@ async function check(folder: string, url: string) {
         undefined,
         undefined,
         "computer",
+        { startMs: 60_000, graceMs: 10_000 },
     );
 
     try {
@@ -38,7 +39,7 @@ async function check(folder: string, url: string) {
         }
 
         const client = new CamofoxClient(worker.base, worker.key);
-        const { tabId } = await client.call<{ tabId: string }>("/tabs", { body, timeoutMs: 20000 });
+        const { tabId } = await client.call<{ tabId: string }>("/tabs", { body, timeoutMs: 30000 });
         const { result, state } = await client.call<{
             result: { data: string };
             state: { title: string };
