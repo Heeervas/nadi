@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { once } from "node:events";
 import { join } from "node:path";
 import { CamofoxClient } from "../client.ts";
-import { loadSettings, runtimeAt, startWorker } from "../runtime.ts";
+import { loadSettings, runtimeAt, SMOKE_GRACE_MS, startWorker } from "../runtime.ts";
 
 async function check(folder: string, url: string) {
     const runtime = runtimeAt(folder, "/opt/nadi/camofox");
@@ -20,6 +20,7 @@ async function check(folder: string, url: string) {
         undefined,
         undefined,
         "computer",
+        SMOKE_GRACE_MS,
     );
 
     try {
@@ -38,7 +39,10 @@ async function check(folder: string, url: string) {
         }
 
         const client = new CamofoxClient(worker.base, worker.key);
-        const { tabId } = await client.call<{ tabId: string }>("/tabs", { body, timeoutMs: 20000 });
+        const { tabId } = await client.call<{ tabId: string }>("/tabs", {
+            body,
+            timeoutMs: 30_000,
+        });
         const { result, state } = await client.call<{
             result: { data: string };
             state: { title: string };

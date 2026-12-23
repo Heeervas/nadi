@@ -31,15 +31,124 @@ export function shelfChange(tab) {
     return { ...panelChange("shelf"), shelfTab: tab ?? sessionStorage.getItem("nadi.shelfTab") };
 }
 
+export function botShelfChange(tab) {
+    return {
+        ...panelChange("shelf"),
+        botShelfTab: tab ?? sessionStorage.getItem("nadi.botShelfTab") ?? "cards",
+    };
+}
+
+/** Clear Shelf when entering, leaving, or switching Bot Home drafts so it never covers the next route. */
+export function draftShelfReset(prevDraft, nextDraft) {
+    const changed =
+        Boolean(prevDraft) !== Boolean(nextDraft) || prevDraft?.anchor !== nextDraft?.anchor;
+
+    return changed ? { shelfOpen: false } : {};
+}
+
+export function routeShelfOverlay(options) {
+    return options.shelf ? shelfChange(options.shelf) : {};
+}
+
+export function botShelfOpenPatch(state, botAnchor, tab) {
+    const anchor = state.sessions.find(({ id, bot }) => id === botAnchor && bot);
+    const allowed =
+        state.me?.role === "owner" &&
+        state.me.sessions === undefined &&
+        state.profileDraft?.anchor === botAnchor &&
+        anchor &&
+        !anchor.botRetired;
+
+    return allowed ? botShelfChange(tab) : null;
+}
+
+export function defaultShelfOpenArgs(state) {
+    if (state.conversationId === null && state.profileDraft !== null) {
+        return { botAnchor: state.profileDraft.anchor };
+    }
+
+    return {};
+}
+
+export function filesPanelPatch(open, state, tab, filesTarget = null) {
+    if (!open) {
+        if (document.documentElement.dataset.focus === "files-panel") {
+            document.documentElement.dataset.focus = "pane";
+        }
+
+        sessionStorage.setItem("nadi.files", "0");
+
+        return { filesOpen: false, filesTarget, drawer: false };
+    }
+
+    const filesTab = tab ?? state.filesTab;
+
+    sessionStorage.setItem("nadi.filesTab", filesTab);
+
+    return {
+        ...panelChange("files"),
+        filesTarget,
+        filesTab,
+        filesAsk: { tab: filesTab, at: Date.now() },
+    };
+}
+
+export function runOpenShelf(
+    store,
+    navigate,
+    { roomId = store.state.conversationId, botAnchor, tab } = {},
+) {
+    if (botAnchor !== undefined) {
+        const patch = botShelfOpenPatch(store.state, botAnchor, tab);
+
+        if (patch) {
+            store.set(patch);
+        }
+
+        return;
+    }
+
+    if (roomId !== store.state.conversationId) {
+        navigate(roomId);
+    }
+
+    if (roomId !== null && roomId === store.state.conversationId && !store.state.missing) {
+        store.set(shelfChange(tab));
+    }
+}
+
+export function closePeoplePatch(key) {
+    sessionStorage.setItem(key, "0");
+
+    if (document.documentElement.dataset.focus === "people-panel") {
+        document.documentElement.dataset.focus = "pane";
+    }
+
+    return { peopleOpen: false };
+}
+
 // The return belongs to this one opening. Its source may be a different chat from the artifact's.
 function viewerChange(sheet, state) {
-    if (!state.shelfOpen || sheet.target?.posted || state.conversationId === null) {
+    if (!state.shelfOpen || sheet.target?.posted) {
         return { sheet };
     }
 
-    const shelfReturn = { roomId: state.conversationId, tab: state.shelfTab };
+    if (state.conversationId !== null) {
+        const shelfReturn = { roomId: state.conversationId, tab: state.shelfTab };
 
-    return { shelfOpen: false, sheet: { ...sheet, shelfReturn } };
+        return { shelfOpen: false, sheet: { ...sheet, shelfReturn } };
+    }
+
+    if (state.profileDraft !== null) {
+        const shelfReturn = {
+            botAnchor: state.profileDraft.anchor,
+            tab: state.botShelfTab ?? "cards",
+        };
+
+        return { shelfOpen: false, sheet: { ...sheet, shelfReturn } };
+    }
+
+    return { sheet };
 }
 
 /**

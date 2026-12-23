@@ -4,7 +4,6 @@ import { lstatSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { BrowserError } from "../../browser/backend.ts";
 
@@ -20,9 +19,20 @@ const VERSION = "1.19.0";
 
 export { BROWSER_RELEASE, BROWSER_VERSION, ublockDirectory } from "./dependencies.ts";
 
-const START_MS = 30_000;
+export type WorkerMode = "host" | "computer";
+
+const HOST_START_MS = 30_000;
+
+export const COMPUTER_START_MS = 60_000;
 const GRACE_MS = 3200;
+
+export const SMOKE_GRACE_MS = 10_000;
 const EXIT_MS = 300;
+
+export function workerStartMs(mode: WorkerMode): number {
+    return mode === "computer" ? COMPUTER_START_MS : HOST_START_MS;
+}
+
 const USE_CHROMIUM = "Turn off the Camofox extension to use Chromium again.";
 const REPAIR_RUNTIME =
     "The Camofox runtime is damaged or does not match this version of Nadi. Repair or remove it in Settings, or turn off the Camofox extension to use Chromium again.";
@@ -203,7 +213,7 @@ function workerEnv(
     scratch: string,
     key: string,
     settings: Settings,
-    mode: "host" | "computer",
+    { mode, graceMs }: { mode: WorkerMode; graceMs: number },
 ): NodeJS.ProcessEnv {
     return {
         ...camofoxChildEnv(),
@@ -239,14 +249,14 @@ function workerEnv(
         SESSION_TIMEOUT_MS: String(settings.tabIdleMs * 2),
         TAB_INACTIVITY_MS: String(settings.tabIdleMs),
         BROWSER_IDLE_TIMEOUT_MS: "300000",
-        CAMOFOX_SHUTDOWN_TIMEOUT_MS: String(GRACE_MS + EXIT_MS),
+        CAMOFOX_SHUTDOWN_TIMEOUT_MS: String(graceMs + EXIT_MS),
         NADI_CFX_CHECKPOINTS: join(runtime.root, "profiles"),
         NADI_CFX_CHECKPOINT_MS: String(settings.checkpointMs),
         NADI_CFX_INDEXED_DB: String(settings.indexedDB),
     };
 }
 
-function ready(child: ChildProcess, cancelled?: AbortSignal): Promise<number> {
+function ready(child: ChildProcess, startMs: number, cancelled?: AbortSignal): Promise<number> {
     return new Promise((resolve, reject) => {
         const fail = () =>
             finish(
@@ -254,7 +264,7 @@ function ready(child: ChildProcess, cancelled?: AbortSignal): Promise<number> {
                     "Camofox did not start. Repair or reinstall it in Settings → Browser.",
                 ),
             );
-        const timer = setTimeout(fail, START_MS);
+        const timer = setTimeout(fail, startMs);
         const abort = () => finish(new BrowserError("The Camofox browser is stopping."));
 
         const onMessage = (data: { port?: unknown; startupError?: unknown } | null) => {
@@ -298,25 +308,36 @@ function ready(child: ChildProcess, cancelled?: AbortSignal): Promise<number> {
 }
 
 function exitedWithin(exited: Promise<void>, ms: number, force?: AbortSignal): Promise<boolean> {
-    const timer = new AbortController();
-    const signal = force ? AbortSignal.any([timer.signal, force]) : timer.signal;
+    if (force?.aborted) {
+        return Promise.resolve(false);
+    }
 
-    return Promise.race([
-        exited.then(() => true),
-        sleep(ms, false, { signal }).catch(() => false),
-    ]).finally(() => timer.abort());
+    return new Promise((resolve) => {
+        const done = (result: boolean) => {
+            clearTimeout(timer);
+            force?.removeEventListener("abort", abort);
+            resolve(result);
+        };
+
+        const abort = () => done(false);
+        const timer = setTimeout(abort, ms);
+
+        force?.addEventListener("abort", abort, { once: true });
+        void exited.then(() => done(true));
+    });
 }
 
 async function stopChild(
     child: ChildProcess,
     exited: Promise<void>,
+    graceMs = GRACE_MS,
     force?: AbortSignal,
 ): Promise<boolean> {
     if (child.connected) {
         child.send("close", () => {});
     }
 
-    if (await exitedWithin(exited, GRACE_MS, force)) {
+    if (await exitedWithin(exited, graceMs, force)) {
         return child.exitCode === 0;
     }
 
@@ -451,10 +472,11 @@ export async function startWorker(
     settings: Settings,
     log?: (line: string) => void,
     cancelled?: AbortSignal,
-    mode: "host" | "computer" = "host",
+    mode: WorkerMode = "host",
+    graceMs = GRACE_MS,
 ): Promise<Worker> {
     try {
-        return await launchWorker(runtime, settings, mode, log, cancelled);
+        return await launchWorker(runtime, settings, { mode, graceMs }, log, cancelled);
     } catch (error) {
         cancelled?.throwIfAborted();
         const cause =
@@ -475,7 +497,7 @@ export async function startWorker(
 async function launchWorker(
     runtime: Runtime,
     settings: Settings,
-    mode: "host" | "computer",
+    { mode, graceMs }: { mode: WorkerMode; graceMs: number },
     log?: (line: string) => void,
     cancelled?: AbortSignal,
 ): Promise<Worker> {
@@ -519,7 +541,7 @@ async function launchWorker(
 
     const child = fork(fileURLToPath(new URL("./worker.mjs", import.meta.url)), [runtime.entry], {
         cwd: folder,
-        env: workerEnv(runtime, folder, scratch, key, settings, mode),
+        env: workerEnv(runtime, folder, scratch, key, settings, { mode, graceMs }),
         execArgv: [],
         ...(mode === "computer" && { execPath: "/usr/local/bin/nadi-camofox-worker" }),
         stdio: ["ignore", "ignore", "pipe", "ipc"],
@@ -530,7 +552,7 @@ async function launchWorker(
     );
     let stopping: Promise<void> | undefined;
     const stop = (force?: AbortSignal) =>
-        (stopping ??= stopChild(child, exited, force).then(async (clean) => {
+        (stopping ??= stopChild(child, exited, graceMs, force).then(async (clean) => {
             if (clean) {
                 await removeFolders();
             } else if (mode === "computer") {
@@ -550,7 +572,7 @@ async function launchWorker(
     attachWorkerLogs(child, tail, log);
 
     try {
-        const port = await ready(child, cancelled);
+        const port = await ready(child, workerStartMs(mode), cancelled);
 
         child.stderr!.off("data", tail).resume();
 

@@ -24,6 +24,12 @@ const longFolder = "a-directory-with-a-name-long-enough-to-ellipsis-in-the-sessi
 
 let list = ".sidebar";
 const row = (id: ConversationId) => `${list} .session-row[data-id="${id}"]`;
+const headerCount = () =>
+    inPage<string>(
+        `return JSON.stringify(document.querySelector('[data-part="session-list-title"] .sessions-count')?.textContent?.trim() ?? "")`,
+    );
+const hasNode = (s: string) =>
+    inPage<boolean>(`return JSON.stringify(document.querySelector(${JSON.stringify(s)}) !== null)`);
 
 /** A tab's name is its words, or its label where it is an icon (Archived), and without Priority's count. */
 const nameOf = `
@@ -498,10 +504,6 @@ test(
         const orphan = await newSession(app);
 
         await fresh();
-        const headerCount = () =>
-            inPage<string>(
-                `return JSON.stringify(document.querySelector('[data-part="session-list-title"] .sessions-count')?.textContent?.trim() ?? "")`,
-            );
         const before = await headerCount();
 
         await app.harness.commit(async (tx) => {
@@ -616,4 +618,23 @@ test("the Pinned group lists sessions in the order they were pinned", real, asyn
     await click(`${row(lower as unknown as ConversationId)} [aria-label="Unpin"]`);
     await click(`${row(upper as unknown as ConversationId)} [aria-label="Unpin"]`);
     await until(async () => (await ids()).slice(0, 2).join() !== [lower, upper].join(), "unpinned");
+});
+
+test("Infinite bots: Recent/Folders yes, Rename/Priority no", real, async () => {
+    await fresh();
+    const recentBefore = Number(await headerCount());
+
+    await selectTab("Priority");
+    const priorityBefore = await headerCount();
+
+    await selectTab("Recent");
+    const { id } = await app.bots.create(owner(app), { name: "Buzz", role: "Helper" });
+
+    await until(() => hasNode(`${row(id)}.is-infinite-row`), "Infinite row in Recent");
+    assert.equal(Number(await headerCount()), recentBefore + 1);
+    assert.equal(await hasNode(`${row(id)} [aria-label="Rename"]`), false);
+    await selectTab("Folders");
+    await until(() => hasNode(`${row(id)}.is-infinite-row`), "Infinite row in Folders");
+    await selectTab("Priority");
+    assert.deepEqual([await hasNode(row(id)), await headerCount()], [false, priorityBefore]);
 });

@@ -25,6 +25,7 @@ import { adjustedThinking, ModelChip, modelKey } from "../../models/model-picker
 import { draftSelectionCommand } from "./commands.js";
 import { isOmMoveError } from "../../onboarding/placement-errors.js";
 import { OnboardingReminder } from "../../onboarding/reminder.js";
+import { BotShelfButton } from "../settings/shelf.js";
 
 const coarse = globalThis.matchMedia?.("(pointer: coarse)").matches ?? false;
 const draftKey = (person, anchor) => `pocket.draft.profile.${person}.${anchor}`;
@@ -201,7 +202,7 @@ function draftWorkspace(anchorSession) {
     return anchorSession.bot.workspacePath ?? anchorSession.cwd ?? "";
 }
 
-function DraftHeader({ anchor, bot, workspace }) {
+function DraftHeader({ anchor, bot, workspace, retired }) {
     const folder = workspace ? shortPath(workspace, store.state.server?.home) : "";
     const leaf = folder ? folder.replace(/\/+$/, "").split("/").pop() : "";
     const openBot = () => bot && openSheet({ type: "bot", id: anchor });
@@ -240,7 +241,8 @@ function DraftHeader({ anchor, bot, workspace }) {
         </div>
         ${
             bot &&
-            html`<button
+            html`<${BotShelfButton} anchor=${anchor} bot=${bot} retired=${retired} />
+            <button
                 class="icon-button"
                 aria-label=${`${bot.name} sessions`}
                 title=${`${bot.name} sessions`}
@@ -910,7 +912,7 @@ export function ProfileDraft({ view }) {
         launchBotFlight(perchRef.current, id, () => navigate(id));
     };
 
-    return html`<${DraftHeader} anchor=${view.anchor} bot=${bot} workspace=${workspace} />
+    return html`<${DraftHeader} anchor=${view.anchor} bot=${bot} workspace=${workspace} retired=${anchorSession?.botRetired === true} />
         <main class="scroller">
             ${
                 bot

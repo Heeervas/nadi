@@ -1779,41 +1779,18 @@ async function botHomeRoutes(
         throw new HttpError(404, "Unknown API route");
     }
 
-    const anchor = conversationId(botId);
-    const { assignBotHomeFolder, getBotHome, mutateBotHomeFolder, setBotHomePin } =
-        await import("../nadi/bots/bot-home.ts");
+    const { dispatchBotHomeRoute } = await import("../nadi/bots/bot-home-shelf.ts");
+    const result = await dispatchBotHomeRoute({
+        app,
+        user,
+        anchor: conversationId(botId),
+        action,
+        method,
+        url,
+        readBody: () => readJson(request),
+    });
 
-    if (action === undefined && method === "GET") {
-        const folderId = url.searchParams.get("folder") ?? undefined;
-
-        return json(response, 200, await getBotHome(app, user, anchor, { folderId }));
-    }
-
-    if (method !== "POST") {
-        throw new HttpError(405, "Method not allowed");
-    }
-
-    if (action === "pin") {
-        const body = await readJson<{ sessionId?: unknown; pinned?: unknown } | null>(request);
-
-        return json(response, 200, await setBotHomePin(app, user, anchor, body));
-    }
-
-    if (action === "folders") {
-        const body = await readJson<{ action?: unknown; id?: unknown; name?: unknown } | null>(
-            request,
-        );
-
-        return json(response, 200, await mutateBotHomeFolder(app, user, anchor, body));
-    }
-
-    if (action === "assign") {
-        const body = await readJson<{ sessionId?: unknown; folderId?: unknown } | null>(request);
-
-        return json(response, 200, await assignBotHomeFolder(app, user, anchor, body));
-    }
-
-    throw new HttpError(404, "Unknown API route");
+    return json(response, 200, result);
 }
 
 async function profileFirstSubmit({ app, request, response, user }: ApiRequest, botId: string) {

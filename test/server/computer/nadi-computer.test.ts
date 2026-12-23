@@ -18,7 +18,7 @@ import {
 } from "../../helpers.ts";
 import { copyImageRecipe } from "../../computer-docker-fixture.ts";
 import assert from "node:assert/strict";
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
     appendFileSync,
@@ -939,6 +939,102 @@ test("idle update prepares while the old computer serves, then waits for work an
     assert.deepEqual(fake.containers.get("noid-computer")?.volumes, old.volumes);
     assert.equal(fake.calls.filter((call) => call.startsWith("create ")).length, 1);
 });
+
+function writeFakeProc(procs: Record<string, [comm: string, cmdline: string]>) {
+    const dir = mkdtempSync(join(root, "work-proc-"));
+
+    for (const [pid, [comm, cmdline]] of Object.entries(procs)) {
+        mkdirSync(join(dir, pid));
+        writeFileSync(
+            join(dir, pid, "stat"),
+            `${pid} (${comm}) S 1 1 1 0 -1 0 0 0 0 0 5 7 0 0 20 0 1 0 1 0 0\n`,
+        );
+        writeFileSync(join(dir, pid, "cmdline"), cmdline);
+    }
+
+    return dir;
+}
+
+test(
+    "Recreate ignores start.sh's at-spi-bus-launcher paths while still waiting on user work",
+    { skip: process.platform !== "linux" },
+    async (t) => {
+        const fake = fakeDocker({ state: "running", image: true });
+        const old = fake.containers.get("noid-computer")!;
+        const own: Record<string, [string, string]> = {
+            "1": ["tini", "/usr/bin/tini\0--\0/opt/nadi/start.sh\0"],
+            "21": ["at-spi-bus-laun", "/usr/libexec/at-spi-bus-launcher\0--launch-immediately\0"],
+            "22": [
+                "at-spi-bus-laun",
+                "/usr/lib/at-spi2-core/at-spi-bus-launcher\0--launch-immediately\0",
+            ],
+            "23": ["at-spi2-registr", "/usr/libexec/at-spi2-registryd\0--use-gnome-session\0"],
+            "24": [
+                "at-spi2-registr",
+                "/usr/lib/at-spi2-core/at-spi2-registryd\0--use-gnome-session\0",
+            ],
+        };
+        const busyProc = writeFakeProc({
+            ...own,
+            "30": ["at-spi-bus-laun", "/tmp/at-spi-bus-launcher\0--launch-immediately\0"],
+            "31": ["at-spi-bus-laun", "/usr/libexec/at-spi-bus-launcher\0--other\0"],
+            "32": ["python3", "/usr/libexec/at-spi-bus-launcher\0--launch-immediately\0"],
+            "33": ["at-spi2-registr", "/tmp/at-spi2-registryd\0--use-gnome-session\0"],
+            "42": ["python3", "python3\0job.py\0"],
+        });
+        const idleProc = writeFakeProc(own);
+        const harness = `import builtins, os, sys
+proc, orig_list, orig_open = sys.argv[1], os.listdir, builtins.open
+os.listdir = lambda p=".": orig_list(proc) if p == "/proc" else orig_list(p)
+builtins.open = lambda p, *a, **k: orig_open(proc + p[5:], *a, **k) if isinstance(p, str) and p.startswith("/proc/") else orig_open(p, *a, **k)
+exec(compile(sys.argv[2], "WORK_SCRIPT", "exec"), {})`;
+        let activeProc = busyProc;
+        let lastOut = "";
+        const computer = fakeComputer((args, input) => {
+            if (args[0] === "exec" && args.includes("/usr/bin/python3")) {
+                lastOut = execFileSync(
+                    "/usr/bin/python3",
+                    ["-BI", "-c", harness, activeProc, args.at(-1)!],
+                    {
+                        encoding: "utf8",
+                    },
+                );
+
+                return Promise.resolve(lastOut);
+            }
+
+            return fake.docker(args, input);
+        });
+        const unwatch = computer.watchIdle(10);
+
+        t.after(async () => {
+            unwatch();
+            await computer.close();
+        });
+        assert.deepEqual(computer.requestMaintenance("recreate"), { waiting: "recreate" });
+        await until(
+            async () => /background/.test((await computer.status()).busy ?? ""),
+            "work blocks",
+            1000,
+        );
+        assert.deepEqual(
+            lastOut
+                .trim()
+                .split("\n")
+                .map((line) => line.split(" ")[0])
+                .sort(),
+            ["30", "31", "32", "33", "42"],
+        );
+        assert.equal(fake.containers.get("noid-computer"), old);
+        activeProc = idleProc;
+        await until(
+            async () => (await computer.status()).outcome?.state === "done",
+            "idle promotes",
+            2000,
+        );
+        assert.notEqual(fake.containers.get("noid-computer"), old);
+    },
+);
 
 function fakeBoundPackageComputer(
     fake: ReturnType<typeof fakeDocker>,
@@ -2565,7 +2661,11 @@ test("the Camofox lockfile and smoke entry point change the image digest", () =>
 
     assert.equal(plan().camofox, true);
 
-    for (const path of ["installer/manifest/package-lock.json", "computer/smoke.ts"]) {
+    for (const path of [
+        "installer/manifest/package-lock.json",
+        "computer/smoke.ts",
+        "runtime.ts",
+    ]) {
         const before = plan().digest;
 
         appendFileSync(join(repo, "src/server/extensions/camofox", path), "\n");
@@ -3002,10 +3102,19 @@ test("checkpoint refusal fences activity and leaves no staged replacement", asyn
 test("an isolated Camofox smoke failure keeps the running Computer and discards the check", async (t) => {
     const fake = fakeDocker({ state: "running", image: false, made: "legacy:base" });
     const old = fake.containers.get("noid-computer");
-    const docker: Docker = (args, input) =>
-        args[0] === "exec" && args.at(-1)?.endsWith("/computer/smoke.ts")
-            ? Promise.resolve("failed")
-            : fake.docker(args, input);
+    let smokeArgs: readonly string[] | undefined;
+    let smokeReply = "failed";
+
+    const docker: Docker = (args, input) => {
+        if (args[0] === "exec" && args.at(-1)?.endsWith("/computer/smoke.ts")) {
+            smokeArgs = args;
+
+            return Promise.resolve(smokeReply);
+        }
+
+        return fake.docker(args, input);
+    };
+
     const computer = fakeComputer(docker, { image: undefined, packageConfig: packageConfig() });
 
     t.after(() => computer.close());
@@ -3016,6 +3125,24 @@ test("an isolated Camofox smoke failure keeps the running Computer and discards 
     assert.equal(fake.containers.get("noid-computer"), old);
     assert.ok(old?.running);
     assert.equal(fake.containers.has("noid-computer-build-check"), false);
+    assert.ok(smokeArgs, "captured real Camofox smoke exec args");
+    assert.match(smokeArgs.join(" "), /\/usr\/bin\/timeout -k 2s 120s \/usr\/local\/bin\/node/);
+    assert.equal(smokeArgs.at(-1), "/opt/nadi/camofox-source/extensions/camofox/computer/smoke.ts");
+    assert.equal(dockerLimit(smokeArgs), 135_000);
+    assert.equal(dockerLimit(["-H", "ssh://me@box", ...smokeArgs]), 135_000);
+    assert.equal(dockerLimit(["exec", "noid-computer", "/bin/sh", "-c", "echo smoke.ts"]), 60_000);
+    assert.equal(dockerLimit(["exec", "noid-computer", "cat", smokeArgs.at(-1)!]), 60_000);
+    assert.equal(dockerLimit([...smokeArgs, "extra"]), 60_000);
+
+    smokeReply = "";
+    computer.requestRebuild(0);
+    await until(
+        async () => (await computer.status()).state === "needs attention",
+        "ambiguous smoke",
+    );
+    assert.equal(fake.containers.get("noid-computer"), old);
+    assert.ok(old?.running);
+    assert.ok(fake.containers.has("noid-computer-build-check"));
 });
 
 test("an unconfirmed scratch start leaves the scratch and working Computer alone and cannot trigger another build", async (t) => {

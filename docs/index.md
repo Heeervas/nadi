@@ -43,6 +43,7 @@ A drop-in extension stays when Nadi updates, and the owner can turn it off in th
 - [extensions/policies/](extensions/policies/index.md): the rules for extensions and changes to Nadi: what belongs in core, the public API and how it changes, the security model for authors, and the gallery's review.
 - [systemd.md](systemd.md): how to run Nadi as a persistent user service on Linux.
 - [remote-desktop-noca.md](ops/remote-desktop-noca.md): how to connect standalone NVIDIA/NOCA remote desktop controllers (Windows, macOS, or Linux) to Nadi via an OpenAPI-to-MCP gateway.
+- [releases/v0.17.2.md](releases/v0.17.2.md): patch release notes for `v0.17.2` (Bot Home Shelf, Infinite sessions, Computer rebuild idle detection, and Camofox startup reliability).
 - [releases/v0.17.1.md](releases/v0.17.1.md): patch release notes for `v0.17.1` (per-topic proactivity cooldown and delegation display parent).
 - [releases/v0.17.0.md](releases/v0.17.0.md): release notes and post-update setup review prompt for `v0.17.0` (version-by-version upgrade prompts live in `prompts/nadi/upgrade-*.md`).
 - [claude-code.md](design/claude-code.md): what a request costs when Claude runs through Claude Code: what is sent and kept, how to read its usage in the log, and what only Anthropic's meter decides.

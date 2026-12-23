@@ -449,6 +449,53 @@ function watchCollection(nadi: Nadi, cardStore: CardCollectionStore) {
     cardStore.ensureLoaded();
 }
 
+function buildShelfSpec(cardStore: CardCollectionStore) {
+    return {
+        id: "radar",
+        label: "Cards",
+        presence(conversationId: number) {
+            const { status, cards } = cardStore.read();
+
+            if (status !== "ready") {
+                return status;
+            }
+
+            return cards.some((card) => card.sessionId === conversationId) ? "present" : "empty";
+        },
+        botActiveCount(botId: string) {
+            const { status, cards } = cardStore.read();
+
+            if (status !== "ready") {
+                return null;
+            }
+
+            return cards.filter((card) => card.botId === botId && card.status === "active").length;
+        },
+        subscribeCount(hear: () => void) {
+            return cardStore.subscribe(() => hear());
+        },
+        component: ({
+            nadi: shelfNadi,
+            conversationId,
+            botId,
+        }: {
+            nadi: Nadi;
+            conversationId: number | null;
+            botId?: string;
+        }) => (
+            <SessionCards
+                nadi={shelfNadi}
+                store={cardStore}
+                subscribeCards={subscribeCards}
+                conversationId={conversationId}
+                botId={botId}
+                renderWidget={(card) => widgetIn(shelfNadi, card, "radar")}
+                renderRefresh={(card) => refreshIn(shelfNadi, card)}
+            />
+        ),
+    };
+}
+
 export default function registerNadiRadar(nadi: Nadi) {
     const cardStore = new CardCollectionStore(nadi);
 
@@ -472,34 +519,8 @@ export default function registerNadiRadar(nadi: Nadi) {
             />
         ),
     });
-    // The same live cards, one chat's, in its Session Shelf.
-    const shelf = {
-        presence(conversationId: number) {
-            const { status, cards } = cardStore.read();
-
-            if (status !== "ready") {
-                return status;
-            }
-
-            return cards.some((card) => card.sessionId === conversationId) ? "present" : "empty";
-        },
-    };
-
-    nadi.sessionCards({
-        ...shelf,
-        id: "radar",
-        label: "Cards",
-        component: ({ nadi: shelfNadi, conversationId }) => (
-            <SessionCards
-                nadi={shelfNadi}
-                store={cardStore}
-                subscribeCards={subscribeCards}
-                conversationId={conversationId}
-                renderWidget={(card) => widgetIn(shelfNadi, card, "radar")}
-                renderRefresh={(card) => refreshIn(shelfNadi, card)}
-            />
-        ),
-    });
+    // The same live cards, one chat's or one bot's, in the Shelf.
+    nadi.sessionCards(buildShelfSpec(cardStore));
     nadi.toolCall({
         tool: "radar_card",
         iconPath: RADAR_ICON,

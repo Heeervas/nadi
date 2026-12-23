@@ -10877,6 +10877,94 @@ input[type="checkbox"]:disabled {
     background: var(--panel);
 }
 
+.bot-shelf-section,
+.bot-shelf-controls,
+.bot-shelf-other-notes {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+}
+
+.bot-shelf-other-notes {
+    margin-top: 8px;
+    padding-top: 12px;
+    border-top: 1px solid var(--hair);
+}
+
+.bot-shelf-search {
+    width: 100%;
+    min-height: var(--control-h-sm);
+    padding: 4px 10px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-control);
+    background: var(--card);
+    color: var(--text);
+    font: 400 13.5px / 1.3 var(--sans);
+}
+
+.bot-shelf-search:focus {
+    outline: none;
+    border-color: var(--accent-line);
+}
+
+.bot-shelf-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.shelf-source {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.shelf-source-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.shelf-source-pill {
+    flex: none;
+    padding: 1px 6px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-pill);
+    background: var(--card);
+    color: var(--muted);
+    font: 500 11px / 1.3 var(--mono);
+}
+
+.artifact-card-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 6px;
+}
+
+.artifact-session-btn {
+    width: var(--ib-row);
+    height: var(--ib-row);
+    margin-top: 6px;
+}
+
+.bot-note-item .pin-text.clamped {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.bot-note-actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 6px;
+}
+
 .message-actions > .group-title {
     margin: 0;
     padding: 8px 14px;

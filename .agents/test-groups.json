@@ -175,7 +175,9 @@
                 "web/app.js",
                 "web/extensions/sheets.js",
                 "web/shell/{ui.js,panel-host.js,sheets/menu.js}",
-                "web/sessions/{transcript/chat,stream/store,panes/panes,settings/shelf,settings/shelf-state,settings/viewers}.js",
+                "web/sessions/{transcript/chat,stream/store,panes/panes,settings/shelf,settings/shelf-state,settings/shelf-tabs,settings/viewers}.js",
+                "web/sessions/composer/profile-draft.js",
+                "web/app-slices.js",
                 "web/bots/settings/groups.js",
                 "web/extensions/extension-ui.js",
                 "src/server/extensions/nadi-radar/**"
@@ -1192,7 +1194,7 @@
                 "scripts/agent-files/migrate-agent-file.ts",
                 "src/server/nadi/computer/host-cutover.ts",
                 "src/server/nadi/skills/{skill-folders,skill-policy}.ts",
-                "src/server/nadi/bots/{bot-create-selection,bot-home,bot-move,bot-workspaces,naming,profile-contract,profile-model}.ts",
+                "src/server/nadi/bots/{bot-create-selection,bot-home,bot-home-shelf,bot-move,bot-workspaces,naming,profile-contract,profile-model}.ts",
                 "web/bots/settings/{bot-agent-file,bot-manage,bot-move,bot-rename}.js",
                 "web/bots/settings/{bot,bot-sheet-save,bot-sheet-shell}.js"
             ],

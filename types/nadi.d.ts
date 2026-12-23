@@ -924,14 +924,24 @@ export interface MemoryPanelSpec {
 }
 
 /**
- * Props given to a chat's cards registered with `nadi.sessionCards`.
+ * Props given to a chat's or bot's cards registered with `nadi.sessionCards`.
  * @since 0.31.0
  * @experimental
  */
-export interface SessionCardsProps extends PageProps {
-    /** The chat whose Session shelf shows the cards. */
-    conversationId: number;
-}
+export type SessionCardsProps = PageProps &
+    (
+        | {
+              /** The chat whose Session shelf shows the cards. */
+              conversationId: number;
+              botId?: undefined;
+          }
+        | {
+              /** Null when rendered inside a bot's Home shelf. */
+              conversationId: null;
+              /** The bot whose Home shelf shows the cards. */
+              botId: string;
+          }
+    );
 
 /**
  * A chat's cards, drawn in its Session shelf's Cards tab (for the owner). The first module's to add one shows.

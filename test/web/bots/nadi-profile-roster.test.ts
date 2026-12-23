@@ -70,64 +70,67 @@ function mountedDraftControls(nodes: DraftNode[]) {
     };
 }
 
+const DRAFT_STUBS: Record<string, string> = {
+    "preact/hooks": `
+        export const useState = (initial) => [typeof initial === 'function' ? initial() : initial, () => {}];
+        export const useEffect = () => {};
+        export const useRef = (initial) => ({ current: initial });
+    `,
+    "../../bots/avatar.js": `export const folderColor = () => '#888';`,
+    "../../bots/bot-workspace.js": `export const BotWorkspacePortada = () => null;`,
+    "../../faces/bot-flight.js": `export const launchBotFlight = (from, id, go) => go();`,
+    "../../faces/face.js": `export const Face = () => null; export const faceOf = (p) => p ?? {};`,
+    "../../onboarding/onboarding.js": `export const OnboardingReminder = () => null;`,
+    "../../onboarding/reminder.js": `export const OnboardingReminder = () => null;`,
+    "./voice.js": `
+        export const useDictation = () => ({ listening: false, toggle() {}, stop() {} });
+        export const DictationControls = () => null; export const join = () => ({});
+        export const VoiceStrip = () => null;
+    `,
+    "../stream/store.js": `
+        export const records = new Map();
+        export const store = { state: {me: {id: 'owner'}, sessions: [{id: 4, bot: {name: 'Work'}}], sessionsLoaded: true, server: {profileFirstSubmit: true}}, set() {} };
+        export const storedJSON = (key) => records.get(key) ?? null;
+        export const storeJSON = (key, value) => { records.set(key, value); return true; };
+        export const canKeepProfileDraft = () => true;
+        export const navigations = [];
+        export const navigate = (id) => navigations.push(id);
+        export const uid = () => 'new-attempt';
+        export const actions = { submitFirstBotMessage() { actions.posts++; }, posts: 0 };
+        export const api = () => Promise.resolve(null);
+        export const drafts = new Map();
+        export const putProfileHandoff = () => {};
+        export const notify = () => {};
+        export const openSheet = () => {};
+    `,
+    "../list/sessions.js": `export const toSessions = () => {};`,
+    "../../models/model-picker.js": `
+        export const adjustedThinking = () => 'off';
+        export const ModelChip = () => null;
+        export const modelKey = () => null;
+    `,
+    "./commands.js": `export const draftSelectionCommand = () => null;`,
+    "../settings/shelf.js": `export const BotShelfButton = () => null;`,
+    "../../shell/ui.js": `
+        import htm from ${JSON.stringify(import.meta.resolve("htm"))};
+        export const html = htm.bind((type, props, ...children) => ({type, props, children}));
+        export const Icon = () => null;
+        export const composing = () => false;
+        export const modelLabel = () => 'No model';
+        export const shortModelName = (name) => name;
+        export const shortPath = (path) => path ?? '';
+        export const Spinner = () => null;
+    `,
+};
+
 async function draftControls() {
-    const stubs: Record<string, string> = {
-        "preact/hooks": `
-            export const useState = (initial) => [typeof initial === 'function' ? initial() : initial, () => {}];
-            export const useEffect = () => {};
-            export const useRef = (initial) => ({ current: initial });
-        `,
-        "../../bots/avatar.js": `export const folderColor = () => '#888';`,
-        "../../bots/bot-workspace.js": `export const BotWorkspacePortada = () => null;`,
-        "../../faces/bot-flight.js": `export const launchBotFlight = (from, id, go) => go();`,
-        "../../faces/face.js": `export const Face = () => null; export const faceOf = (p) => p ?? {};`,
-        "../../onboarding/onboarding.js": `export const OnboardingReminder = () => null;`,
-        "../../onboarding/reminder.js": `export const OnboardingReminder = () => null;`,
-        "./voice.js": `
-            export const useDictation = () => ({ listening: false, toggle() {}, stop() {} });
-            export const DictationControls = () => null; export const join = () => ({});
-            export const VoiceStrip = () => null;
-        `,
-        "../stream/store.js": `
-            export const records = new Map();
-            export const store = { state: {me: {id: 'owner'}, sessions: [{id: 4, bot: {name: 'Work'}}], sessionsLoaded: true, server: {profileFirstSubmit: true}}, set() {} };
-            export const storedJSON = (key) => records.get(key) ?? null;
-            export const storeJSON = (key, value) => { records.set(key, value); return true; };
-            export const canKeepProfileDraft = () => true;
-            export const navigations = [];
-            export const navigate = (id) => navigations.push(id);
-            export const uid = () => 'new-attempt';
-            export const actions = { submitFirstBotMessage() { actions.posts++; }, posts: 0 };
-            export const api = () => Promise.resolve(null);
-            export const drafts = new Map();
-            export const putProfileHandoff = () => {};
-            export const notify = () => {};
-            export const openSheet = () => {};
-        `,
-        "../list/sessions.js": `export const toSessions = () => {};`,
-        "../../models/model-picker.js": `
-            export const adjustedThinking = () => 'off';
-            export const ModelChip = () => null;
-            export const modelKey = () => null;
-        `,
-        "./commands.js": `export const draftSelectionCommand = () => null;`,
-        "../../shell/ui.js": `
-            import htm from ${JSON.stringify(import.meta.resolve("htm"))};
-            export const html = htm.bind((type, props, ...children) => ({type, props, children}));
-            export const Icon = () => null;
-            export const composing = () => false;
-            export const modelLabel = () => 'No model';
-            export const shortModelName = (name) => name;
-            export const shortPath = (path) => path ?? '';
-            export const Spinner = () => null;
-        `,
-    };
-    const stubUrl = (key: string) => `data:text/javascript,${encodeURIComponent(stubs[key]!)}`;
+    const stubUrl = (key: string) =>
+        `data:text/javascript,${encodeURIComponent(DRAFT_STUBS[key]!)}`;
     const hooks = registerHooks({
         resolve(specifier, context, next) {
             if (
                 context.parentURL?.endsWith("/web/sessions/composer/profile-draft.js") &&
-                Object.hasOwn(stubs, specifier)
+                Object.hasOwn(DRAFT_STUBS, specifier)
             ) {
                 return { url: stubUrl(specifier), shortCircuit: true };
             }

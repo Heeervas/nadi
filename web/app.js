@@ -599,12 +599,12 @@ function PanelSlice({ kind, shown, panel, replaced, extra }) {
 }
 
 function ToolPanels({ conversationId, lookKind, lookId, panels, people }) {
-    const { browsing, filing, looking, shelving, toolPanel } = panels;
+    const { browsing, filing, looking, shelving, toolPanel, draftAnchor } = panels;
 
     return html`
         <${PanelSlice} key=${`browser:${conversationId}`} kind="browser" shown=${browsing} panel=${BrowserPanel} />
         <${PanelSlice} key=${`files:${conversationId}`} kind="files" shown=${filing} panel=${FilesPanel} extra=${filesCwd} />
-        <${PanelSlice} key=${`shelf:${conversationId}`} kind="shelf" shown=${shelving} panel=${ShelfPanel} replaced=${toolPanel || people} />
+        <${PanelSlice} key=${`shelf:${conversationId ?? `bot:${draftAnchor}`}`} kind="shelf" shown=${shelving} panel=${ShelfPanel} replaced=${toolPanel || people} />
         <${PanelSlice} key=${`look:${lookKind}:${lookId}`} kind="look" shown=${looking} panel=${LookPanel} />
         ${conversationId !== null && html`<${PeopleHost} shown=${people} replaced=${toolPanel} />`}
     `;

@@ -2,7 +2,7 @@
 import { isDelegation, parentIdOf } from "./session-kind.js";
 import { sessionForest, unfolded } from "./session-tree.js";
 
-const isAnchor = (s) => s.bot !== undefined || s.groupRoom !== undefined;
+const isGroupRoom = (s) => s.groupRoom !== undefined;
 
 export const isActionableDelegation = (s, { currentId, pinned, isHot, needsAttention }) =>
     s.id === currentId ||
@@ -66,14 +66,7 @@ function collectActionable(bucket, lookup, folders, pinned, isActionable, unread
 
 /** Filter a rendered bucket for quiet views (1B + M1 + M2 + M3 shelf-safe). */
 export function filterQuietBucket(bucket, opts) {
-    const {
-        folders = false,
-        pinned = new Set(),
-        isActionable,
-        allById,
-        forkParents,
-        keepBots,
-    } = opts;
+    const { folders = false, pinned = new Set(), isActionable, allById, forkParents } = opts;
     const byId = new Map(bucket.map((s) => [s.id, s]));
     const { actionableIds, actionableAncestors } = collectActionable(
         bucket,
@@ -85,13 +78,13 @@ export function filterQuietBucket(bucket, opts) {
     );
     const roots = new Set(
         bucket
-            .filter((s) => !isDelegation(s) && (!isAnchor(s) || forkParents?.has(s.id)))
+            .filter((s) => !isDelegation(s) && (!isGroupRoom(s) || forkParents?.has(s.id)))
             .map((s) => s.id),
     );
     const idleDelegationIds = new Set();
     const kept = bucket.filter((s) =>
         !isDelegation(s)
-            ? keepBots || !isAnchor(s) || forkParents?.has(s.id) || actionableAncestors.has(s.id)
+            ? !isGroupRoom(s) || forkParents?.has(s.id) || actionableAncestors.has(s.id)
             : actionableIds.has(s.id) ||
               (walkAncestors(s, byId, folders, (p) => roots.has(p.id)) &&
                   (idleDelegationIds.add(s.id), true)),
@@ -170,7 +163,6 @@ function quietWorkspace(state, isHot, folders = false) {
     return filterQuietBucket(active, {
         folders,
         pinned,
-        keepBots: true,
         unread: new Set(state.unread),
         isActionable: (s) =>
             isActionableDelegation(s, {
@@ -209,8 +201,14 @@ export function pruneWorkspaceCollapsed(state, isHot) {
     return kept.length === entries.length ? null : Object.fromEntries(kept);
 }
 
-export const countVisibleSessions = (list, idleIds) =>
-    list.filter((s) => !s.archived && !isAnchor(s) && !idleIds.has(s.id)).length;
+export const countVisibleSessions = (list, idleIds = null, { excludeBots = false } = {}) =>
+    list.filter(
+        (s) =>
+            !s.archived &&
+            !isGroupRoom(s) &&
+            (!excludeBots || s.bot === undefined) &&
+            !idleIds?.has(s.id),
+    ).length;
 
 export function groupVisibleCount(rows, childrenByParent, idleIds) {
     if (!idleIds) {
@@ -263,13 +261,13 @@ export function matchesSessionLens(s, ctx) {
         return false;
     }
 
-    return LENS_MATCH[ctx.activeLens]
-        ? LENS_MATCH[ctx.activeLens](s, ctx)
-        : s.bot === undefined ||
-              ctx.archived ||
-              (ctx.priority && ctx.needsAttention(s)) ||
-              ctx.forkParents.has(s.id) ||
-              ctx.treeParents.has(s.id);
+    if (LENS_MATCH[ctx.activeLens]) {
+        return LENS_MATCH[ctx.activeLens](s, ctx);
+    }
+
+    return (
+        !ctx.priority || s.bot === undefined || ctx.needsAttention(s) || ctx.treeParents.has(s.id)
+    );
 }
 
 export const isQuietDelegationsView = ({ archived, needle, tab, activeLens }) =>

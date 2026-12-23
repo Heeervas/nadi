@@ -2239,28 +2239,27 @@ export function ExtensionMemoryPanel({ panel, mode, conversationId, close }) {
 }
 
 // A hint from the same provider as the slot. Never let a broken hint prevent opening the Shelf.
+export const sessionCardsSpec = () => added("sessionCards")[0]?.spec;
+
 export function sessionCardPresence(roomId) {
     try {
-        return added("sessionCards")[0]?.spec.presence?.(roomId);
+        return sessionCardsSpec()?.presence?.(roomId);
     } catch {
         return "error";
     }
 }
 
-export function SessionCardsSlot({ roomId, fallback }) {
+export function SessionCardsSlot({ roomId, botId, fallback }) {
     const entry = added("sessionCards")[0];
 
     if (entry === undefined) {
         return synced || safeMode() ? fallback : html`<${Loader} label="Loading cards" />`;
     }
 
-    return html`<${Body}
-        record=${entry.record}
-        spec=${entry.spec}
-        title=${entry.spec.label}
-        props=${{ conversationId: roomId }}
-        close=${() => {}}
-    />`;
+    const props =
+        typeof botId === "string" ? { conversationId: null, botId } : { conversationId: roomId };
+
+    return html`<${Body} record=${entry.record} spec=${entry.spec} title=${entry.spec.label} props=${props} close=${() => {}} />`;
 }
 
 function usePageEscape(enabled, keepsEscape, onClose) {

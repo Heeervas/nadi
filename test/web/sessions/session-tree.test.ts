@@ -263,13 +263,15 @@ test("delegatedActionsOf unifies Stop, Reply, and Accept across quick, session, 
     assert.equal(released.canReply, false);
 });
 
-test("quiet delegation visibility filters orphans/anchors/shelf-extracted idle kids, keeps N3/M2/D5 nested forks", () => {
+test("quiet visibility keeps Infinite bots and folded idle kids, hides group rooms/orphans, keeps N3/M2/D5", () => {
     const plain = { id: 1, updatedAt: 10, cwd: "/a" };
     const idleChild = { id: 2, updatedAt: 99, cwd: "/a", delegatedFrom: { id: 1 } };
     const bot = { id: 3, updatedAt: 20, cwd: "/a", bot: { id: "work" } };
     const botIdle = { id: 4, updatedAt: 90, cwd: "/a", delegatedFrom: { id: 3 } };
     const shelfIdle = { id: 5, updatedAt: 80, cwd: "/a", linkedFrom: { id: 999 } };
     const otherDirIdle = { id: 6, updatedAt: 70, cwd: "/b", delegatedFrom: { id: 1 } };
+    const room = { id: 12, updatedAt: 25, cwd: "/a", groupRoom: { id: "g1" } };
+    const roomIdle = { id: 13, updatedAt: 95, cwd: "/a", delegatedFrom: { id: 12 } };
     const isHot = (row: { busy?: boolean; failed?: boolean }) =>
         row.busy === true || row.failed === true;
     const isActionable = (s: { id: number; busy?: boolean; failed?: boolean }) =>
@@ -280,15 +282,19 @@ test("quiet delegation visibility filters orphans/anchors/shelf-extracted idle k
             needsAttention: () => false,
         });
     const quiet = visibility.filterQuietBucket(
-        [plain, idleChild, bot, botIdle, shelfIdle, otherDirIdle],
+        [plain, idleChild, bot, botIdle, shelfIdle, otherDirIdle, room, roomIdle],
         { folders: true, isActionable },
     );
 
     assert.deepEqual(
         quiet.kept.map((s: { id: number }) => s.id),
-        [1, 2],
+        [1, 2, 3, 4],
     );
-    assert.equal(visibility.countVisibleSessions(quiet.kept, quiet.idleDelegationIds), 1);
+    assert.equal(visibility.countVisibleSessions(quiet.kept, quiet.idleDelegationIds), 2);
+    assert.equal(
+        visibility.countVisibleSessions([plain, bot, room], null, { excludeBots: true }),
+        1,
+    );
     assert.deepEqual(
         [
             ...visibility.quietFoldsFor(
@@ -298,7 +304,7 @@ test("quiet delegation visibility filters orphans/anchors/shelf-extracted idle k
                 quiet.actionableAncestors,
             ),
         ],
-        [1],
+        [1, 3],
     );
     const { roots } = sessionForest([plain, idleChild, { id: 8, updatedAt: 50, cwd: "/a" }], {
         excludeRecencyIds: quiet.idleDelegationIds,
@@ -424,4 +430,20 @@ test("M1 manual collapse of auto-opened parent prunes on clear and re-opens on n
         false,
         "new delegation failure auto-opens previously collapsed parent",
     );
+});
+
+test("matchesSessionLens keeps Infinite bots out of Priority only", () => {
+    const empty = new Set();
+    const bot = { id: 3, bot: { id: "buzz" } };
+    const ok = (s: object, priority = false) =>
+        visibility.matchesSessionLens(s, {
+            archived: false,
+            activeLens: "all",
+            priority,
+            treeParents: empty,
+            groupRoomLenses: empty,
+            needsAttention: () => false,
+        });
+
+    assert.ok(ok(bot) && !ok(bot, true) && !ok({ id: 12, groupRoom: {} }));
 });

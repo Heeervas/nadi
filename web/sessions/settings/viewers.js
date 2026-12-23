@@ -52,7 +52,87 @@ export function updatedAtLabel(at) {
     return `updated ${age}${/^[0-9]+[mhd]$/.test(age) ? " ago" : ""}`;
 }
 
-export function ArtifactGrid({ artifacts, roomId }) {
+function artifactMetaForOpen(artifact, latestOnly) {
+    if (!latestOnly) {
+        return artifact;
+    }
+
+    // Omit `roomId` so `openArtifact` does not treat a Bot Shelf artifact as a Group posting.
+    return {
+        id: artifact.id,
+        title: artifact.title,
+        type: artifact.type,
+        versions: artifact.versions,
+    };
+}
+
+function ArtifactCardItem({ artifact, version, roomId, latestOnly, onOpenSession, sourceOf }) {
+    const conversationId = artifact.conversationId ?? artifact.roomId ?? roomId;
+    const svg = artifact.type === "svg" && conversationId !== undefined;
+    const metaBits = [
+        artifact.type ? `${artifact.type} v${version.version}` : `v${version.version}`,
+        version.size !== undefined ? formatBytes(version.size) : "",
+        version.createdAt ? updatedAtLabel(version.createdAt) : "",
+    ].filter(Boolean);
+    const source = sourceOf?.(artifact);
+    const card = html`<button
+        type="button"
+        class="artifact-card"
+        onClick=${() =>
+            openArtifact({
+                conversationId,
+                id: artifact.id,
+                version: version.version,
+                artifact: artifactMetaForOpen(artifact, latestOnly),
+            })}
+    >
+        <span class="artifact-cover" aria-hidden="true">
+            ${
+                svg
+                    ? html`<img
+                          class="artifact-thumbnail"
+                          src=${artifactPath(conversationId, artifact.id, version.version)}
+                          alt=""
+                          loading="lazy"
+                      />`
+                    : html`<${Icon} name=${artifact.type ? "file" : "artifact"} size=${28} />
+                      <span>${artifact.type ?? "artifact"}</span>`
+            }
+        </span>
+        <span class="artifact-info">
+            <span class="artifact-name">${artifact.title}</span>
+            <span class="muted small mono">${artifact.id}</span>
+            <span class="muted small mono">${metaBits.join(" · ")}</span>
+            ${source}
+        </span>
+    </button>`;
+
+    if (!onOpenSession || conversationId === undefined) {
+        return card;
+    }
+
+    return html`<div class="artifact-card-row">
+        ${card}
+        <button
+            type="button"
+            class="icon-button artifact-session-btn"
+            title="Open session"
+            aria-label=${`Open session for ${artifact.title}`}
+            onClick=${() => onOpenSession(conversationId)}
+        >
+            <${Icon} name="chats" size=${15} />
+        </button>
+    </div>`;
+}
+
+export function ArtifactGrid({
+    artifacts,
+    roomId,
+    latestOnly = false,
+    onOpenSession,
+    sourceOf,
+    emptyText,
+}) {
     const items = [...artifacts].sort(
         (a, b) => (b.versions.at(-1)?.createdAt ?? 0) - (a.versions.at(-1)?.createdAt ?? 0),
     );
@@ -61,54 +141,30 @@ export function ArtifactGrid({ artifacts, roomId }) {
         ${
             items.length === 0 &&
             html`<p class="muted">
-                No artifacts yet. Ask Pi to build something you can look at: a chart, a demo, a game.
+                ${
+                    emptyText ??
+                    "No artifacts yet. Ask Pi to build something you can look at: a chart, a demo, a game."
+                }
             </p>`
         }
         <div class="artifact-grid">
-            ${items.map((artifact) =>
-                [...artifact.versions].reverse().map((version) => {
-                    const conversationId = artifact.roomId ?? roomId;
-                    const svg = artifact.type === "svg" && conversationId !== undefined;
-                    const metaBits = [
-                        artifact.type
-                            ? `${artifact.type} v${version.version}`
-                            : `v${version.version}`,
-                        version.size !== undefined ? formatBytes(version.size) : "",
-                        version.createdAt ? updatedAtLabel(version.createdAt) : "",
-                    ].filter(Boolean);
+            ${items.map((artifact) => {
+                const versions = latestOnly
+                    ? [artifact.versions.at(-1)].filter(Boolean)
+                    : [...artifact.versions].reverse();
 
-                    return html`<button
-                        key=${`${conversationId ?? ""}:${artifact.id}:${version.version}`}
-                        class="artifact-card"
-                        onClick=${() =>
-                            openArtifact({
-                                conversationId,
-                                id: artifact.id,
-                                version: version.version,
-                                artifact,
-                            })}
-                    >
-                        <span class="artifact-cover" aria-hidden="true">
-                            ${
-                                svg
-                                    ? html`<img
-                                      class="artifact-thumbnail"
-                                      src=${artifactPath(conversationId, artifact.id, version.version)}
-                                      alt=""
-                                      loading="lazy"
-                                  />`
-                                    : html`<${Icon} name=${artifact.type ? "file" : "artifact"} size=${28} />
-                                      <span>${artifact.type ?? "artifact"}</span>`
-                            }
-                        </span>
-                        <span class="artifact-info">
-                            <span class="artifact-name">${artifact.title}</span>
-                            <span class="muted small mono">${artifact.id}</span>
-                            <span class="muted small mono">${metaBits.join(" · ")}</span>
-                        </span>
-                    </button>`;
-                }),
-            )}
+                return versions.map(
+                    (version) => html`<${ArtifactCardItem}
+                        key=${`${artifact.conversationId ?? artifact.roomId ?? roomId ?? ""}:${artifact.id}:${version.version}`}
+                        artifact=${artifact}
+                        version=${version}
+                        roomId=${roomId}
+                        latestOnly=${latestOnly}
+                        onOpenSession=${onOpenSession}
+                        sourceOf=${sourceOf}
+                    />`,
+                );
+            })}
         </div>`;
 }
 

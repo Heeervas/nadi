@@ -46,7 +46,7 @@ export function SessionSheet({ id }) {
                   run: () => markSessionRead(session),
               }
             : unreadAction(session);
-    const rename = renameAction(session);
+    const rename = session.bot === undefined ? renameAction(session) : null;
     const archive = archiveAction(session);
 
     return html`<${Sheet} title=${session.title ?? "New session"} onClose=${closeSheet}>

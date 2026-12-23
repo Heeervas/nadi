@@ -20,6 +20,8 @@ import { createHandler } from "../../../src/server/http.ts";
 import {
     ArtifactsDoc,
     BotWorkspaceDoc,
+    NotesDoc,
+    PinsDoc,
     ScheduleDoc,
     SessionsDoc,
 } from "../../../src/server/storage/docs.ts";
@@ -477,6 +479,167 @@ test("bot home: includes admitted routineRun (deduped 1 per routine) with clean 
                 (l: { text?: string }) =>
                     l.text?.includes("CLEAN_REPORT_LINE") && !l.text?.includes("<gate-context"),
             ),
+        );
+    });
+});
+
+async function seedBotShelfDocs(
+    app: App,
+    ids: {
+        anchorA: ConversationId;
+        activeId: ConversationId;
+        archivedId: ConversationId;
+        routineRunId: ConversationId;
+        observerId: ConversationId;
+        groupRoomId: ConversationId;
+        botBChildId: ConversationId;
+    },
+) {
+    const now = Date.now();
+
+    await app.harness.commit(async (tx) => {
+        const { items } = await tx.doc(SessionsDoc);
+
+        items[String(ids.archivedId)]!.archived = true;
+        items[String(ids.archivedId)]!.title = "Pulse";
+        tagBotRoutine(items, ids.activeId, ids.routineRunId, {
+            key: "sh-k1",
+            admitted: true,
+            updatedAt: now + 500,
+        });
+        tagBotRoutine(items, ids.activeId, ids.observerId, { key: "sh-k2" });
+        items[String(ids.groupRoomId)]!.groupRoom = { groupId: "grp-1", botId: "work" };
+
+        const addArt = async (cid: ConversationId, id: string, title: string, at: number) => {
+            (await tx.doc(ArtifactsDoc, cid)).items[id] = {
+                title,
+                type: "html",
+                versions: [
+                    { version: 1, taskId: "t1" as unknown as TaskId, size: 128, createdAt: at },
+                ],
+            };
+        };
+
+        for (const [cid, id, title, at] of [
+            [ids.anchorA, "shared", "Infinite Art", now + 100],
+            [ids.activeId, "shared", "Active Art", now + 400],
+            [ids.archivedId, "pulse-art", "Pulse Report", now + 300],
+            [ids.routineRunId, "rt-art", "Routine Report", now + 200],
+            [ids.observerId, "obs-art", "Hidden Observer", now + 900],
+            [ids.groupRoomId, "grp-art", "Hidden Group", now + 950],
+            [ids.botBChildId, "shared", "Bot B Art", now + 999],
+        ] as const) {
+            await addArt(cid, id, title, at);
+        }
+
+        const meId = owner(app).id;
+
+        (await tx.doc(PinsDoc, ids.activeId)).items.push({
+            id: "e1",
+            entryId: 1,
+            text: "Active pin",
+            author: "Pi",
+            by: meId,
+            at: now + 200,
+        });
+        (await tx.doc(PinsDoc, ids.archivedId)).items.push({
+            id: "c1",
+            chatId: "chat-1",
+            text: "Archived chat pin",
+            author: "Owner",
+            by: meId,
+            at: now + 350,
+        });
+        (await tx.doc(PinsDoc, ids.groupRoomId)).items.push({
+            id: "e9",
+            entryId: 9,
+            text: "Hidden group pin",
+            author: "Pi",
+            by: meId,
+            at: now + 900,
+        });
+
+        for (const [cid, text, at] of [
+            [ids.anchorA, "Bot A anchor note", now + 100],
+            [ids.archivedId, "Archived session note", now + 300],
+            [ids.groupRoomId, "Hidden group note", now + 500],
+        ] as const) {
+            Object.assign(await tx.doc(NotesDoc, cid), { text, rev: 1, by: meId, at });
+        }
+    }, context);
+}
+
+test("bot home shelf: aggregates artifacts, pins, anchorNotes and sessionNotes across active/archived/routine sessions, enforces auth and exclusions, and stays cold", async () => {
+    const { app, anchorA, anchorB } = await makeFixture("bot-home-shelf");
+    let activeId!: ConversationId;
+    let archivedId!: ConversationId;
+    let routineRunId!: ConversationId;
+    let observerId!: ConversationId;
+    let groupRoomId!: ConversationId;
+    let botBChildId!: ConversationId;
+
+    await withApi(app, async (call) => {
+        const guest = app.config.addUser("shelf-guest", "guest");
+        const scoped = app.config.addUser("shelf-scoped", "owner", [String(anchorA)]);
+
+        assert.equal((await call(`bot-home/${anchorA}/shelf`, undefined, guest.token)).status, 403);
+        assert.equal(
+            (await call(`bot-home/${anchorA}/shelf`, undefined, scoped.token)).status,
+            403,
+        );
+
+        const mk = async (anchor: ConversationId, key: string) =>
+            (await (await call(`profile-sessions/${anchor}`, { requestId: key })).json())
+                .id as ConversationId;
+
+        activeId = await mk(anchorA, "sh-active");
+        archivedId = await mk(anchorA, "sh-archived");
+        routineRunId = await mk(anchorA, "sh-routine-run");
+        observerId = await mk(anchorA, "sh-observer");
+        groupRoomId = await mk(anchorA, "sh-group-room");
+        botBChildId = await mk(anchorB, "sh-botb");
+    });
+
+    await seedBotShelfDocs(app, {
+        anchorA,
+        activeId,
+        archivedId,
+        routineRunId,
+        observerId,
+        groupRoomId,
+        botBChildId,
+    });
+    await app.close();
+    const cold = await openApp(model, join(root, "bot-home-shelf"), undefined, { mainBot: true });
+
+    await withApi(cold, async (call) => {
+        assert.equal(cold.openRoom(archivedId), undefined);
+        const res = await call(`bot-home/${anchorA}/shelf`);
+
+        assert.equal(res.status, 200);
+        const body = await res.json();
+
+        assert.deepEqual(
+            body.artifacts.map((a: { title: string }) => a.title),
+            ["Active Art", "Pulse Report", "Routine Report", "Infinite Art"],
+        );
+        assert.equal("taskId" in body.artifacts[0].versions[0], false);
+        assert.deepEqual(
+            body.pins.map((p: { text: string }) => p.text),
+            ["Archived chat pin", "Active pin"],
+        );
+        assert.equal(body.anchorNotes.text, "Bot A anchor note");
+        assert.deepEqual(
+            body.sessionNotes.map((n: { text: string }) => n.text),
+            ["Archived session note"],
+        );
+        assert.equal(cold.openRoom(archivedId), undefined);
+
+        const bodyB = await (await call(`bot-home/${anchorB}/shelf`)).json();
+
+        assert.deepEqual(
+            bodyB.artifacts.map((a: { title: string }) => a.title),
+            ["Bot B Art"],
         );
     });
 });

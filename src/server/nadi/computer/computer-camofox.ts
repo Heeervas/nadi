@@ -12,7 +12,7 @@ import {
     type RelayRequest,
     writeRecord,
 } from "../../extensions/camofox/computer/pipe.ts";
-import type { Settings } from "../../extensions/camofox/runtime.ts";
+import { COMPUTER_START_MS, type Settings } from "../../extensions/camofox/runtime.ts";
 import type { Computer } from "./computer.ts";
 
 const START_PROBLEM =
@@ -21,6 +21,7 @@ const DRAIN_PROBLEM =
     "Computer Camofox did not confirm a fresh login checkpoint and shutdown. The Computer was not stopped; recent sign-ins and downloads may not be saved.";
 const RECOVER_BUSY =
     "Computer Camofox is still finishing its previous shutdown. Try again shortly.";
+const START_TIMEOUT_MS = COMPUTER_START_MS + 5000;
 const FLUSH_TIMEOUT_MS = 20_000;
 const STOP_TIMEOUT_MS = 16_000;
 const MANUAL = "computer";
@@ -226,7 +227,10 @@ export class ComputerCamofox {
         });
 
         try {
-            const reply = await relay.request({ op: "start", settings: this.#settings() }, 35_000);
+            const reply = await relay.request(
+                { op: "start", settings: this.#settings() },
+                START_TIMEOUT_MS,
+            );
 
             if (!reply.ok) {
                 // The relay can retry no start in this connection. The in-container guard still owns the slot.

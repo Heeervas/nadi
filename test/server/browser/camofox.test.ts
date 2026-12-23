@@ -18,7 +18,9 @@ import {
     formatDiagnostic,
     loadSettings,
     runtimeAt,
+    SMOKE_GRACE_MS,
     startWorker,
+    workerStartMs,
 } from "../../../src/server/extensions/camofox/runtime.ts";
 import { CamofoxTab } from "../../../src/server/extensions/camofox/tab.ts";
 
@@ -237,6 +239,83 @@ test("worker refuses to start without its plugin bridge and keeps its startup di
         logs.some((line) => line.includes(`fixture stderr tail ${join(root, "nadi-cfx-")}`)),
         "NADI_CAMOFOX_TMPDIR holds the throwaway files",
     );
+});
+
+test("worker enforces host/computer start limits, smoke shutdown grace, and CAMOFOX_SHUTDOWN_TIMEOUT_MS", async (t) => {
+    assert.deepEqual(
+        [workerStartMs("host"), workerStartMs("computer"), SMOKE_GRACE_MS],
+        [30_000, 60_000, 10_000],
+    );
+    const root = await sandbox(t);
+    const seenEnv: string[] = [];
+    let gate = Promise.withResolvers<string>();
+    let arrived = Promise.withResolvers<void>();
+    const origin = await serve(t, async (req, res) => {
+        seenEnv.push(new URL(req.url!, "http://127.0.0.1").searchParams.get("env") ?? "");
+        arrived.resolve();
+        res.setHeader("connection", "close").end(await gate.promise);
+    });
+
+    const step = async (reply: string, tickMs = 0) => {
+        await arrived.promise;
+
+        if (tickMs > 0) {
+            t.mock.timers.tick(tickMs);
+        }
+
+        const prev = gate;
+
+        gate = Promise.withResolvers<string>();
+        arrived = Promise.withResolvers<void>();
+        prev.resolve(reply);
+    };
+
+    await mkdir(join(root, "lib"), { recursive: true });
+    await writeFile(
+        join(root, "lib", "plugins.js"),
+        'export async function loadPlugins() { return ["nadi"]; }',
+    );
+    const entry = join(root, "stub.mjs");
+
+    await writeFile(
+        entry,
+        `import "./lib/plugins.js"; const env = process.env.CAMOFOX_SHUTDOWN_TIMEOUT_MS;
+process.on("SIGTERM", async () => { if ((await (await fetch("${origin}/stop?env=" + env)).text()) === "clean") process.exit(0); });
+if ((await (await fetch("${origin}/start?env=" + env)).text()) === "ok") process.send({ port: 43210 }); else setInterval(() => {}, 60_000);`,
+    );
+    const settings = { ...loadSettings(root), disableDefaultAddons: true };
+    const runtime = { root, entry, cache: root };
+    const logs: string[] = [];
+
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const slow = startWorker(runtime, settings, (line) => logs.push(line));
+
+    await step("ok", 29_000);
+    const normal = await slow;
+    const forced = normal.stop();
+
+    await step("hang");
+    t.mock.timers.tick(3200);
+    await forced;
+    assert.ok(logs.some((line) => line.includes("did not shut down cleanly")));
+    assert.ok((await readdir(root)).includes(normal.folder.split(/[/\\]/).at(-1)!));
+
+    const smokeStart = startWorker(runtime, settings, undefined, undefined, "host", SMOKE_GRACE_MS);
+
+    await step("ok");
+    const smoke = await smokeStart;
+    const clean = smoke.stop();
+
+    await step("clean", 5200);
+    await clean;
+    assert.equal((await readdir(root)).includes(smoke.folder.split(/[/\\]/).at(-1)!), false);
+
+    const blocked = assert.rejects(startWorker(runtime, settings), /Camofox did not start/);
+
+    await step("hang");
+    t.mock.timers.tick(30_000);
+    await blocked;
+    assert.deepEqual(seenEnv, ["3500", "3500", "10300", "10300", "3500"]);
 });
 
 test(

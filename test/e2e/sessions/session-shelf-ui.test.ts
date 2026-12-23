@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import { VIEWPORTS } from "../../../src/server/browser/viewport.ts";
+import { RadarDoc } from "../../../src/server/extensions/nadi-radar.ts";
+import { upsertCard } from "../../../src/server/extensions/nadi-radar/cards.ts";
+import { startProfileSession } from "../../../src/server/nadi/bots/coordination/profile-sessions.ts";
+import { ArtifactBodyDoc, ArtifactsDoc } from "../../../src/server/storage/docs.ts";
 import {
+    context,
     lastText,
     loadTools,
     newSession,
@@ -11,6 +17,7 @@ import {
     scriptedModel,
     showSessions,
     until,
+    work,
 } from "../../helpers.ts";
 import { MOUSE, real, uiFixture } from "../../ui.ts";
 
@@ -377,3 +384,211 @@ test("People keeps shared pins and notes; Group postings have no session tabs", 
     await see(find(".artifact-card"));
     assert.equal(await ui.page.evaluate(`!!${panel}`), "false");
 });
+
+async function seedBotShelfUiFixture() {
+    ui.app.config.lastModel = { provider: "faux", modelId: "faux-1", thinkingLevel: "off" };
+    const me = owner(ui.app);
+    const created = await ui.app.bots.create(me, {
+        name: "ShelfBot",
+        kind: "host",
+        folder: work,
+    });
+    const anchor = created.id as unknown as ConversationId;
+    const botId = created.bot.id;
+    const { id: archivedChat } = await startProfileSession(
+        ui.app,
+        me,
+        anchor,
+        "bot-shelf-archived",
+    );
+
+    await say(ui.app, archivedChat, "checklist");
+    const chatMsg = await ui.app.collab.postChat(archivedChat, me, {
+        text: "Pinned chat note",
+        requestId: "bs-chat-1",
+    });
+
+    await ui.app.collab.pin(archivedChat, me, { chatId: chatMsg.id });
+    const convo = await ui.app.conversation(archivedChat);
+    const page = await convo.entries({}, 20, undefined, context);
+    const assistantEntry = page.items.find((entry) => entry.kind === "pi.assistant");
+
+    assert.ok(assistantEntry, "expected transcript entry to pin");
+    await ui.app.collab.pin(archivedChat, me, { entryId: Number(assistantEntry.id) });
+    await ui.app.collab.saveNotes(anchor, me, "Anchor initial note", 0);
+    await ui.app.collab.saveNotes(archivedChat, me, "Archived session memo", 0);
+
+    await ui.app.commands.updateSession(archivedChat, me, {
+        archived: true,
+        title: "Archived Report",
+    });
+
+    const now = Date.now();
+
+    await ui.app.harness.commit(async (tx) => {
+        (await tx.doc(ArtifactsDoc, archivedChat)).items.live = {
+            title: "Live",
+            type: "html",
+            versions: [
+                {
+                    version: 1,
+                    taskId: "bs-t1" as unknown as TaskId,
+                    size: WIDGET.length,
+                    createdAt: now,
+                },
+            ],
+        };
+        await tx.doc(ArtifactBodyDoc, archivedChat, "live@1", { content: WIDGET });
+        const doc = await tx.doc(RadarDoc);
+        const by = { botId, bot: created.bot.name, sessionId: Number(archivedChat) };
+
+        upsertCard(
+            doc,
+            { role: "reference", category: "info", title: "Hidden Ref Card", pin: false },
+            by,
+            "bs-ref",
+            now,
+        );
+        upsertCard(
+            doc,
+            { role: "inbox", category: "alert", title: "Snoozed Card" },
+            by,
+            "bs-snooze",
+            now + 1,
+        );
+        doc.cards["bs-snooze"]!.status = "snoozed";
+        doc.cards["bs-snooze"]!.snoozedUntil = now + 86_400_000;
+        upsertCard(
+            doc,
+            { role: "inbox", category: "decision", title: "Dismissed Card" },
+            by,
+            "bs-dismiss",
+            now + 2,
+        );
+        doc.cards["bs-dismiss"]!.status = "dismissed";
+    }, context);
+
+    return { me, anchor, archivedChat };
+}
+
+async function verifyBotShelfPins(
+    me: ReturnType<typeof owner>,
+    anchor: ConversationId,
+    archivedChat: ConversationId,
+    botBtn: string,
+) {
+    await ui.page.navigate(`${ui.base}/s/draft/${Number(anchor)}`);
+    await click(botBtn);
+    await tab("pins");
+    await see(`${panel}.textContent.includes("Pinned chat note")`);
+    await ui.page.evaluate(
+        `[...document.querySelectorAll('#shelf-panel .pin-main')].find(el => !el.textContent.includes('Pinned chat note')).click()`,
+    );
+    await see(
+        `location.pathname === "/s/${Number(archivedChat)}" && !${tile} && ${find(".transcript .flash")}`,
+    );
+
+    await ui.page.navigate(`${ui.base}/s/draft/${Number(anchor)}`);
+    await click(botBtn);
+    await tab("pins");
+    await see(`${panel}.textContent.includes("Pinned chat note")`);
+    await ui.page.evaluate(
+        `[...document.querySelectorAll('#shelf-panel .pin-main')].find(el => el.textContent.includes('Pinned chat note')).click()`,
+    );
+    await see(
+        `location.pathname === "/s/${Number(archivedChat)}" && ${find(".people-content .chat-msg.open")}?.textContent.includes("Pinned chat note")`,
+    );
+
+    await ui.page.navigate(`${ui.base}/s/draft/${Number(anchor)}`);
+    await say(ui.app, archivedChat, "late-pin");
+    const latestPage = await (
+        await ui.app.conversation(archivedChat)
+    ).entries({}, 5, undefined, context);
+    const newerEntry = latestPage.items.find((entry) => entry.kind === "pi.assistant");
+
+    assert.ok(newerEntry, "expected newer assistant entry");
+    await ui.app.collab.pin(archivedChat, me, { entryId: Number(newerEntry.id) });
+    await click(botBtn);
+    await tab("pins");
+    await see(`document.querySelectorAll('#shelf-panel .pin-main').length === 3`);
+    await click("#shelf-panel .pin-main");
+    await see(
+        `location.pathname === "/s/${Number(archivedChat)}" && !${tile} && ${find(`#entry-${Number(newerEntry.id)}.flash`)}`,
+    );
+}
+
+async function verifyBotShelfNotes(
+    me: ReturnType<typeof owner>,
+    anchor: ConversationId,
+    archivedChat: ConversationId,
+) {
+    await tab("notes");
+    await see(`${notes}?.value === "Anchor initial note"`);
+    await ui.page.evaluate(
+        `${notes}.value='Anchor updated'; ${notes}.dispatchEvent(new Event('input',{bubbles:true}))`,
+    );
+    await click("#shelf-panel .primary:enabled");
+    await see(
+        `!${panel}.textContent.includes("unsaved changes") && ${notes}.value === "Anchor updated"`,
+    );
+    await ui.page.evaluate(
+        `${notes}.value='Local conflict edit'; ${notes}.dispatchEvent(new Event('input',{bubbles:true}))`,
+    );
+    await ui.app.collab.saveNotes(anchor, me, "Remote newer note", 2);
+    await click("#shelf-panel .primary:enabled");
+    await see(`${panel}.textContent.includes("Use theirs")`);
+    await click("#shelf-panel .error-box button.link");
+    await see(`${notes}.value === "Remote newer note"`);
+    await see(`${panel}.textContent.includes("Archived session memo")`);
+    await click("#shelf-panel .bot-note-actions button:last-child");
+    await see(
+        `location.pathname === "/s/${Number(archivedChat)}" && ${selected("notes")} && ${notes}?.value === "Archived session memo"`,
+    );
+}
+
+test(
+    "bot home shelf: Cards (hidden ref/snoozed/dismissed + badge), Artifacts + Back to shelf, cold Pin auto-scroll + chatId, Notes (save + 409 + session notes), and mobile route isolation",
+    real,
+    async () => {
+        await ui.ready;
+        const { me, anchor, archivedChat } = await seedBotShelfUiFixture();
+        const botBtn = '.topbar [title="Bot shelf"]';
+
+        await ui.page.setViewport(VIEWPORTS.desktop);
+        await ui.page.navigate(`${ui.base}/s/draft/${Number(anchor)}`);
+        await see(`${find(`${botBtn} .badge`)}?.textContent.trim() === "1"`);
+        await click(botBtn);
+        await see(
+            `${selected("cards")} && ${panel}.textContent.includes("Hidden Ref Card") && ${panel}.textContent.includes("Snoozed Card") && ${panel}.textContent.includes("Dismissed Card")`,
+        );
+        await click('#shelf-panel [data-radar-bot-filter="active"]');
+        await see(
+            `${panel}.textContent.includes("Hidden Ref Card") && !${panel}.textContent.includes("Snoozed Card")`,
+        );
+
+        await tab("artifacts");
+        await see(
+            `${panel}.textContent.includes("Live") && ${panel}.textContent.includes("Archived")`,
+        );
+        await click("#shelf-panel .artifact-card");
+        await see(
+            `!${tile} && ${find(`.artifact-panel iframe[src*="/a/${Number(archivedChat)}/live/1"]`)}`,
+        );
+        await click('.artifact-panel [aria-label="Back to shelf"]');
+        await see(`${selected("artifacts")} && location.pathname === "/s/draft/${Number(anchor)}"`);
+
+        await verifyBotShelfNotes(me, anchor, archivedChat);
+        await verifyBotShelfPins(me, anchor, archivedChat, botBtn);
+
+        await ui.page.setViewport(VIEWPORTS.mobile);
+        await ui.page.navigate(`${ui.base}/s/draft/${Number(anchor)}`);
+        await click(botBtn);
+        await see(`${find('.shelf-tile[role="dialog"][aria-modal="true"]')} && ${layer}`);
+        await ui.page.evaluate("history.back()");
+        await see(closed);
+        await click(botBtn);
+        await tab("cards");
+        await click('#shelf-panel [data-kind="open-session"]');
+        await see(`location.pathname === "/s/${Number(archivedChat)}" && !${tile}`);
+    },
+);

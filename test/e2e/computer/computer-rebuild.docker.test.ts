@@ -527,6 +527,7 @@ function reviveRestored(setup: TestComputer, target: string) {
 async function verifyRestoreHoldActions(computer: Computer, setup: TestComputer, target: string) {
     const config = setup.app.config;
 
+    await computer.sharedFolderReady();
     await computer.restart();
     assert.equal(await inspect(name, "{{.Image}}"), target);
     await computer.saveBinds({

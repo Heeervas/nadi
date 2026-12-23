@@ -29,7 +29,17 @@ import {
     viewFromDisk,
     viewGoesOn,
 } from "./store-reactivity.js";
-import { panelChange, shelfChange, sheetChange } from "../settings/shelf-state.js";
+import {
+    closePeoplePatch,
+    defaultShelfOpenArgs,
+    draftShelfReset,
+    filesPanelPatch,
+    panelChange,
+    routeShelfOverlay,
+    runOpenShelf,
+    shelfChange,
+    sheetChange,
+} from "../settings/shelf-state.js";
 import { parentIdOf } from "../list/session-kind.js";
 import {
     nextFoldState,
@@ -185,6 +195,7 @@ export const store = {
         lookPanel: null,
         shelfOpen: false,
         shelfTab: null,
+        botShelfTab: null,
         /** First-run setup state (`web/onboarding/state.js`), owner-only. */
         onboarding: {
             supported: false,
@@ -2457,10 +2468,18 @@ function visitRoute(path, conversationId, options = {}) {
             openSheet(sheet);
         }
 
+        if (options.shelf) {
+            store.set(shelfChange(options.shelf));
+        }
+
         return;
     }
 
-    changeRoute(route, (state) => ({ ...dismiss, ...sheetChange(sheet, state, panelsBeside()) }));
+    changeRoute(route, (s) => ({
+        ...dismiss,
+        ...sheetChange(sheet, s, panelsBeside()),
+        ...routeShelfOverlay(options),
+    }));
 }
 
 /** Keep the outgoing pane's live transcript in its room until it takes focus again or unmounts. */
@@ -2505,6 +2524,7 @@ function changeRoute({ conversationId, profileDraft, groupTarget, pageTarget }, 
         transcriptFrom: live ? room.transcriptFrom : (arrivingScroll?.from ?? null),
         missing: null,
         drawer: false,
+        ...draftShelfReset(state.profileDraft, profileDraft),
         ...overlay(state),
     });
     showKept(conversationId);
@@ -3045,41 +3065,16 @@ export function filesShown(state = store.state) {
 
 /** Show or hide the Files tile, taking the Browser and People panels' place when it opens. */
 export function setFilesOpen(open, tab, filesTarget = null) {
-    if (!open) {
-        if (document.documentElement.dataset.focus === "files-panel") {
-            document.documentElement.dataset.focus = "pane";
-        }
-
-        sessionStorage.setItem("nadi.files", "0");
-        store.set({ filesOpen: false, filesTarget, drawer: false });
-
-        return;
-    }
-
-    const filesTab = tab ?? store.state.filesTab;
-
-    sessionStorage.setItem("nadi.filesTab", filesTab);
-    store.set({
-        ...panelChange("files"),
-        filesTarget,
-        filesTab,
-        filesAsk: { tab: filesTab, at: Date.now() },
-    });
+    store.set(filesPanelPatch(open, store.state, tab, filesTarget));
 }
 
-export function openShelf({ roomId = store.state.conversationId, tab } = {}) {
-    if (roomId !== store.state.conversationId) {
-        navigate(roomId);
-    }
-
-    if (roomId !== null && roomId === store.state.conversationId && !store.state.missing) {
-        store.set(shelfChange(tab));
-    }
+export function openShelf(options) {
+    runOpenShelf(store, navigate, options);
 }
 
 export function setShelfOpen(open) {
     if (open) {
-        openShelf();
+        openShelf(defaultShelfOpenArgs(store.state));
     } else {
         store.set({ shelfOpen: false });
     }
@@ -3087,14 +3082,7 @@ export function setShelfOpen(open) {
 
 /** Hide the People panel. Showing it is `openSheet({ type: "chat" })`, which docks it on wide screens. */
 export function closePeople() {
-    sessionStorage.setItem(PEOPLE_KEY, "0");
-
-    // Its active border goes to the conversation, not nowhere.
-    if (document.documentElement.dataset.focus === "people-panel") {
-        document.documentElement.dataset.focus = "pane";
-    }
-
-    store.set({ peopleOpen: false });
+    store.set(closePeoplePatch(PEOPLE_KEY));
 }
 
 let chatLogs = 0;

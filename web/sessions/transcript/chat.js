@@ -7,7 +7,6 @@ import { Avatar, personColor } from "../../bots/avatar.js";
 import {
     actions,
     actionsFor,
-    api,
     attempt,
     canSteer,
     canToggleTurns,
@@ -27,11 +26,10 @@ import {
     peopleDocked,
     revealEntry,
     store,
-    storeJSON,
-    storedJSON,
     typing,
     uiOf,
 } from "../stream/store.js";
+import { NotesTab, PinsTab } from "../settings/shelf-tabs.js";
 import {
     composing,
     copyText,
@@ -628,222 +626,6 @@ function ChatTab({ highlight, focus }) {
             onClick=${send}
         >
             ${sending ? html`<${Spinner} />` : html`<${Icon} name="send" size=${18} />`}
-        </button>
-    </div>`;
-}
-
-// Plain text only: no Radar module, action handlers, HTML or widget runtime in People.
-function sharedBlock(block) {
-    switch (block.type) {
-        case "header":
-            return [block.title, block.subtitle, block.badge, block.meta]
-                .filter(Boolean)
-                .join(" · ");
-        case "draft":
-            return html`<details><summary>${block.title}</summary>${block.text}</details>`;
-        case "checklist":
-            return block.items.map(
-                ({ done, label }) => html`<div>${done ? "☑" : "☐"} ${label}</div>`,
-            );
-        case "kpi-row":
-        case "key-value":
-            return (block.items ?? block.rows).map(
-                ({ label, value, delta }) => html`<div>${label}: ${value} ${delta}</div>`,
-            );
-    }
-}
-
-function SharedCards({ roomId }) {
-    const [cards, setCards] = useState(null);
-
-    useEffect(() => {
-        const controller = new AbortController();
-        const { signal } = controller;
-
-        api(`c/${roomId}/shared-cards`, undefined, { signal }).then(
-            (result) => !signal.aborted && setCards(result.cards),
-            () => !signal.aborted && setCards(false),
-        );
-
-        return () => controller.abort();
-    }, [roomId]);
-
-    if (cards === null) {
-        return html`<${Loader} label="Loading shared cards" />`;
-    }
-
-    if (!cards) {
-        return html`<p class="error" role="alert">Could not load shared cards.</p>`;
-    }
-
-    const updated = (when) => (/^\d+[mhd]$/.test(when) ? `${when} ago` : when);
-
-    return (
-        cards.length > 0 &&
-        html`<strong>Shared cards</strong>
-        ${cards.map(
-            (card) => html`<article class="pin" key=${card.id} data-part="shared-card">
-            <div class="pin-main pin-text">
-                <div class="pin-meta muted">${card.category} · updated ${updated(timeAgo(card.contentUpdatedAt))}</div>
-                <strong>${card.title}</strong>
-                ${card.summary && html`<div>${card.summary}</div>`}
-                ${card.blocks.map((block) => html`<div>${sharedBlock(block)}</div>`)}
-            </div>
-        </article>`,
-        )}`
-    );
-}
-
-export function PinsTab({ roomId, onShowChat }) {
-    const { view } = uiOf(roomId);
-    const { users } = store.state;
-    const pins = [...(view.pins ?? [])].reverse();
-    const by = (id) => users.find((user) => user.id === id)?.name ?? "someone";
-
-    return html`<div class="pin-list">
-        ${roomId != null && html`<${SharedCards} key=${roomId} roomId=${roomId} />`}
-        ${
-            pins.length === 0 &&
-            html`<p class="muted">
-            Nothing pinned yet. Pin a reply of Pi's or a chat message to keep it at hand for everyone here.
-        </p>`
-        }
-        ${pins.map(
-            (pin) => html`<div class="pin" key=${pin.id}>
-                <button
-                    class="pin-main"
-                    onClick=${() => (pin.entryId !== undefined ? jumpToEntry(pin.entryId) : onShowChat(pin.chatId))}
-                >
-                    <div class="pin-meta">
-                        <span
-                            class="chat-name"
-                            style=${`--who:${pin.author === "Pi" ? "var(--brand)" : personColor(users.find((user) => user.name === pin.author)?.id ?? pin.author)}`}
-                        >
-                            ${pin.author}
-                        </span>
-                        <span class="muted">
-                            ${pin.chatId ? "in chat" : "in the conversation"} · pinned by ${by(pin.by)} ${timeAgo(pin.at)}
-                        </span>
-                    </div>
-                    <div class="pin-text">${pin.text}</div>
-                </button>
-                <button
-                    class="icon-button small"
-                    title="Unpin"
-                    aria-label="Unpin"
-                    onClick=${() => attempt(() => actionsFor(roomId).pin(pin.entryId !== undefined ? { entryId: pin.entryId } : { chatId: pin.chatId }))}
-                >
-                    <${Icon} name="close" size=${12} />
-                </button>
-            </div>`,
-        )}
-    </div>`;
-}
-
-const notesKey = (id) => `pocket.notesDraft.${id}`;
-
-/** A conversation's unsaved notes edit, `{ text, base }` (the version it began from), or null. */
-function keptNotes(id) {
-    const kept = storedJSON(notesKey(id));
-
-    return typeof kept?.text === "string" && Number.isInteger(kept.base) ? kept : null;
-}
-
-// With no room, the edit stays while the panel is open.
-const keepNotes = (id, kept) => storeJSON(notesKey(id), kept);
-
-/**
- * The session's notes. An edit not saved yet is kept with the conversation until it is saved or cancelled: switching
- * tabs, closing the panel, or a reload brings it back (pi-pocket 30a8ad8c).
- */
-export function NotesTab({ roomId: conversationId }) {
-    const { notes } = uiOf(conversationId);
-    const { users } = store.state;
-    const [kept, setKept] = useState(() => keptNotes(conversationId));
-    const [saving, setSaving] = useState(false);
-
-    if (notes == null) {
-        return html`<${Loader} label="Loading notes" />`;
-    }
-
-    const draft = kept?.text ?? null;
-    const base = kept?.base ?? notes.rev;
-
-    const setDraft = (text, from = base) => {
-        const next = text === null ? null : { text, base: from };
-
-        keepNotes(conversationId, next);
-        setKept(next);
-    };
-
-    const editing = draft !== null;
-    const changedMeanwhile = editing && notes.rev !== base;
-    const by = notes.by ? (users.find((user) => user.id === notes.by)?.name ?? "someone") : null;
-
-    const save = async (rev = base) => {
-        // This conversation's edit, even if the panel moves on before the answer.
-        const id = conversationId;
-        const text = draft;
-
-        setSaving(true);
-        const saved = await attempt(() => actionsFor(id).saveNotes(text, rev));
-
-        setSaving(false);
-
-        if (saved && keptNotes(id)?.text === text) {
-            keepNotes(id, null);
-            setKept((now) => (now?.text === text ? null : now));
-        }
-    };
-
-    return html`<p class="muted small">
-        One page of notes for everyone here: the plan, decisions, who does what. Pi does not see it unless you send it.
-    </p>
-    ${
-        changedMeanwhile &&
-        html`<div class="error-box small">
-            ${by ?? "Someone"} saved the notes while you were editing.
-            <button
-                class="link small"
-                onClick=${() => setDraft(null)}
-            >
-                Use theirs
-            </button> · <button class="link small" onClick=${() => save(notes.rev)}>Keep mine</button>
-        </div>`
-    }
-    <textarea
-        class="notes"
-        rows="10"
-        value=${editing ? draft : notes.text}
-        placeholder="Write the plan here…"
-        onInput=${(event) => setDraft(event.currentTarget.value, editing ? base : notes.rev)}
-    ></textarea>
-    <div class="row">
-        <span class="muted small grow">
-            ${by ? `Saved by ${by} ${timeAgo(notes.at)}` : "Not saved yet"}
-            ${editing ? " · unsaved changes" : ""}
-        </span>
-        ${
-            canSteer() &&
-            notes.text &&
-            !editing &&
-            html`<button
-                class="button small"
-                onClick=${() => insertIntoComposer(`Shared notes:\n\n${notes.text}\n\n`)}
-            >
-                Send to Pi
-            </button>`
-        }
-        ${
-            editing &&
-            html`<button class="button small ghost" onClick=${() => setDraft(null)}>Cancel</button>`
-        }
-        <button
-            class="button small primary"
-            disabled=${!editing || saving || changedMeanwhile}
-            onClick=${() => save()}
-        >
-            ${saving ? "Saving…" : "Save"}
         </button>
     </div>`;
 }

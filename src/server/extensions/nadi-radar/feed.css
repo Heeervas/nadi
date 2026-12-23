@@ -117,7 +117,28 @@
 .radar-filter-count,
 .radar-section-count {
     font: 500 11px / 1 var(--mono);
+    font-variant-numeric: tabular-nums;
     color: var(--muted);
+}
+.radar-bot-cards,
+.radar-bot-controls {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+}
+.radar-bot-search {
+    width: 100%;
+    min-height: var(--control-h-sm, 30px);
+    padding: 4px 10px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-control);
+    background: var(--card);
+    color: var(--text);
+    font: 400 13.5px / 1.3 var(--sans);
+}
+.radar-bot-search:focus {
+    outline: none;
+    border-color: var(--accent-line);
 }
 .radar-section-head h2 {
     margin: 0;

@@ -513,15 +513,114 @@ function useFeedState(store) {
     return state;
 }
 
+const BOT_CARD_FILTERS = [
+    ["all", "All"],
+    ["active", "Active"],
+    ["pinned", "Pinned"],
+    ["dismissed", "Dismissed"],
+];
+
+function matchesBotCardFilter(card, filter) {
+    if (filter === "active") {
+        return card.status === "active";
+    }
+
+    if (filter === "pinned") {
+        return isPinnedCard(card);
+    }
+
+    if (filter === "dismissed") {
+        return card.status === "dismissed";
+    }
+
+    return true;
+}
+
+function matchesBotCardQuery(card, needle) {
+    if (!needle) {
+        return true;
+    }
+
+    const haystack = [card.title, card.summary, card.topic, card.sourceKey, card.category]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+
+    return haystack.includes(needle);
+}
+
+function BotShelfCards({ botId, cards, handlers }) {
+    const [filter, setFilter] = useState("all");
+    const [query, setQuery] = useState("");
+    const needle = query.trim().toLowerCase();
+    const counts = {
+        all: cards.length,
+        active: cards.filter((card) => card.status === "active").length,
+        pinned: cards.filter(isPinnedCard).length,
+        dismissed: cards.filter((card) => card.status === "dismissed").length,
+    };
+    const shown = cards.filter(
+        (card) => matchesBotCardFilter(card, filter) && matchesBotCardQuery(card, needle),
+    );
+
+    return h(
+        "div",
+        {
+            class: "radar-session-cards radar-bot-cards",
+            "data-part": "radar-session-cards",
+            "data-bot-id": botId,
+        },
+        h(
+            "div",
+            { class: "radar-bot-controls" },
+            h("input", {
+                type: "search",
+                class: "radar-bot-search",
+                placeholder: "Filter cards\u2026",
+                "aria-label": "Filter cards",
+                value: query,
+                onInput: (event) => setQuery(event.currentTarget.value),
+            }),
+            h(
+                "div",
+                { class: "radar-filters", role: "group", "aria-label": "Filter bot Radar cards" },
+                BOT_CARD_FILTERS.map(([key, label]) =>
+                    h(
+                        "button",
+                        {
+                            key: key,
+                            type: "button",
+                            class: `radar-filter-pill${filter === key ? " on" : ""}`,
+                            "data-radar-bot-filter": key,
+                            "aria-pressed": filter === key,
+                            onClick: () => setFilter(key),
+                        },
+                        h("span", null, label),
+                        counts[key] > 0 && h("span", { class: "radar-filter-count" }, counts[key]),
+                    ),
+                ),
+            ),
+        ),
+        shown.length === 0
+            ? h(StateBox, { state: "empty", title: "No matching cards." })
+            : h(CardList, { cards: shown, handlers: handlers, currentConversationId: undefined }),
+    );
+}
+
 /**
- * One chat's cards, for its Session Shelf: the same live cards as the Radar's, from the same collection (so they show
- * at once), newest first.
+ * One chat's or one bot's cards, for the Shelf: the same live cards as the Radar's, from the same collection (so they
+ * show at once), newest first.
  */
-export function SessionCards({ conversationId, ...props }) {
+export function SessionCards({ conversationId, botId, ...props }) {
     const { nadi, store } = props;
     const state = useFeedState(store);
     const handlers = useFeedMutations(props);
-    const cards = byContentTime(state.cards.filter((card) => card.sessionId === conversationId));
+    const isBot = conversationId === null && typeof botId === "string";
+    const cards = byContentTime(
+        state.cards.filter((card) =>
+            isBot ? card.botId === botId : card.sessionId === conversationId,
+        ),
+    );
 
     if (state.status === "error") {
         const retry = { label: "Retry", run: store.reload, retry: true };
@@ -537,13 +636,24 @@ export function SessionCards({ conversationId, ...props }) {
     if (cards.length === 0) {
         return state.status === "loading"
             ? h(StateBox, { state: "loading", title: "Loading cards\u2026", nadi: nadi })
-            : h(StateBox, { state: "empty", title: "No cards in this session yet." });
+            : h(StateBox, {
+                  state: "empty",
+                  title: isBot ? "No cards for this bot yet." : "No cards in this session yet.",
+              });
+    }
+
+    if (isBot) {
+        return h(BotShelfCards, { key: botId, botId: botId, cards: cards, handlers: handlers });
     }
 
     return h(
         "div",
         { class: "radar-session-cards", "data-part": "radar-session-cards" },
-        h(CardList, { cards: cards, handlers: handlers, currentConversationId: conversationId }),
+        h(CardList, {
+            cards: cards,
+            handlers: handlers,
+            currentConversationId: conversationId ?? undefined,
+        }),
     );
 }
 

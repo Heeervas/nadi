@@ -570,15 +570,126 @@ function useFeedState(store: FeedStore) {
     return state;
 }
 
+type BotCardFilter = "all" | "active" | "pinned" | "dismissed";
+
+const BOT_CARD_FILTERS: readonly [BotCardFilter, string][] = [
+    ["all", "All"],
+    ["active", "Active"],
+    ["pinned", "Pinned"],
+    ["dismissed", "Dismissed"],
+];
+
+function matchesBotCardFilter(card: RadarCard, filter: BotCardFilter) {
+    if (filter === "active") {
+        return card.status === "active";
+    }
+
+    if (filter === "pinned") {
+        return isPinnedCard(card);
+    }
+
+    if (filter === "dismissed") {
+        return card.status === "dismissed";
+    }
+
+    return true;
+}
+
+function matchesBotCardQuery(card: RadarCard, needle: string) {
+    if (!needle) {
+        return true;
+    }
+
+    const haystack = [card.title, card.summary, card.topic, card.sourceKey, card.category]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+
+    return haystack.includes(needle);
+}
+
+function BotShelfCards({
+    botId,
+    cards,
+    handlers,
+}: {
+    botId: string;
+    cards: readonly RadarCard[];
+    handlers: CardHandlers;
+}) {
+    const [filter, setFilter] = useState<BotCardFilter>("all");
+    const [query, setQuery] = useState("");
+    const needle = query.trim().toLowerCase();
+    const counts: Record<BotCardFilter, number> = {
+        all: cards.length,
+        active: cards.filter((card) => card.status === "active").length,
+        pinned: cards.filter(isPinnedCard).length,
+        dismissed: cards.filter((card) => card.status === "dismissed").length,
+    };
+    const shown = cards.filter(
+        (card) => matchesBotCardFilter(card, filter) && matchesBotCardQuery(card, needle),
+    );
+
+    return (
+        <div
+            class="radar-session-cards radar-bot-cards"
+            data-part="radar-session-cards"
+            data-bot-id={botId}
+        >
+            <div class="radar-bot-controls">
+                <input
+                    type="search"
+                    class="radar-bot-search"
+                    placeholder="Filter cards…"
+                    aria-label="Filter cards"
+                    value={query}
+                    onInput={(event) => setQuery((event.currentTarget as HTMLInputElement).value)}
+                />
+                <div class="radar-filters" role="group" aria-label="Filter bot Radar cards">
+                    {BOT_CARD_FILTERS.map(([key, label]) => (
+                        <button
+                            key={key}
+                            type="button"
+                            class={`radar-filter-pill${filter === key ? " on" : ""}`}
+                            data-radar-bot-filter={key}
+                            aria-pressed={filter === key}
+                            onClick={() => setFilter(key)}
+                        >
+                            <span>{label}</span>
+                            {counts[key] > 0 && (
+                                <span class="radar-filter-count">{counts[key]}</span>
+                            )}
+                        </button>
+                    ))}
+                </div>
+            </div>
+            {shown.length === 0 ? (
+                <StateBox state="empty" title="No matching cards." />
+            ) : (
+                <CardList cards={shown} handlers={handlers} currentConversationId={undefined} />
+            )}
+        </div>
+    );
+}
+
 /**
- * One chat's cards, for its Session Shelf: the same live cards as the Radar's, from the same collection (so they show
- * at once), newest first.
+ * One chat's or one bot's cards, for the Shelf: the same live cards as the Radar's, from the same collection (so they
+ * show at once), newest first.
  */
-export function SessionCards({ conversationId, ...props }: FeedProps & { conversationId: number }) {
+export function SessionCards({
+    conversationId,
+    botId,
+    ...props
+}: FeedProps & { conversationId: number | null; botId?: string }) {
     const { nadi, store } = props;
     const state = useFeedState(store);
     const handlers = useFeedMutations(props);
-    const cards = byContentTime(state.cards.filter((card) => card.sessionId === conversationId));
+    const isBot = conversationId === null && typeof botId === "string";
+    const cards = byContentTime(
+        state.cards.filter((card) =>
+            isBot ? card.botId === botId : card.sessionId === conversationId,
+        ),
+    );
 
     if (state.status === "error") {
         const retry = { label: "Retry", run: store.reload, retry: true };
@@ -597,13 +708,24 @@ export function SessionCards({ conversationId, ...props }: FeedProps & { convers
         return state.status === "loading" ? (
             <StateBox state="loading" title="Loading cards…" nadi={nadi} />
         ) : (
-            <StateBox state="empty" title="No cards in this session yet." />
+            <StateBox
+                state="empty"
+                title={isBot ? "No cards for this bot yet." : "No cards in this session yet."}
+            />
         );
+    }
+
+    if (isBot) {
+        return <BotShelfCards key={botId} botId={botId} cards={cards} handlers={handlers} />;
     }
 
     return (
         <div class="radar-session-cards" data-part="radar-session-cards">
-            <CardList cards={cards} handlers={handlers} currentConversationId={conversationId} />
+            <CardList
+                cards={cards}
+                handlers={handlers}
+                currentConversationId={conversationId ?? undefined}
+            />
         </div>
     );
 }

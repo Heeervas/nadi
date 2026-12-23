@@ -19,6 +19,7 @@ import {
 } from "./pane-tabs.js";
 import { sessionForest, unfolded } from "./session-tree.js";
 import {
+    countVisibleSessions,
     groupVisibleCount,
     isActionableDelegation,
     isQuietDelegationsView,
@@ -54,19 +55,16 @@ import {
 } from "../stream/store.js";
 import {
     analyzeBulkArchive,
-    archiveAction,
     archiveLabel,
     bulkArchiveConfirmText,
     BulkSelectBar,
     BulkSelectCheckbox,
     canBulkSelectSession,
-    pinAction,
-    renameAction,
     SessionActionBar,
+    sessionRowActions,
     setArchived,
     toggleChatArchive,
     undoWord,
-    unreadAction,
 } from "./session-actions.js";
 import {
     displaySessionTitle,
@@ -718,20 +716,12 @@ function SessionRow({
     // Archive, pin, rename, and mark-unread show on hover; an archived session only comes back, and only for people who steer.
     // In Priority a row that needs you has its button instead, and one to read marks itself read in pin's place.
     const beside = paneRow(session, editMode);
-    const rowActions =
-        slot === "needs" || editMode
-            ? []
-            : [
-                  archiveAction(session),
-                  slot === "ready"
-                      ? unreadAction(session, { slot, onRead: handlers.onRead })
-                      : pinAction(session, {
-                            mode: "global",
-                            className: "session-pin",
-                        }),
-                  slot !== "ready" && unreadAction(session, { className: "session-unread" }),
-                  !session.archived && slot !== "ready" && renameAction(session),
-              ].filter(Boolean);
+    const rowActions = sessionRowActions({
+        session,
+        slot,
+        editMode,
+        onRead: handlers.onRead,
+    });
     const sheenOn = visual.working && slot !== "needs";
     const rowStyle = `--i:${index};--linked-depth:${Math.min(branches.length, 3)}`;
 
@@ -1203,9 +1193,9 @@ function sessionDiscovery(sessions, { tab, lens, needle, home }) {
                 Number(Boolean(b.waiting)) - Number(Boolean(a.waiting)) ||
                 (b.updatedAt ?? 0) - (a.updatedAt ?? 0),
         );
-    const count = candidates.filter(
-        (session) => !session.archived && session.bot === undefined && !session.groupRoom,
-    ).length;
+    const count = countVisibleSessions(candidates, null, {
+        excludeBots: tab === "priority" && needle === "",
+    });
 
     return { activeLens, candidates, attentionSessions, count };
 }
@@ -1213,6 +1203,7 @@ function sessionDiscovery(sessions, { tab, lens, needle, home }) {
 function matchesQuery(session, needle, home) {
     return [
         session.title,
+        session.bot?.name,
         session.cwd,
         shortPath(session.cwd, home),
         session.model,
@@ -2335,11 +2326,7 @@ function AllSessions({ compact = false }) {
             onScroll=${(event) => !compact && (listKept.scroll = event.currentTarget.scrollTop)}
         >
             ${
-                sessionsLoaded &&
-                tab === "recent" &&
-                activeLens === "all" &&
-                needle === "" &&
-                attentionSessions.length > 0 &&
+                showAttentionShelf &&
                 html`<${AttentionShelf}
                     items=${attentionSessions}
                     open=${shelfOpen}
@@ -2549,17 +2536,8 @@ function AllSessions({ compact = false }) {
                                             onOpen=${(id, event) =>
                                                 event ? pick(event, id) : navigate(id)}
                                             onPointerDown=${select}
-                                            actionsOf=${(child) => [
-                                                archiveAction(child),
-                                                pinAction(child, {
-                                                    mode: "global",
-                                                    className: "session-pin",
-                                                }),
-                                                unreadAction(child, {
-                                                    className: "session-unread",
-                                                }),
-                                                renameAction(child),
-                                            ]}
+                                            actionsOf=${(child) =>
+                                                sessionRowActions({ session: child })}
                                         />`
                                     }`;
                             })}

@@ -672,6 +672,24 @@ export function renameAction(session, { label = "Rename" } = {}) {
     };
 }
 
+/** Standard Global Sessions row hover actions (omits Rename on Infinite bot rows). */
+export function sessionRowActions({ session, slot, editMode = false, onRead } = {}) {
+    if (slot === "needs" || editMode) {
+        return [];
+    }
+
+    const isInfinite = session.bot !== undefined;
+
+    return [
+        archiveAction(session),
+        slot === "ready"
+            ? unreadAction(session, { slot, onRead })
+            : pinAction(session, { mode: "global", className: "session-pin" }),
+        slot !== "ready" && unreadAction(session, { className: "session-unread" }),
+        !isInfinite && !session.archived && slot !== "ready" && renameAction(session),
+    ].filter(Boolean);
+}
+
 /** Build a copy-link action descriptor. */
 export function copyLinkAction(session, { label = "Copy link" } = {}) {
     if (!session) {

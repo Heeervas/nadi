@@ -5,6 +5,31 @@ import type { Docker } from "./computer.ts";
 const MISSING = /^(?:error(?: response from daemon)?:\s*)?no such (container|object)\b/i;
 const UUID = /^[a-f0-9]{64}$/;
 const SCRATCH = "nadi.computer.preflight";
+const CAMOFOX_SMOKE_SCRIPT = "/opt/nadi/camofox-source/extensions/camofox/computer/smoke.ts";
+// Budgeted worst-case smoke path: 60+3+30+8+3+10.3 s (~114.3 s) + headroom; GNU timeout -k adds
+// 2 s after primary expiry, and CAMOFOX_SMOKE_DOCKER_LIMIT_MS adds outer Docker headroom (135 s).
+const CAMOFOX_SMOKE_TIMEOUT_S = 120;
+const CAMOFOX_SMOKE_KILL_S = 2;
+const CAMOFOX_SMOKE_CMD = `if /usr/bin/timeout -k ${CAMOFOX_SMOKE_KILL_S}s ${CAMOFOX_SMOKE_TIMEOUT_S}s /usr/local/bin/node "$1" >/dev/null 2>&1; then echo ready; else echo failed; fi`;
+
+export const CAMOFOX_SMOKE_DOCKER_LIMIT_MS =
+    (CAMOFOX_SMOKE_TIMEOUT_S + CAMOFOX_SMOKE_KILL_S + 13) * 1000;
+
+export function camofoxSmokeExec(id: string): string[] {
+    return trustedExec(id, ["/bin/sh", "-c", CAMOFOX_SMOKE_CMD, "check", CAMOFOX_SMOKE_SCRIPT]);
+}
+
+export function camofoxSmokeLimit(args: readonly string[]): number | undefined {
+    const offset = args[0] === "-H" || args[0] === "--host" ? 2 : 0;
+    const id = args[offset + 3];
+    const expected = id && !id.startsWith("-") ? camofoxSmokeExec(id) : undefined;
+
+    return expected &&
+        args.length === offset + expected.length &&
+        expected.every((arg, index) => args[offset + index] === arg)
+        ? CAMOFOX_SMOKE_DOCKER_LIMIT_MS
+        : undefined;
+}
 
 export class ImagePreparationAttention extends Error {}
 
@@ -261,15 +286,7 @@ export class ComputerPreflight {
     }
 
     async #camofox(id: string): Promise<boolean> {
-        const out = await this.#docker(
-            trustedExec(id, [
-                "/bin/sh",
-                "-c",
-                'if /usr/bin/timeout -k 2s 55s /usr/local/bin/node "$1" >/dev/null 2>&1; then echo ready; else echo failed; fi',
-                "check",
-                "/opt/nadi/camofox-source/extensions/camofox/computer/smoke.ts",
-            ]),
-        );
+        const out = await this.#docker(camofoxSmokeExec(id));
 
         if (out !== "ready" && out !== "failed") {
             throw needsAttention("Docker did not confirm the Camofox smoke result");

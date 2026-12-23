@@ -72,6 +72,7 @@ import {
 import { EMPTY_PACKAGES, type ImagePackages, type PackageDraft } from "./computer-packages.ts";
 import { IMPORT_WORKSPACE } from "./computer-workspace-import.ts";
 import {
+    camofoxSmokeLimit,
     camofoxWriterGone,
     ComputerPreflight,
     COMPUTER_RESTRICTIONS,
@@ -341,7 +342,7 @@ const NOT_FOUND = /^(?:error(?: response from daemon)?:\s*)?no such (container|o
 
 /**
  * The CPU time, in clock ticks, of each process on the computer that is not the computer's own (its init, start.sh,
- * display, desktop, session bus, browser, and the bridges Nadi runs there): one `pid ticks` line each.
+ * display, desktop, session and a11y buses, browser, and the bridges Nadi runs there): one `pid ticks` line each.
  */
 const WORK_SCRIPT = `
 import os, sys
@@ -353,6 +354,7 @@ if Path(app_home, "app_runtime.py").is_file():
     from runtime_services.watchdog import managed_pids
     managed = set(managed_pids())
 own = {"tini", "Xvfb", "fluxbox", "dbus-daemon", "dbus-launch", "sleep", "pi-env", "chrome_crashpad"}
+a11y = {(c, p + a) for c, a in (("at-spi-bus-laun", "at-spi-bus-launcher\\x00--launch-immediately"), ("at-spi2-registr", "at-spi2-registryd\\x00--use-gnome-session")) for p in ("/usr/libexec/", "/usr/lib/at-spi2-core/")}
 for pid in os.listdir("/proc"):
     if not pid.isdigit() or pid == str(os.getpid()) or int(pid) in managed:
         continue
@@ -363,7 +365,7 @@ for pid in os.listdir("/proc"):
         continue
     name = stat[stat.index("(") + 1 : stat.rindex(")")]
     fields = stat[stat.rindex(")") + 2 :].split()
-    if name in own or name.startswith("chrom") or "cdp-bridge.py" in command or "/opt/nadi/" in command:
+    if name in own or name.startswith("chrom") or "cdp-bridge.py" in command or "/opt/nadi/" in command or (name, command.removesuffix("\\x00")) in a11y:
         continue
     print(pid, int(fields[11]) + int(fields[12]))
 `;
@@ -393,18 +395,16 @@ export function dockerVerb(args: readonly string[]): string | undefined {
  * does not answer would otherwise hold the computer's one start, and every tool call behind it (rakazo 88737d37e).
  * A build has its own deadline, including when needed on first use.
  */
+const DOCKER_LIMITS = new Map<string, number>([
+    ["build", 25 * 60_000],
+    ["version", 5000],
+    ["create", 120_000],
+    ["start", 120_000],
+    ["stop", 120_000],
+]);
+
 export function dockerLimit(args: readonly string[]): number | undefined {
-    const verb = dockerVerb(args);
-
-    if (verb === "build") {
-        return 25 * 60_000;
-    }
-
-    if (verb === "version") {
-        return 5000;
-    }
-
-    return verb === "create" || verb === "start" || verb === "stop" ? 120_000 : 60_000;
+    return camofoxSmokeLimit(args) ?? DOCKER_LIMITS.get(dockerVerb(args) ?? "") ?? 60_000;
 }
 
 export function dockerCommand(binary: string, limitOf = dockerLimit): Docker {

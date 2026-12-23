@@ -59,7 +59,9 @@ export const PEOPLE_KEYS = k(
 export const PANEL_KEYS = {
     browser: k("browser conversationId browserPage server me redrawRev"),
     files: k("conversationId filesTab filesTarget filesAsk filesLoaded server me redrawRev"),
-    shelf: k("conversationId shelfTab view rooms sessions server me redrawRev"),
+    shelf: k(
+        "conversationId profileDraft shelfTab botShelfTab view notes rooms sessions server me extensionsRev redrawRev",
+    ),
     look: k("lookPanel sessions me server appearance redrawRev"),
 };
 
@@ -143,12 +145,30 @@ const placedKindOf = (s) =>
             ? "tool"
             : null;
 
-const visiblePanels = (state, placed) => {
+function hasBotShelfTarget(state) {
+    if (!isUnrestrictedOwner(state.me) || state.profileDraft === null) {
+        return false;
+    }
+
+    const anchor = state.sessions.find(({ id, bot }) => id === state.profileDraft.anchor && bot);
+
+    return Boolean(anchor && !anchor.botRetired);
+}
+
+function canShowShelf(state, placed, liveChat) {
+    if (!state.shelfOpen) {
+        return false;
+    }
+
+    return liveChat || (!placed && hasBotShelfTarget(state));
+}
+
+function visiblePanels(state, placed) {
     const liveChat = state.conversationId !== null && !placed && !state.missing;
     const browsing = liveChat && state.browserOpen && browserAvailable();
     const filing = !placed && filesShown(state);
     const looking = !placed && state.lookPanel !== null && !browsing && !filing;
-    const shelving = liveChat && state.shelfOpen;
+    const shelving = canShowShelf(state, placed, liveChat);
     const viewer = state.sheet?.type === "viewer";
 
     return {
@@ -159,7 +179,7 @@ const visiblePanels = (state, placed) => {
         viewer,
         toolPanel: browsing || filing || looking || shelving || viewer,
     };
-};
+}
 
 export const selectAppShell = (state) => {
     if (state.me == null) {

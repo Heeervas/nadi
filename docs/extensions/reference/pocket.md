@@ -848,14 +848,13 @@ A chat's cards in its Session shelf's Cards tab: its `id` in the module, a `labe
 ### `SessionCardsProps`
 
 ```ts
-interface SessionCardsProps extends PageProps {
-    conversationId: number;
-}
+type SessionCardsProps = PageProps &
+    ({ conversationId: number; botId?: undefined } | { conversationId: null; botId: string });
 ```
 
 Since 0.31.0 · Experimental
 
-Props passed to the Cards tab's component: the chat's `conversationId`, with `nadi` and `close`.
+Props passed to the Cards tab's component: either a chat's `conversationId` (Session shelf) or `conversationId: null` with `botId` (Bot shelf), plus `nadi` and `close`.
 
 ### `MemoryPanelSpec`
 

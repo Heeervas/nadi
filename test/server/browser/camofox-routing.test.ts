@@ -492,8 +492,22 @@ test("ComputerCamofox auto-recovers once the old writer lock is free and reconci
     assert.ok(logs.some((line) => line.includes("cleared unconfirmed state")));
 });
 
-test("ComputerCamofox starts relay deadlines on exchange and gives manual flush 20s", async () => {
+test("ComputerCamofox starts relay deadlines on exchange and gives manual flush 20s", async (t) => {
     const seen: RelayRequest[] = [];
+    const seenMs: number[] = [];
+    const realTimeout = AbortSignal.timeout;
+    const startDeadline = new AbortController();
+    let stallStart = false;
+
+    AbortSignal.timeout = (ms) => {
+        seenMs.push(ms);
+
+        return stallStart && ms === 65_000 ? startDeadline.signal : realTimeout(ms);
+    };
+
+    t.after(() => {
+        AbortSignal.timeout = realTimeout;
+    });
     const slowReady = Promise.withResolvers<void>();
     let releaseSlow!: () => void;
     let disconnects = 0;
@@ -507,7 +521,9 @@ test("ComputerCamofox starts relay deadlines on exchange and gives manual flush 
                 seen.push(req);
 
                 if (req.op === "start") {
-                    send({ ok: true });
+                    if (!stallStart) {
+                        send({ ok: true });
+                    }
                 } else if (req.op === "stop") {
                     send({ ok: true });
                     close(0);
@@ -556,6 +572,13 @@ test("ComputerCamofox starts relay deadlines on exchange and gives manual flush 
 
     assert.equal(flush?.op === "call" ? flush.options.timeoutMs : undefined, 20_000);
     await camofox.drain("cid-2");
+    assert.deepEqual([seenMs[0], seenMs.at(-1)], [65_000, 16_000]);
+    stallStart = true;
+    const stuck = assert.rejects(camofox.call("/tabs"), /could not start/);
+
+    await new Promise((done) => setImmediate(done));
+    startDeadline.abort();
+    await stuck;
 });
 
 test("ComputerCamofox invalidates a surviving relay after failed stop only when the writer is gone", async () => {

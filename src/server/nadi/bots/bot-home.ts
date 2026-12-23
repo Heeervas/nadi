@@ -73,7 +73,7 @@ export type BotHomeResponse = {
     capabilities: BotCapabilitySummary;
 };
 
-function currentOwner(app: NadiApp, user: User): User {
+export function currentOwner(app: NadiApp, user: User): User {
     requireOwner(user, "Only the owner can access bot workspaces.");
     const current = app.config.userById(user.id);
 
@@ -88,7 +88,7 @@ function currentOwner(app: NadiApp, user: User): User {
     return current;
 }
 
-function activeAnchor(app: NadiApp, user: User, anchor: ConversationId) {
+export function activeAnchor(app: NadiApp, user: User, anchor: ConversationId) {
     const meta = app.sessionMeta(anchor);
 
     if (
